@@ -111,15 +111,16 @@ func TestNewValidation(t *testing.T) {
 	if a.spec.Channels["proposer"].Model != "anthropic/claude-sonnet" || a.spec.Channels["proposer"].Steps != 120 {
 		t.Errorf("channel spec wrong: %+v", a.spec.Channels["proposer"])
 	}
-	want := filepath.Join(os.Getenv("HARNESS2_RUNS_DIR"), "lab", "results", "oc")
-	gotRoot, wantRoot := a.resultsRoot, want
+	runsDir := os.Getenv("HARNESS2_RUNS_DIR")
+	if r, err := filepath.EvalSymlinks(runsDir); err == nil {
+		runsDir = r
+	}
+	want := filepath.Join(runsDir, "lab", "results", "oc")
+	gotRoot := a.resultsRoot
 	if r, err := filepath.EvalSymlinks(gotRoot); err == nil {
 		gotRoot = r
 	}
-	if r, err := filepath.EvalSymlinks(wantRoot); err == nil {
-		wantRoot = r
-	}
-	if gotRoot != wantRoot {
+	if !strings.EqualFold(filepath.Clean(gotRoot), filepath.Clean(want)) {
 		t.Errorf("resultsRoot = %q, want %q", a.resultsRoot, want)
 	}
 	cx, err := New("cx", "codex-model", "", "native", 10)

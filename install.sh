@@ -17,7 +17,7 @@ case "$os" in
   *) echo "Unsupported OS: $os (use install.ps1 on Windows)" >&2; exit 1 ;;
 esac
 
-tag="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+tag="$(curl -fsSL -H "User-Agent: HarnessGo-Installer" "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
 if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
   echo "Failed to resolve valid release tag for ${REPO}: ${tag}" >&2
   exit 1

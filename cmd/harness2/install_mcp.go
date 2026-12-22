@@ -20,6 +20,7 @@ func cmdInstall(args []string) int {
 	target := "all"
 	dryRun := false
 	uninstall := false
+	listOnly := false
 	profile := ""
 	scope := "user"
 	for i := 0; i < len(args); i++ {
@@ -29,6 +30,8 @@ func cmdInstall(args []string) int {
 			dryRun = true
 		case a == "--uninstall":
 			uninstall = true
+		case a == "--list" || a == "-l":
+			listOnly = true
 		case a == "--profile":
 			if i+1 >= len(args) || args[i+1] == "" {
 				fmt.Fprintln(os.Stderr, "error: --profile requires a profile name")
@@ -53,10 +56,26 @@ func cmdInstall(args []string) int {
 		case strings.HasPrefix(a, "--scope="):
 			scope = strings.ToLower(strings.TrimPrefix(a, "--scope="))
 		case a == "-h" || a == "--help" || a == "help":
-			fmt.Fprint(os.Stderr, `usage: harness2 install [all|antigravity|cursor|windsurf|vscode|claude-desktop|claude-code] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project]
+			fmt.Fprint(os.Stderr, `usage: harness2 install [target] [flags]
 
-Auto-detects installed MCP IDEs/clients and wires "harness2 mcp" into their config
-without overwriting existing servers. Defaults to "all" and --scope user.
+Targets:
+  all (default)    auto-detect and configure every installed IDE/client
+  antigravity      Antigravity App & agy CLI (~/.gemini/config/plugins/harness2/)
+  cursor           Cursor (~/.cursor/mcp.json)
+  windsurf         Windsurf (~/.codeium/windsurf/mcp_config.json)
+  vscode           VS Code (.vscode/mcp.json in current directory)
+  cline            Cline VS Code extension
+  roo-code         Roo Code VS Code extension
+  claude-desktop   Claude Desktop
+  claude-code      Claude Code CLI
+  perch            Perch Terminal (.perch/mcp.json in current directory)
+
+Flags:
+  --list, -l       show detected IDEs and their config paths without modifying anything
+  --dry-run, -n    preview changes without writing files
+  --uninstall      remove harness2 entry from target config(s)
+  --profile NAME   pass --profile NAME to harness2 mcp
+  --scope S        user (default) or project
 `)
 			return 0
 		default:
@@ -93,6 +112,9 @@ without overwriting existing servers. Defaults to "all" and --scope user.
 	h2Home := filepath.Join(config.Root(), ".harness2")
 	if st, err := os.Stat(h2Home); err != nil || !st.IsDir() {
 		h2Home = filepath.Join(home, ".harness2")
+	}
+	if !dryRun && !uninstall && !listOnly {
+		_ = os.MkdirAll(filepath.Join(h2Home, "plugins"), 0o755)
 	}
 
 	type clientSpec struct {
@@ -131,6 +153,12 @@ without overwriting existing servers. Defaults to "all" and --scope user.
 				includeStdioType: true,
 				autoDetectDir:    filepath.Join(cwd, ".vscode"),
 			},
+			{
+				name:          "perch",
+				path:          filepath.Join(cwd, ".perch", "mcp.json"),
+				rootKey:       "mcpServers",
+				autoDetectDir: filepath.Join(cwd, ".perch"),
+			},
 		}
 	} else {
 		specs = []clientSpec{
@@ -159,6 +187,28 @@ without overwriting existing servers. Defaults to "all" and --scope user.
 				includeStdioType: true,
 				explicitOnly:     true,
 			},
+			{
+				name:          "perch",
+				path:          filepath.Join(cwd, ".perch", "mcp.json"),
+				rootKey:       "mcpServers",
+				autoDetectDir: filepath.Join(cwd, ".perch"),
+			},
+		}
+		if p := vscodeGlobalStoragePath(home, "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"); p != "" {
+			specs = append(specs, clientSpec{
+				name:          "cline",
+				path:          p,
+				rootKey:       "mcpServers",
+				autoDetectDir: filepath.Dir(filepath.Dir(p)),
+			})
+		}
+		if p := vscodeGlobalStoragePath(home, "rooveterinaryinc.roo-cline", "settings", "cline_mcp_settings.json"); p != "" {
+			specs = append(specs, clientSpec{
+				name:          "roo-code",
+				path:          p,
+				rootKey:       "mcpServers",
+				autoDetectDir: filepath.Dir(filepath.Dir(p)),
+			})
 		}
 		if p := claudeDesktopConfigPath(home); p != "" {
 			specs = append(specs, clientSpec{
@@ -168,6 +218,28 @@ without overwriting existing servers. Defaults to "all" and --scope user.
 				autoDetectDir: filepath.Dir(p),
 			})
 		}
+	}
+
+	if listOnly {
+		for _, sp := range specs {
+			status := "NOT FOUND"
+			if sp.autoDetectDir != "" && dirExists(sp.autoDetectDir) {
+				status = "FOUND"
+			} else if _, err := os.Stat(sp.path); err == nil {
+				status = "FOUND"
+			}
+			fmt.Printf("  %-16s %-10s %s\n", sp.name, status, sp.path)
+		}
+		if scope == "user" {
+			status := "NOT FOUND"
+			loc := "claude (PATH)"
+			if p, err := exec.LookPath("claude"); err == nil {
+				status = "FOUND"
+				loc = p
+			}
+			fmt.Printf("  %-16s %-10s %s\n", "claude-code", status, loc)
+		}
+		return 0
 	}
 
 	installed := 0
@@ -192,6 +264,9 @@ without overwriting existing servers. Defaults to "all" and --scope user.
 			if err := mergeMCPJSONWithProfile(sp.path, sp.rootKey, exe, h2Home, profile, sp.includeStdioType, dryRun); err != nil {
 				failures = append(failures, sp.name+": "+err.Error())
 			} else {
+				if sp.name == "antigravity" && !dryRun {
+					_ = ensureAntigravityPluginManifest(filepath.Dir(sp.path))
+				}
 				installed++
 			}
 		}
@@ -232,9 +307,9 @@ without overwriting existing servers. Defaults to "all" and --scope user.
 	}
 
 	switch target {
-	case "all", "antigravity", "cursor", "windsurf", "vscode", "claude-desktop", "claude-code":
+	case "all", "antigravity", "cursor", "windsurf", "vscode", "cline", "roo-code", "claude-desktop", "claude-code", "perch":
 	default:
-		fmt.Fprintf(os.Stderr, "error: unknown target %q (expected all|antigravity|cursor|windsurf|vscode|claude-desktop|claude-code)\n", target)
+		fmt.Fprintf(os.Stderr, "error: unknown target %q (expected all|antigravity|cursor|windsurf|vscode|cline|roo-code|claude-desktop|claude-code|perch)\n", target)
 		return 1
 	}
 
@@ -268,6 +343,42 @@ func claudeDesktopConfigPath(home string) string {
 	default:
 		return filepath.Join(home, ".config", "Claude", "claude_desktop_config.json")
 	}
+}
+
+func vscodeGlobalStoragePath(home string, parts ...string) string {
+	var base string
+	switch runtime.GOOS {
+	case "windows":
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			base = filepath.Join(appData, "Code", "User", "globalStorage")
+		} else {
+			base = filepath.Join(home, "AppData", "Roaming", "Code", "User", "globalStorage")
+		}
+	case "darwin":
+		base = filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage")
+	default:
+		base = filepath.Join(home, ".config", "Code", "User", "globalStorage")
+	}
+	elems := append([]string{base}, parts...)
+	return filepath.Join(elems...)
+}
+
+func ensureAntigravityPluginManifest(pluginDir string) error {
+	p := filepath.Join(pluginDir, "plugin.json")
+	if _, err := os.Stat(p); err == nil {
+		return nil
+	}
+	manifest := map[string]any{
+		"name":        "harness2",
+		"displayName": "HarnessGo",
+		"version":     version,
+		"description": "Recursive agent harnessing: cross-session Experience Library, harness auditor, and dynamic MCP micro-plugin host.",
+	}
+	out, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(p, append(out, '\n'), 0o644)
 }
 
 func dirExists(p string) bool {

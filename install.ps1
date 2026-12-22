@@ -1,9 +1,10 @@
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo = "HongSon04/HarnessGo"
 $InstallDir = if ($env:HARNESS2_INSTALL_DIR) { $env:HARNESS2_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "HarnessGo" }
 
-$Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
+$Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "HarnessGo-Installer" }
 $Tag = $Release.tag_name
 if (-not $Tag -or $Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-+.0-9A-Za-z]+)?$') {
     throw "Failed to resolve valid release tag for ${Repo}: $Tag"

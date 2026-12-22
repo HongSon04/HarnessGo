@@ -1,0 +1,597 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+
+	"harness2/internal/config"
+	"harness2/internal/exp"
+	"harness2/internal/plugin"
+	"harness2/internal/tree"
+)
+
+const (
+	expDefaultSearchLimit = 10
+	expMaxSearchLimit     = 50
+)
+
+var (
+	expStoresMu sync.Mutex
+	expStores   = map[string]*exp.Store{}
+)
+
+// expStore returns a shared *exp.Store per cleaned root path so concurrent MCP
+// tool calls serialize on the same store mutex (critical on Windows where
+// concurrent os.Rename to the same file fails with "Access is denied").
+func expStore() *exp.Store {
+	root := filepath.Join(plugin.HomeDir(), "experience")
+	if abs, err := filepath.Abs(root); err == nil {
+		root = abs
+	}
+	root = filepath.Clean(root)
+	key := root
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	expStoresMu.Lock()
+	defer expStoresMu.Unlock()
+	if s, ok := expStores[key]; ok {
+		return s
+	}
+	s := exp.NewStore(root)
+	expStores[key] = s
+	return s
+}
+
+func defaultAuditPath() (string, error) {
+	p := strings.TrimSpace(config.Root())
+	if p == "" {
+		var err error
+		p, err = os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("cannot determine working directory: %w", err)
+		}
+	}
+	return filepath.Abs(p)
+}
+
+func printJSON(v any) int {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: encoding JSON: %v\n", err)
+		return 1
+	}
+	fmt.Println(string(data))
+	return 0
+}
+
+func cmdExp(args []string) int {
+	if len(args) == 0 {
+		expUsage()
+		return 1
+	}
+	switch args[0] {
+	case "search":
+		return cmdExpSearch(args[1:])
+	case "add":
+		return cmdExpAdd(args[1:])
+	case "list":
+		return cmdExpList(args[1:])
+	case "forget":
+		return cmdExpForget(args[1:])
+	case "stats":
+		return cmdExpStats(args[1:])
+	case "export":
+		return cmdExpExport(args[1:])
+	case "help", "--help", "-h":
+		expUsage()
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "error: unknown exp subcommand %q\n", args[0])
+		expUsage()
+		return 1
+	}
+}
+
+func expUsage() {
+	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|list|forget|stats|export> ...
+
+  search [--query Q] [--domain D] [--tag T] [--min-confidence high|medium|low] [--limit N] [--json] [query]
+      search experience records across domains (or within one domain)
+  add --domain D --cue C --lesson L --evidence E [--task T] [--confidence high|medium|low] [--tags t1,t2] [--edits S] [--id ID]
+      save or upsert one experience record (rejects secret-shaped values)
+  list [--domain D]
+      list domain summaries, or all records in one domain
+  forget --domain D (--id ID | --all)
+      remove one experience record by domain and id, or all records in a domain
+  stats
+      print JSON summary statistics for the experience store
+  export [--domain D] [--format json|jsonl]
+      export experience records as a JSON array or JSONL stream
+`)
+}
+
+// nextFlagValue reads a value for either "--flag value" or "--flag=value".
+func nextFlagValue(args []string, i int, name string) (string, int, bool, error) {
+	a := args[i]
+	if a == name {
+		if i+1 >= len(args) {
+			return "", i, true, fmt.Errorf("%s requires a value", name)
+		}
+		return args[i+1], i + 1, true, nil
+	}
+	prefix := name + "="
+	if strings.HasPrefix(a, prefix) {
+		return strings.TrimPrefix(a, prefix), i, true, nil
+	}
+	return "", i, false, nil
+}
+
+func cmdExpSearch(args []string) int {
+	var (
+		query         string
+		hasQuery      bool
+		domain        string
+		tag           string
+		minConfidence string
+		limit         = expDefaultSearchLimit
+		pos           []string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--json" {
+			continue
+		}
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--query"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			query, hasQuery, i = val, true, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--tag"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			tag, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--min-confidence"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			lc := strings.ToLower(strings.TrimSpace(val))
+			switch lc {
+			case "high", "medium", "low":
+				minConfidence = lc
+			default:
+				fmt.Fprintf(os.Stderr, "error: --min-confidence must be high, medium, or low, got %q\n", val)
+				return 1
+			}
+			i = ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--limit"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 || n > expMaxSearchLimit {
+				fmt.Fprintf(os.Stderr, "error: --limit must be an integer between 1 and %d, got %q\n", expMaxSearchLimit, val)
+				return 1
+			}
+			limit, i = n, ni
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") && args[i] != "-" {
+			fmt.Fprintf(os.Stderr, "error: unknown flag %q\n", args[i])
+			return 1
+		}
+		pos = append(pos, args[i])
+	}
+	if len(pos) > 0 {
+		if hasQuery {
+			fmt.Fprintln(os.Stderr, "error: specify query via --query or positional argument, not both")
+			return 1
+		}
+		query = strings.Join(pos, " ")
+	}
+
+	store := expStore()
+	results, err := store.SearchWithOptions(exp.SearchOptions{
+		Query:         query,
+		Domain:        domain,
+		Tag:           tag,
+		MinConfidence: minConfidence,
+		Limit:         limit,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if results == nil {
+		results = []exp.SearchResult{}
+	}
+	return printJSON(map[string]any{
+		"store_root": store.Root,
+		"results":    results,
+	})
+}
+
+func cmdExpAdd(args []string) int {
+	var (
+		rec     exp.ExperienceRecord
+		rawTags string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		flags := []struct {
+			name string
+			dst  *string
+		}{
+			{"--domain", &rec.Domain},
+			{"--cue", &rec.Cue},
+			{"--lesson", &rec.Lesson},
+			{"--evidence", &rec.Evidence},
+			{"--task", &rec.Task},
+			{"--confidence", &rec.Confidence},
+			{"--tags", &rawTags},
+			{"--edits", &rec.Edits},
+			{"--id", &rec.ID},
+		}
+		matched := false
+		for _, f := range flags {
+			if val, ni, ok, err := nextFlagValue(args, i, f.name); ok {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				*f.dst, i, matched = val, ni, true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	if rawTags != "" {
+		for _, part := range strings.Split(rawTags, ",") {
+			if tag := strings.TrimSpace(part); tag != "" {
+				rec.Tags = append(rec.Tags, tag)
+			}
+		}
+	}
+
+	saved, err := expStore().Add(rec)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(saved)
+}
+
+func cmdExpList(args []string) int {
+	var domain string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+
+	store := expStore()
+	if strings.TrimSpace(domain) == "" {
+		domains, err := store.ListDomains()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if domains == nil {
+			domains = []exp.DomainSummary{}
+		}
+		return printJSON(map[string]any{
+			"store_root": store.Root,
+			"domains":    domains,
+		})
+	}
+	records, err := store.ListDomain(domain)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if records == nil {
+		records = []exp.ExperienceRecord{}
+	}
+	return printJSON(map[string]any{
+		"store_root": store.Root,
+		"domain":     domain,
+		"records":    records,
+	})
+}
+
+func cmdExpForget(args []string) int {
+	var (
+		domain string
+		id     string
+		all    bool
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--all" {
+			all = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--id"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			id, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+
+	if all {
+		if id != "" {
+			fmt.Fprintln(os.Stderr, "error: specify --all or --id, not both")
+			return 1
+		}
+		count, err := expStore().ForgetDomain(domain)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		return printJSON(map[string]any{
+			"removed_count": count,
+			"domain":        domain,
+		})
+	}
+
+	removed, err := expStore().Forget(domain, id)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(map[string]any{
+		"removed": removed,
+		"domain":  domain,
+		"id":      id,
+	})
+}
+
+func cmdExpStats(args []string) int {
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			expUsage()
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", a)
+		return 1
+	}
+	stats, err := expStore().Stats()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(stats)
+}
+
+func cmdExpExport(args []string) int {
+	domain := ""
+	format := "json"
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--format"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			format, i = strings.ToLower(strings.TrimSpace(val)), ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	if format != "json" && format != "jsonl" {
+		fmt.Fprintf(os.Stderr, "error: --format must be json or jsonl, got %q\n", format)
+		return 1
+	}
+
+	store := expStore()
+	var records []exp.ExperienceRecord
+	if strings.TrimSpace(domain) != "" {
+		recs, err := store.ListDomain(domain)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		records = append(records, recs...)
+	} else {
+		domains, err := store.ListDomains()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		for _, d := range domains {
+			recs, err := store.ListDomain(d.Domain)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			records = append(records, recs...)
+		}
+	}
+	if records == nil {
+		records = []exp.ExperienceRecord{}
+	}
+	if format == "jsonl" {
+		for _, r := range records {
+			b, err := json.Marshal(r)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: encoding JSONL: %v\n", err)
+				return 1
+			}
+			fmt.Println(string(b))
+		}
+		return 0
+	}
+	return printJSON(records)
+}
+
+func cmdAudit(args []string) int {
+	var (
+		target string
+		strict bool
+		fix    bool
+		format = "json"
+	)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--help" || a == "-h" {
+			fmt.Fprintln(os.Stderr, "usage: harness2 audit [path] [--strict] [--fix] [--format json|text]")
+			return 0
+		}
+		if a == "--strict" {
+			strict = true
+			continue
+		}
+		if a == "--fix" {
+			fix = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--format"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			format, i = strings.ToLower(strings.TrimSpace(val)), ni
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			fmt.Fprintf(os.Stderr, "error: unknown flag %q\n", a)
+			return 1
+		}
+		if target != "" {
+			fmt.Fprintln(os.Stderr, "error: expected at most one path argument")
+			return 1
+		}
+		target = a
+	}
+	if format != "json" && format != "text" {
+		fmt.Fprintf(os.Stderr, "error: --format must be json or text, got %q\n", format)
+		return 1
+	}
+
+	var (
+		absPath string
+		err     error
+	)
+	if target == "" {
+		absPath, err = defaultAuditPath()
+	} else {
+		absPath, err = filepath.Abs(target)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if fix {
+		fixed, fixErr := tree.StripBOMs(absPath)
+		if fixErr != nil {
+			fmt.Fprintf(os.Stderr, "error: stripping BOMs: %v\n", fixErr)
+			return 1
+		}
+		for _, p := range fixed {
+			fmt.Fprintf(os.Stderr, "fixed BOM: %s\n", p)
+		}
+	}
+
+	report := tree.AuditAntigravityHarness(absPath)
+	if format == "text" {
+		printAuditText(report)
+	} else {
+		if rc := printJSON(report); rc != 0 {
+			return rc
+		}
+	}
+	if !report.OK || (strict && len(report.Warnings) > 0) {
+		return 1
+	}
+	return 0
+}
+
+func printAuditText(r tree.AuditReport) {
+	status := "OK"
+	if !r.OK {
+		status = "FAIL"
+	}
+	fmt.Printf("%s  %s  (skills=%d rules=%d agents=%d mcp_servers=%d)\n",
+		status, r.Path, r.Stats.SkillCount, r.Stats.RuleCount, r.Stats.AgentCount, r.Stats.MCPServerCount)
+	for _, e := range r.Errors {
+		fmt.Printf("  ERROR: %s\n", e)
+	}
+	for _, w := range r.Warnings {
+		fmt.Printf("  WARN:  %s\n", w)
+	}
+}

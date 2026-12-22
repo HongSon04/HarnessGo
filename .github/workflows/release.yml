@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build & Package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          pkg="harness2_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}"
+          mkdir -p "dist/${pkg}"
+          go build -trimpath -ldflags="-s -w" -o "dist/${pkg}/harness2${{ matrix.ext }}" ./cmd/harness2
+          go build -trimpath -ldflags="-s -w" -o "dist/${pkg}/harness2-jb-runner${{ matrix.ext }}" ./cmd/harness2-jb-runner
+          go build -trimpath -ldflags="-s -w" -o "dist/${pkg}/wordcount${{ matrix.ext }}" ./examples/plugins/wordcount
+          cp README.md LICENSE "dist/${pkg}/"
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            (cd dist && zip -r "${pkg}.zip" "${pkg}")
+          else
+            tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz *.zip > checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/checksums.txt

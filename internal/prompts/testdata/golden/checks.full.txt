@@ -1,0 +1,3 @@
+# WHAT CORRECTNESS MEANS FOR THIS WORK
+
+Totals must match the ledger.

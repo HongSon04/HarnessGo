@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Vet & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod
+        run: go mod verify
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Test (race)
+        if: runner.os != 'Windows'
+        run: go test -race -count=1 ./internal/plugin/... ./internal/exp/... ./internal/schedule/... ./cmd/harness2/...
+
+      - name: Build binaries
+        shell: bash
+        run: |
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
+          mkdir -p dist
+          go build -trimpath -o "dist/harness2${ext}" ./cmd/harness2
+          go build -trimpath -o "dist/harness2-jb-runner${ext}" ./cmd/harness2-jb-runner
+          go build -trimpath -o "dist/wordcount${ext}" ./examples/plugins/wordcount
+
+      - name: Smoke test CLI & Plugin
+        shell: bash
+        run: |
+          ext=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then ext=".exe"; fi
+          "./dist/harness2${ext}" version
+          "./dist/harness2${ext}" plugin list
+          "./dist/harness2${ext}" provenance
+          "./dist/harness2${ext}" audit . || true

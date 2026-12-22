@@ -1,0 +1,6 @@
+{
+  "unknown_dim": "unknown proposal dimension 'XYZ'; expected 'INV' or 'DOM'",
+  "unknown_pool": "unknown pool_kind 'nope'; expected 'mixed' or 'finals'",
+  "unknown_surface": "no prompt surface for 'nope'; known: ['codex', 'opencode']",
+  "unknown_surface_spec": "no prompt surface for 'nope'; known: ['codex', 'opencode']"
+}

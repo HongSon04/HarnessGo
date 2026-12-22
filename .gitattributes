@@ -1,0 +1,14 @@
+* text=auto eol=lf
+*.go text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.diff text eol=lf
+*.exe binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.mp4 binary

@@ -1,0 +1,42 @@
+# harness2 MCP server as a DeepSeek Harness plugin.
+#
+# DSH parses this Cordis overlay, starts the stdio command, discovers its MCP
+# tools, and exposes them as mcp__harness2__<tool>.
+#
+# Replace `<path-to-harness2>` below with the absolute path to your harness2 checkout.
+#
+# Use it once (dsh CLI):
+#   dsh web --patch "<path-to-harness2>/docs/dsh-harness2.cordis.yml"
+#
+# Or merge the `insert` block into a persistent patch layer:
+#   ~/.dsh/profiles/<name>/cordis.patch.yml   (one profile, e.g. `desktop`)
+#   ~/.dsh/cordis.patch.yml                   (every profile)
+#
+# DeepSeek Harness Desktop reads ~/.dsh/profiles/desktop/cordis.patch.yml.
+# The row shape below is the one DSH 0.3.x writes itself: a
+# `@deepseek-ai/dsh-mcp-manager/server` row (a plain `@deepseek-ai/dsh-mcp-client`
+# row also works, but the manager/server row is what Settings edits).
+# Do not set `cwd` unless relative tool outputs (runs/demo, runs/adapt) should
+# land somewhere specific; omitted, harness2 inherits DSH's working directory.
+#
+# Environment:
+#   Set `HARNESS2_HOME` when DSH starts from a directory other than the harness2
+#   checkout so plugins and profiles resolve (fallback: $HARNESS2_HOME, else <cwd>/.harness2).
+#
+# Timeout:
+#   `toolCallTimeoutMs` should exceed the expected rollout duration (e.g. 3600000ms / 60m+
+#   for full benchmark sweeps; 600000ms / 10m is only enough for small demos or checks).
+- insert:
+    - id: mcp-server-harness2
+      name: '@deepseek-ai/dsh-mcp-manager/server'
+      config:
+        serverName: harness2
+        transport: stdio
+        command: <path-to-harness2>/harness2.exe
+        args:
+          - mcp
+        env:
+          # HARNESS2_HOME: <path-to-harness2>/.harness2
+        startupTimeoutMs: 30000
+        toolCallTimeoutMs: 3600000
+        failOnStartupError: true

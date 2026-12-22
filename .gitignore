@@ -1,0 +1,29 @@
+# Local model settings and credentials (.env.example is kept).
+.env
+
+# Build outputs and local binaries.
+/dist/
+/build/
+/harness2
+/harness2.exe
+/harness2.exe~
+/harness2-jb-runner
+/harness2-jb-runner.exe
+/harness2-gif
+/harness2-gif.exe
+*.exe
+
+# Run outputs (default HARNESS2_RUNS_DIR).
+/runs/
+
+# Checkouts, runtimes, and datasets downloaded by `harness2 setup`.
+/dependencies/*
+!/dependencies/README.md
+!/dependencies/PINNED.md
+!/dependencies/ASSETS.json
+
+# Runtime experience memory & temp artifacts.
+/.harness2/experience/
+*.tmp
+__pycache__/
+*.py[cod]

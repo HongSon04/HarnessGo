@@ -1,0 +1,9 @@
+{
+  "name": "wordcount",
+  "version": "0.1.0",
+  "description": "Example external plugin: counts words in text over MCP stdio.",
+  "kind": "tool",
+  "entry": "wordcount.exe",
+  "args": [],
+  "hooks": ["after_task"]
+}

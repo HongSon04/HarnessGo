@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>递归式 Agent Harness 优化 · 通用 MCP 服务器 · 原生 Go（零外部依赖）</strong><br>
-  单个二进制文件，为<em>任意</em>支持 MCP 的 IDE 或 AI 客户端提供跨会话经验库、Harness 审计器和动态 MCP 微插件宿主能力。
+  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，单二进制集成跨会话经验库、Harness 审计器与动态 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
 </p>
 
 <p align="center">
@@ -37,11 +37,11 @@
 
 ---
 
-## 为什么选 Go 而不是 Rust？
+## 为什么选择 Go 而不是 Rust？
 
-说实话，我们也很佩服 Rust——但就为了写一个简单轻量的 stdio MCP 服务器去用 Rust，**我的电脑估计当场就炸了**，更别说还要坐等漫长的 `cargo build` 烧掉大半辈子时间，以及一个比源代码还大十倍的 `target/` 目录。
+对于一个性能瓶颈在 I/O 与模型推理延迟上的轻量级 stdio MCP 服务器和插件宿主而言，更快的构建效率、清晰的并发模型以及无痛的跨平台分发，比压榨最后一点 CPU 性能更重要。若用 Rust 构建此类工具，往往需要忍受漫长的 `cargo build` 与体积远超源码的 `target/` 目录。
 
-用 **Go** 编译整个零依赖单二进制不到 **2 秒**，轻松交叉编译 Windows、macOS 和 Ubuntu —— 把时间留给真正写功能，而不是帮 CPU 烤暖气。
+使用 **Go**，整个零依赖单二进制可在 **2 秒内**完成编译，原生交叉编译覆盖 Windows、macOS 与 Ubuntu，同时保持代码库精简易读。
 
 <p align="center">
   <img src="assets/platforms-go.jpg" alt="HarnessGo 原生支持 Windows、macOS 与 Ubuntu" width="100%">
@@ -102,12 +102,14 @@ go test -count=1 ./...
 
 ## 一键接入任意 IDE（单条命令）
 
-自动检测并将 `harness2 mcp` 安全写入**所有**已安装的 IDE 配置（**Antigravity / `agy`、Cursor、Windsurf、Claude Desktop、Claude Code**），不会覆盖原有 MCP 服务器：
+自动检测并将 `harness2 mcp` 安全写入 **9 款主流 IDE 与 AI 客户端**（**Antigravity / `agy`、Cursor、Windsurf、VS Code、Cline、Roo Code、Claude Desktop、Claude Code、Perch**），不会覆盖原有 MCP 服务器：
 
 ```bash
 ./harness2 install             # 自动检测并配置全部已安装 IDE
+./harness2 install --list      # 查看检测到的 IDE 及配置文件路径
 ./harness2 install --dry-run   # 预览更改而不写入
-./harness2 install vscode      # 或指定单个目标：antigravity | cursor | windsurf | vscode | claude-desktop | claude-code
+./harness2 install --uninstall # 仅移除 harness2，不影响其他服务器
+./harness2 install vscode      # 或显式指定单个目标
 ```
 
 *(Windows PowerShell 请运行 `.\harness2.exe install`，重启 IDE 即可生效！)*

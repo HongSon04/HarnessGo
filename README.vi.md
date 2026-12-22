@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Tối ưu hóa Harness Đệ quy · MCP Server Đa IDE · Go Thuần (0 Dependency)</strong><br>
-  Một binary duy nhất bổ sung bộ nhớ kinh nghiệm xuyên phiên, kiểm toán cấu hình harness và host micro-plugin MCP động cho <em>mọi</em> IDE hoặc AI client hỗ trợ MCP.
+  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), đóng gói trong một binary duy nhất gồm bộ nhớ kinh nghiệm xuyên phiên, công cụ kiểm toán harness và host plugin MCP động cho <strong>9 IDE &amp; AI client</strong>.
 </p>
 
 <p align="center">
@@ -37,11 +37,11 @@
 
 ---
 
-## Tại sao dùng Go mà không dùng Rust?
+## Tại sao chọn Go thay vì Rust?
 
-Thật lòng mà nói: tôi rất nể Rust, nhưng để build một con MCP server stdio gọn nhẹ thế này mà lôi Rust ra thì **chắc máy tôi nổ tung mất**, chưa kể ngồi chờ `cargo build` hết cả thanh xuân và thư mục `target/` còn nặng hơn cả dự án.
+Với một MCP server stdio và plugin host vốn bị giới hạn bởi tốc độ I/O và phản hồi từ mô hình AI (không phải CPU), ưu tiên hàng đầu là tốc độ phát triển, build nhanh và đóng gói đơn giản. Dùng Rust cho bài toán này đồng nghĩa với việc chờ `cargo build` lâu hơn và gánh thư mục `target/` cồng kềnh không cần thiết.
 
-Với **Go**, toàn bộ binary **0 dependency** compile chưa tới **2 giây**, cross-compile ra Windows, macOS, Ubuntu nhẹ như lông hồng — để dành thời gian làm tính năng thật thay vì ngồi sấy CPU chờ trình biên dịch.
+**Go** biên dịch toàn bộ binary **không dependency** chỉ trong **chưa tới 2 giây**, hỗ trợ cross-compile mượt mà sang Windows, macOS và Ubuntu, giúp mã nguồn gọn nhẹ và dễ bảo trì lâu dài.
 
 <p align="center">
   <img src="assets/platforms-go.jpg" alt="HarnessGo chạy native trên Windows, macOS và Ubuntu" width="100%">
@@ -102,12 +102,14 @@ Chạy demo nội bộ (cần Python 3 trên `PATH` cho script kế toán nhúng
 
 ## Kết nối với MỌI IDE chỉ bằng 1 lệnh duy nhất
 
-Tự động dò và gắn `harness2 mcp` vào **tất cả** IDE đã cài (**Antigravity / `agy`, Cursor, Windsurf, Claude Desktop, Claude Code**) mà không ghi đè mất các MCP server khác:
+Tự động dò và gắn `harness2 mcp` vào **9 IDE & AI client** (**Antigravity / `agy`, Cursor, Windsurf, VS Code, Cline, Roo Code, Claude Desktop, Claude Code, Perch**) mà không ghi đè mất các MCP server đang có:
 
 ```bash
 ./harness2 install             # tự dò & cài cho tất cả IDE đang có
+./harness2 install --list      # kiểm tra IDE đã nhận diện & đường dẫn config
 ./harness2 install --dry-run   # xem trước thay đổi (chưa ghi file)
-./harness2 install vscode      # hoặc chọn riêng: antigravity | cursor | windsurf | vscode | claude-desktop | claude-code
+./harness2 install --uninstall # gỡ sạch harness2 mà không ảnh hưởng server khác
+./harness2 install vscode      # hoặc chỉ định riêng 1 IDE
 ```
 
 *(Trên Windows PowerShell: `.\harness2.exe install`, xong mở lại IDE là có luôn!)*

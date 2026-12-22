@@ -9,8 +9,8 @@
 <h1 align="center">HarnessGo <small>(Harness²)</small></h1>
 
 <p align="center">
-  <strong>Recursive Agent Harnessing · Universal MCP Server · Native Go (Zero Deps)</strong><br>
-  A single binary adding cross-session experience memory, harness auditing, and dynamic MCP micro-plugin hosting to <em>any</em> MCP-compatible IDE or AI client.
+  <strong>Recursive Agent Harnessing · Universal MCP Server · Native Go (Zero External Dependencies)</strong><br>
+  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping as a single binary with cross-session experience memory, a harness auditor, and a dynamic MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
 </p>
 
 <p align="center">
@@ -39,9 +39,9 @@ A **harness** is everything around an AI model that makes it an effective agent:
 
 ## Why Go (and Not Rust)?
 
-Look, we love Rust — right up until we want to ship a straightforward stdio MCP server and plugin host without turning our laptop into a space heater. Compiling this in Rust would probably detonate my machine, take half an afternoon staring at `cargo build`, and spawn a `target/` folder bigger than the actual project.
+For a lightweight stdio MCP server and plugin host, fast iteration and trivial cross-compilation matter more than squeezing out the last microsecond of CPU time. Building this in Rust would mean long `cargo build` cycles and a bloated `target/` directory for a tool whose bottleneck is I/O and LLM latency anyway.
 
-**Go** compiles the whole zero-dependency binary in **under 2 seconds**, cross-compiles for Windows, macOS, and Ubuntu effortlessly, and lets you spend your time actually shipping features instead of waiting for the borrow checker to finish roasting your CPU.
+**Go** compiles the entire zero-dependency binary in **under 2 seconds**, cross-compiles cleanly to Windows, macOS, and Ubuntu, and keeps the codebase small enough to read in one sitting.
 
 <p align="center">
   <img src="assets/platforms-go.jpg" alt="HarnessGo runs natively on Windows, macOS, and Ubuntu" width="100%">
@@ -102,12 +102,14 @@ Run the deterministic local demo (needs Python 3 on `PATH` for the embedded ledg
 
 ## Connect Any IDE or AI Client (One Command)
 
-Auto-detect and wire `harness2 mcp` into **all** installed IDEs (**Antigravity / `agy`, Cursor, Windsurf, Claude Desktop, Claude Code**) without overwriting your existing MCP servers:
+Auto-detect and wire `harness2 mcp` into **9 supported IDEs & AI clients** (**Antigravity / `agy`, Cursor, Windsurf, VS Code, Cline, Roo Code, Claude Desktop, Claude Code, Perch**) without overwriting your existing MCP servers:
 
 ```bash
 ./harness2 install             # auto-detect & configure all installed IDEs
+./harness2 install --list      # inspect detected IDEs and config paths
 ./harness2 install --dry-run   # preview changes first
-./harness2 install vscode      # or target one: antigravity | cursor | windsurf | vscode | claude-desktop | claude-code
+./harness2 install --uninstall # remove harness2 cleanly without touching other servers
+./harness2 install vscode      # or target one explicitly
 ```
 
 *(On Windows PowerShell: `.\harness2.exe install`. Just restart your IDE afterwards!)*

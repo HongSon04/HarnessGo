@@ -203,6 +203,8 @@ func marshalMCPJSON(v any) (string, bool, error) {
 
 type mcpExtraEnv struct {
 	profileName           string
+	httpMode              bool
+	readOnly              bool
 	notifyToolsChange     func()
 	notifyResourcesChange func()
 	reportProgress        func(progress, total float64, message string)
@@ -240,13 +242,15 @@ type mcpExpAddOutput struct {
 }
 
 const (
-	captureFailureDefaultBudget = 4000
-	captureFailureMinBudget     = 256
-	captureFailureMaxBudget     = 200000
-	captureFailureMaxQueryLen   = 180
-	captureFailureMaxCueRunes   = 160
-	captureFailureRepeatScore   = 8.0
-	captureFailureOverlapScore  = 3.0
+	captureFailureDefaultBudget   = 4000
+	captureFailureMinBudget       = 256
+	captureFailureMaxBudget       = 200000
+	captureFailureMaxCommandBytes = 4 * 1024
+	captureFailureMaxErrorBytes   = 64 * 1024
+	captureFailureMaxQueryLen     = 180
+	captureFailureMaxCueRunes     = 160
+	captureFailureRepeatScore     = 8.0
+	captureFailureOverlapScore    = 3.0
 )
 
 var (
@@ -259,12 +263,16 @@ var (
 		regexp.MustCompile(`gh[opurs]_[A-Za-z0-9]{20,}`),
 		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
 		regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
+		regexp.MustCompile(`ASIA[0-9A-Z]{16}`),
+		regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
 		regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),
 		regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
 		regexp.MustCompile(`hf_[A-Za-z0-9]{20,}`),
 	}
-	failureBearerRe     = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/-]+=*`)
-	failureKVSecretRe   = regexp.MustCompile(`(?i)\b(api[_-]?key|token|secret|password|passwd|access[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{8,}["']?`)
+	failureURLUserinfoRe    = regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`)
+	failureBearerRe         = regexp.MustCompile(`(?i)(authorization[ \t]*[:=][ \t]*["']?(?:bearer|basic)[ \t]+)[^\s"',;}\]]+`)
+	failureStandaloneAuthRe = regexp.MustCompile(`(?i)\b(bearer|basic)([ \t]+)[A-Za-z0-9._~+/-]{6,}=*`)
+	failureKVSecretRe       = regexp.MustCompile(`(?i)["']?([a-z0-9_-]*(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token|password|passwd|token|secret))["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^"'\s,;}\]]{4,})`)
 	failureWinTempRe    = regexp.MustCompile(`(?i)[a-z]:\\(?:users\\[^\\\s]+\\appdata\\local\\temp|windows\\temp)\\[^\s:"']+`)
 	failureUnixTempRe   = regexp.MustCompile(`(?:/private)?(?:/tmp|/var/folders|/var/tmp)/[^\s:"']+`)
 	failureFileLineRe   = regexp.MustCompile(`(\.(?:go|py|js|ts|tsx|jsx|rs|java|rb|c|cc|cpp|h|hpp|json|yaml|yml|toml|md)):\d+(?::\d+)?`)
@@ -300,12 +308,25 @@ var (
 	}
 )
 
+func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
 func scrubFailureText(s string) string {
 	out := s
 	for _, re := range failureSecretRes {
 		out = re.ReplaceAllString(out, "[REDACTED]")
 	}
+	out = failureURLUserinfoRe.ReplaceAllString(out, "://[REDACTED]@")
 	out = failureBearerRe.ReplaceAllString(out, "${1}[REDACTED]")
+	out = failureStandaloneAuthRe.ReplaceAllString(out, "${1}${2}[REDACTED]")
 	out = failureKVSecretRe.ReplaceAllString(out, "${1}=[REDACTED]")
 	out = failureWinTempRe.ReplaceAllString(out, "<tmp>")
 	out = failureUnixTempRe.ReplaceAllString(out, "<tmp>")
@@ -756,7 +777,7 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if reg == nil {
 			return "", true, fmt.Errorf("plugin registry unavailable")
 		}
-		manifests := reg.List()
+		manifests := redactPluginManifests(reg.List())
 		out, err := json.MarshalIndent(manifests, "", "  ")
 		if err != nil {
 			return "", true, err
@@ -797,7 +818,7 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if timeoutMS > 0 {
 			text, err = reg.CallToolWithTimeout(ctx, pluginName, toolName, callArgs, time.Duration(timeoutMS)*time.Millisecond)
 		} else {
-			text, err = reg.CallTool(pluginName, toolName, callArgs)
+			text, err = reg.CallToolWithTimeout(ctx, pluginName, toolName, callArgs, plugin.MCPRequestTimeout)
 		}
 		if err != nil {
 			return "", true, err
@@ -928,6 +949,7 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			SpreadHops:          spreadHops,
 			BudgetChars:         budgetChars,
 			MaxTokens:           maxTokens,
+			SkipVectorWrite:     env.readOnly,
 		})
 		if err != nil {
 			return "", true, err
@@ -1249,6 +1271,12 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		origCmdLen := len(command)
+		origErrLen := len(errorOutput)
+		command, cmdTrunc := truncateUTF8Bytes(command, captureFailureMaxCommandBytes)
+		errorOutput, errTrunc := truncateUTF8Bytes(errorOutput, captureFailureMaxErrorBytes)
+		truncated := cmdTrunc || errTrunc
+
 		scrubbedCmd := scrubFailureText(command)
 		scrubbedErr := scrubFailureText(errorOutput)
 		queryTokens, extractedQuery := extractFailureTokens(scrubbedCmd, scrubbedErr)
@@ -1259,8 +1287,9 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			Domain:      domain,
 			Project:     project,
 			Compact:     true,
-			BudgetChars: budgetChars,
-			Limit:       5,
+			BudgetChars:     budgetChars,
+			Limit:           5,
+			SkipVectorWrite: env.readOnly,
 		})
 		if err != nil {
 			return "", true, err
@@ -1291,14 +1320,21 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 				suggestedCue,
 			)
 		}
-		env.log("info", fmt.Sprintf("capture_failure: query=%q matches=%d repeat=%v", extractedQuery, len(compact), isRepeat))
-		return marshalMCPJSON(map[string]any{
+		if truncated {
+			distillHint += fmt.Sprintf(" Note: input truncated to %d KiB command / %d KiB error_output before analysis.", captureFailureMaxCommandBytes/1024, captureFailureMaxErrorBytes/1024)
+		}
+		env.log("info", fmt.Sprintf("capture_failure: cmd_bytes=%d err_bytes=%d domain=%q matches=%d repeat=%v truncated=%v", origCmdLen, origErrLen, domain, len(compact), isRepeat, truncated))
+		out := map[string]any{
 			"extracted_query":   extractedQuery,
 			"matched_lessons":   compact,
 			"is_repeat_failure": isRepeat,
 			"suggested_cue":     suggestedCue,
 			"distill_hint":      distillHint,
-		})
+		}
+		if truncated {
+			out["truncated"] = true
+		}
+		return marshalMCPJSON(out)
 
 	case "harness2_exp_forget":
 		domain, err := mcpStr(args, "domain", "")
@@ -1347,6 +1383,8 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		var absPath string
 		if strings.TrimSpace(path) == "" {
 			absPath, err = defaultAuditPath()
+		} else if env.httpMode {
+			absPath, err = resolveAuditPath(path)
 		} else {
 			absPath, err = filepath.Abs(path)
 		}

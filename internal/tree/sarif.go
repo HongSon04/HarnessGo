@@ -2,6 +2,7 @@ package tree
 
 import (
 	"encoding/json"
+	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -115,13 +116,7 @@ func FormatSARIF(report AuditReport, toolVersion string) ([]byte, error) {
 			ruleLevels[ruleID] = level
 		}
 
-		uri := strings.TrimSpace(f.File)
-		uri = strings.ReplaceAll(uri, "\\", "/")
-		uri = filepath.ToSlash(uri)
-		uri = strings.TrimPrefix(uri, "./")
-		if uri == "" {
-			uri = "."
-		}
+		uri := encodeSARIFURI(f.File)
 
 		var region *sarifRegion
 		if f.Line > 0 {
@@ -181,6 +176,21 @@ func FormatSARIF(report AuditReport, toolVersion string) ([]byte, error) {
 		return nil, err
 	}
 	return append(data, '\n'), nil
+}
+
+func encodeSARIFURI(raw string) string {
+	uri := strings.TrimSpace(raw)
+	uri = strings.ReplaceAll(uri, "\\", "/")
+	uri = filepath.ToSlash(uri)
+	uri = strings.TrimPrefix(uri, "./")
+	if uri == "" || uri == "." {
+		return "."
+	}
+	parts := strings.Split(uri, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
 }
 
 func normalizeSARIFLevel(sev string) string {

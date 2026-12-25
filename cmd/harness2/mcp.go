@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"harness2/internal/config"
 	"harness2/internal/demo"
@@ -162,13 +164,17 @@ func parseMCPConfig(args []string) (mcpConfig, error) {
 			}
 			cfg.httpAddr = val
 		case arg == "--auth-token":
-			if i+1 >= len(args) || args[i+1] == "" {
+			if i+1 >= len(args) {
 				return cfg, fmt.Errorf("--auth-token requires a non-empty token")
 			}
-			cfg.authToken = args[i+1]
+			val := strings.TrimSpace(args[i+1])
+			if val == "" {
+				return cfg, fmt.Errorf("--auth-token requires a non-empty token")
+			}
+			cfg.authToken = val
 			i++
 		case strings.HasPrefix(arg, "--auth-token="):
-			val := strings.TrimPrefix(arg, "--auth-token=")
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--auth-token="))
 			if val == "" {
 				return cfg, fmt.Errorf("--auth-token requires a non-empty token")
 			}
@@ -270,13 +276,40 @@ const (
 	dispatchInvalidReq
 )
 
+const mcpCompletionCacheTTL = 2 * time.Second
+
+type completionCache struct {
+	mu        sync.Mutex
+	domains   []string
+	projects  []string
+	fetchedAt time.Time
+}
+
+func (c *completionCache) lists() (domains, projects []string) {
+	if c == nil {
+		return completionDomains(), completionProjects()
+	}
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.fetchedAt.IsZero() && now.Sub(c.fetchedAt) < mcpCompletionCacheTTL {
+		return c.domains, c.projects
+	}
+	c.domains = completionDomains()
+	c.projects = completionProjects()
+	c.fetchedAt = now
+	return c.domains, c.projects
+}
+
 type mcpServer struct {
 	reg         *plugin.Registry
 	errOut      io.Writer
 	profileName string
 	readOnly    bool
+	httpMode    bool
 	sem         chan struct{}
 	wg          sync.WaitGroup
+	compCache   completionCache
 }
 
 func newMCPServer(reg *plugin.Registry, errOut io.Writer, cfg mcpConfig) *mcpServer {
@@ -516,7 +549,16 @@ func (sess *mcpSession) dispatchLine(parentCtx context.Context, line []byte, sin
 		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 
 	case "completion/complete":
-		res, errCode, errMsg := mcpCompletionComplete(req.Params)
+		select {
+		case sess.srv.sem <- struct{}{}:
+		default:
+			sendMCPError(sink, req.ID, -32000, "server busy: max concurrency reached")
+			return dispatchResponded
+		}
+		res, errCode, errMsg := func() (map[string]any, int, string) {
+			defer func() { <-sess.srv.sem }()
+			return mcpCompletionCompleteCached(req.Params, &sess.srv.compCache)
+		}()
 		if errCode != 0 {
 			sendMCPError(sink, req.ID, errCode, errMsg)
 			return dispatchResponded
@@ -715,6 +757,8 @@ func (sess *mcpSession) handleToolCall(parentCtx context.Context, id json.RawMes
 	protoVer := sess.protocolVersion()
 	extraEnv := mcpExtraEnv{
 		profileName: s.profileName,
+		httpMode:    s.httpMode,
+		readOnly:    s.readOnly,
 		notifyToolsChange: func() {
 			sink.sendNotification("notifications/tools/list_changed", nil)
 		},
@@ -804,8 +848,21 @@ func (s *mcpServer) listAllTools() []map[string]any {
 	if s.reg == nil {
 		return out
 	}
+	var running map[string]bool
+	if s.readOnly {
+		health := s.reg.Health()
+		running = make(map[string]bool, len(health))
+		for _, h := range health {
+			if h.Running {
+				running[h.Name] = true
+			}
+		}
+	}
 	for _, m := range s.reg.List() {
 		if m.Entry == "" {
+			continue
+		}
+		if s.readOnly && !running[m.Name] {
 			continue
 		}
 		ptools, err := s.reg.Tools(m.Name)
@@ -846,7 +903,7 @@ func (s *mcpServer) callPluginToolSafe(ctx context.Context, pluginName, toolName
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return s.reg.CallTool(pluginName, toolName, args)
+	return s.reg.CallToolWithTimeout(ctx, pluginName, toolName, args, plugin.MCPRequestTimeout)
 }
 
 func negotiateMCPVersion(params json.RawMessage) string {
@@ -967,7 +1024,15 @@ func tools() []map[string]any {
 	}
 }
 
+func resolveAuditPath(path string) (string, error) {
+	return resolveAllowedPath(path, true)
+}
+
 func resolveDemoOutput(output string) (string, error) {
+	return resolveAllowedPath(output, false)
+}
+
+func resolveAllowedPath(output string, allowEqual bool) (string, error) {
 	if strings.ContainsRune(output, 0) {
 		return "", fmt.Errorf("output path contains null byte")
 	}
@@ -995,7 +1060,7 @@ func resolveDemoOutput(output string) (string, error) {
 			allowed = append(allowed, cwd)
 		}
 		for _, root := range allowed {
-			if isWithinDir(root, absTarget) {
+			if isWithinDirMode(root, absTarget, allowEqual) {
 				return absTarget, nil
 			}
 		}
@@ -1006,13 +1071,17 @@ func resolveDemoOutput(output string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !isWithinDir(absBase, absTarget) {
+	if !isWithinDirMode(absBase, absTarget, allowEqual) {
 		return "", fmt.Errorf("output path %q escapes base directory %q", output, absBase)
 	}
 	return absTarget, nil
 }
 
 func isWithinDir(base, target string) bool {
+	return isWithinDirMode(base, target, false)
+}
+
+func isWithinDirMode(base, target string, allowEqual bool) bool {
 	absBase, err := filepath.Abs(base)
 	if err != nil {
 		return false
@@ -1022,16 +1091,20 @@ func isWithinDir(base, target string) bool {
 		return false
 	}
 	rel, err := filepath.Rel(absBase, absTarget)
-	if err != nil || filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	if err != nil || filepath.IsAbs(rel) || (!allowEqual && rel == ".") || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return false
 	}
-	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
-		if realTarget, err := evalExistingSymlinks(absTarget); err == nil {
-			realRel, err := filepath.Rel(realBase, realTarget)
-			if err != nil || filepath.IsAbs(realRel) || realRel == "." || realRel == ".." || strings.HasPrefix(realRel, ".."+string(os.PathSeparator)) {
-				return false
-			}
-		}
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return false
+	}
+	realTarget, err := evalExistingSymlinks(absTarget)
+	if err != nil {
+		return false
+	}
+	realRel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || filepath.IsAbs(realRel) || (!allowEqual && realRel == ".") || realRel == ".." || strings.HasPrefix(realRel, ".."+string(os.PathSeparator)) {
+		return false
 	}
 	return true
 }
@@ -1039,19 +1112,34 @@ func isWithinDir(base, target string) bool {
 func evalExistingSymlinks(p string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return resolved, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	} else if _, lerr := os.Lstat(p); lerr == nil {
+		return "", err
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", lerr
 	}
 	cur := p
 	var suffix []string
 	for {
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p, os.ErrNotExist
+			return "", os.ErrNotExist
 		}
 		suffix = append([]string{filepath.Base(cur)}, suffix...)
 		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
 			parts := append([]string{resolved}, suffix...)
 			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if _, lerr := os.Lstat(cur); lerr == nil {
+			return "", err
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
 		}
 	}
 }

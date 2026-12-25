@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -67,6 +68,9 @@ var (
 		{label: "ghu_/ghr_ GitHub token", re: regexp.MustCompile(`gh[ur]_[A-Za-z0-9]{20,}`)},
 		{label: "github_pat_ GitHub token", re: regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`)},
 		{label: "AKIA AWS access key", re: regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
+		{label: "ASIA AWS STS access key", re: regexp.MustCompile(`ASIA[0-9A-Z]{16}`)},
+		{label: "JWT token", re: regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`)},
+		{label: "URL embedded credentials", re: regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`)},
 		{label: "private key header", re: regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)},
 		{label: "xox Slack token", re: regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`)},
 		{label: "glpat- GitLab token", re: regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`)},
@@ -113,36 +117,12 @@ func AuditAntigravityHarness(dir string) AuditReport {
 
 func readAuditFile(dir, rel string, report *AuditReport) (string, bool, error) {
 	full := filepath.Join(dir, filepath.FromSlash(rel))
-	if lst, lerr := os.Lstat(full); lerr == nil && lst.Mode()&os.ModeSymlink != 0 {
-		absDir, err := filepath.Abs(dir)
-		if err != nil {
-			return "", true, fmt.Errorf("cannot resolve harness directory: %w", err)
-		}
-		realDir, err := filepath.EvalSymlinks(absDir)
-		if err != nil {
-			return "", true, fmt.Errorf("cannot resolve harness directory symlinks: %w", err)
-		}
-		realFull, err := filepath.EvalSymlinks(full)
-		if err != nil {
-			return "", true, fmt.Errorf("symlink escapes harness directory or cannot be resolved: %w", err)
-		}
-		relCheck, err := filepath.Rel(realDir, realFull)
-		if err != nil || relCheck == ".." || filepath.IsAbs(relCheck) || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-			return "", true, fmt.Errorf("symlink escapes harness directory")
-		}
-	}
-	st, err := os.Stat(full)
-	if err != nil {
-		if os.IsNotExist(err) {
+	lst, lerr := os.Lstat(full)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
 			return "", false, nil
 		}
-		return "", false, err
-	}
-	if st.IsDir() {
-		return "", false, fmt.Errorf("expected file, found directory")
-	}
-	if st.Size() > maxAuditFileBytes {
-		return "", true, fmt.Errorf("file size %d exceeds limit of %d bytes", st.Size(), maxAuditFileBytes)
+		return "", false, lerr
 	}
 
 	absDir, err := filepath.Abs(dir)
@@ -155,6 +135,9 @@ func readAuditFile(dir, rel string, report *AuditReport) (string, bool, error) {
 	}
 	realFull, err := filepath.EvalSymlinks(full)
 	if err != nil {
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return "", true, fmt.Errorf("symlink escapes harness directory or cannot be resolved: %w", err)
+		}
 		return "", true, fmt.Errorf("cannot resolve file symlinks: %w", err)
 	}
 	relCheck, err := filepath.Rel(realDir, realFull)
@@ -162,7 +145,24 @@ func readAuditFile(dir, rel string, report *AuditReport) (string, bool, error) {
 		return "", true, fmt.Errorf("symlink escapes harness directory")
 	}
 
-	raw, err := os.ReadFile(full)
+	st, err := os.Stat(realFull)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	if st.IsDir() {
+		return "", false, fmt.Errorf("expected file, found directory")
+	}
+	if !st.Mode().IsRegular() {
+		return "", true, fmt.Errorf("expected regular file, got mode %s", st.Mode().Type())
+	}
+	if st.Size() > maxAuditFileBytes {
+		return "", true, fmt.Errorf("file size %d exceeds limit of %d bytes", st.Size(), maxAuditFileBytes)
+	}
+
+	raw, err := os.ReadFile(realFull)
 	if err != nil {
 		return "", true, err
 	}
@@ -483,16 +483,45 @@ func auditMCPConfig(dir string, report *AuditReport) {
 			report.Errors = append(report.Errors, fmt.Sprintf("%s: server %q requires either non-empty \"command\" or \"url\"/\"serverUrl\"", rel, name))
 			continue
 		}
-		lower := strings.ToLower(endpoint)
-		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
-			report.Errors = append(report.Errors, fmt.Sprintf("%s: server %q url %q must start with http:// or https://", rel, name, endpoint))
-			continue
-		}
-		parsed, err := url.Parse(endpoint)
-		if err != nil || parsed.Host == "" {
-			report.Errors = append(report.Errors, fmt.Sprintf("%s: server %q url %q must have a valid non-empty host", rel, name, endpoint))
+		seenEndpoints := map[string]bool{}
+		for _, ep := range []string{urlVal, serverURL} {
+			if ep == "" || seenEndpoints[ep] {
+				continue
+			}
+			seenEndpoints[ep] = true
+			lower := strings.ToLower(ep)
+			if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+				report.Errors = append(report.Errors, fmt.Sprintf("%s: server %q url %q must start with http:// or https://", rel, name, ep))
+				continue
+			}
+			parsed, err := url.Parse(ep)
+			if err != nil || parsed.Host == "" {
+				report.Errors = append(report.Errors, fmt.Sprintf("%s: server %q url %q must have a valid non-empty host", rel, name, ep))
+				continue
+			}
+			if isCleartextNonLoopbackHTTP(parsed) {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("%s: server %q uses cleartext non-loopback HTTP URL %q (prefer https://)", rel, name, parsed.Redacted()))
+			}
 		}
 	}
+}
+
+func isCleartextNonLoopbackHTTP(u *url.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	return !isLoopbackHostname(u.Hostname())
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func checkMCPCommand(dir, cmd string) (string, error) {
@@ -534,8 +563,13 @@ func auditHooksJSON(dir string, report *AuditReport) {
 	}
 	report.Stats.HooksJSON = true
 
-	if _, err := parseJSONObject(content); err != nil {
+	obj, err := parseJSONObject(content)
+	if err != nil {
 		report.Errors = append(report.Errors, fmt.Sprintf("%s: invalid JSON object: %v", rel, err))
+		return
+	}
+	for _, m := range findSuspiciousHookCommands(obj) {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%s: hook %s command contains suspicious pattern (%s)", rel, m.label, m.patLabel))
 	}
 }
 

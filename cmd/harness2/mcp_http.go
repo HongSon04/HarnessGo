@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,14 +24,22 @@ import (
 )
 
 const (
-	maxHTTPSessions    = 256
-	maxHTTPRequestBody = 4 * 1024 * 1024
-	httpSessionIdleTTL = 30 * time.Minute
-	httpSSEKeepalive   = 15 * time.Second
-	httpHeaderSession  = "Mcp-Session-Id"
-	httpHeaderProtoVer = "MCP-Protocol-Version"
-	httpNotifBufSize   = 256
-	httpSSEBufSize     = 64
+	maxHTTPSessions          = 256
+	maxSubscribersPerSession = 4
+	maxHTTPRequestBody       = 4 * 1024 * 1024
+	httpSessionIdleTTL       = 30 * time.Minute
+	httpSSEKeepalive         = 15 * time.Second
+	httpReadTimeout          = 30 * time.Second
+	httpSSEWriteTimeout      = 10 * time.Second
+	httpHeaderSession        = "Mcp-Session-Id"
+	httpHeaderProtoVer       = "MCP-Protocol-Version"
+	httpNotifBufSize         = 256
+	httpSSEBufSize           = 64
+)
+
+var (
+	errHTTPSessionClosed     = errors.New("session not found")
+	errTooManySSESubscribers = errors.New("too many SSE subscribers for session")
 )
 
 func isLoopbackHost(host string) bool {
@@ -64,6 +74,33 @@ func validateMCPHTTPConfig(cfg mcpConfig) error {
 		}
 	}
 	return nil
+}
+
+func isAllowedLoopbackHostHeader(hostHeader, boundPort string) bool {
+	hostHeader = strings.TrimSpace(hostHeader)
+	if hostHeader == "" || strings.HasSuffix(hostHeader, ":") {
+		return false
+	}
+	var host, port string
+	if h, p, err := net.SplitHostPort(hostHeader); err == nil {
+		host, port = h, p
+	} else if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
+		host = hostHeader[1 : len(hostHeader)-1]
+	} else if strings.Contains(hostHeader, ":") {
+		if ip := net.ParseIP(hostHeader); ip == nil {
+			return false
+		}
+		host = hostHeader
+	} else {
+		host = hostHeader
+	}
+	if !isLoopbackHost(host) {
+		return false
+	}
+	if boundPort != "" && boundPort != "0" && port != "" && port != boundPort {
+		return false
+	}
+	return true
 }
 
 func isAllowedOrigin(origin string) bool {
@@ -156,15 +193,18 @@ func (hs *httpSession) idleFor(now time.Time) time.Duration {
 	return now.Sub(time.Unix(0, last))
 }
 
-func (hs *httpSession) subscribe() (chan []byte, bool) {
+func (hs *httpSession) subscribe() (chan []byte, error) {
 	ch := make(chan []byte, httpSSEBufSize)
 	hs.sseMu.Lock()
 	defer hs.sseMu.Unlock()
 	if hs.closed {
-		return nil, false
+		return nil, errHTTPSessionClosed
+	}
+	if len(hs.subs) >= maxSubscribersPerSession {
+		return nil, errTooManySSESubscribers
 	}
 	hs.subs[ch] = struct{}{}
-	return ch, true
+	return ch, nil
 }
 
 func (hs *httpSession) unsubscribe(ch chan []byte) {
@@ -299,24 +339,44 @@ func (c *httpRequestSink) finish() {
 }
 
 type mcpHTTPHandler struct {
-	srv         *mcpServer
-	authToken   string
-	maxSessions int
-	idleTTL     time.Duration
-	keepalive   time.Duration
+	srv           *mcpServer
+	hasAuth       bool
+	authTokenHash [sha256.Size]byte
+	allowRemote   bool
+	boundPort     string
+	maxSessions   int
+	idleTTL       time.Duration
+	keepalive     time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*httpSession
 }
 
 func newMCPHTTPHandler(reg *plugin.Registry, cfg mcpConfig, errOut io.Writer) *mcpHTTPHandler {
+	srv := newMCPServer(reg, errOut, cfg)
+	srv.httpMode = true
+	tok := strings.TrimSpace(cfg.authToken)
+	var tokHash [sha256.Size]byte
+	hasAuth := tok != ""
+	if hasAuth {
+		tokHash = sha256.Sum256([]byte(tok))
+	}
+	var boundPort string
+	if strings.TrimSpace(cfg.httpAddr) != "" {
+		if _, p, err := net.SplitHostPort(cfg.httpAddr); err == nil {
+			boundPort = p
+		}
+	}
 	return &mcpHTTPHandler{
-		srv:         newMCPServer(reg, errOut, cfg),
-		authToken:   cfg.authToken,
-		maxSessions: maxHTTPSessions,
-		idleTTL:     httpSessionIdleTTL,
-		keepalive:   httpSSEKeepalive,
-		sessions:    map[string]*httpSession{},
+		srv:           srv,
+		hasAuth:       hasAuth,
+		authTokenHash: tokHash,
+		allowRemote:   cfg.allowRemote,
+		boundPort:     boundPort,
+		maxSessions:   maxHTTPSessions,
+		idleTTL:       httpSessionIdleTTL,
+		keepalive:     httpSSEKeepalive,
+		sessions:      map[string]*httpSession{},
 	}
 }
 
@@ -334,14 +394,23 @@ func (h *mcpHTTPHandler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *mcpHTTPHandler) handleMCP(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" && !isAllowedOrigin(origin) {
+	if !h.allowRemote && !isAllowedLoopbackHostHeader(r.Host, h.boundPort) {
+		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
+
+	if originVals := r.Header.Values("Origin"); len(originVals) > 1 {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	} else if len(originVals) == 1 && originVals[0] != "" && !isAllowedOrigin(originVals[0]) {
 		http.Error(w, "forbidden origin", http.StatusForbidden)
 		return
 	}
 
-	if h.authToken != "" {
+	if h.hasAuth {
 		got, ok := extractBearerToken(r.Header.Get("Authorization"))
-		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(h.authToken)) != 1 {
+		gotHash := sha256.Sum256([]byte(got))
+		if !ok || subtle.ConstantTimeCompare(gotHash[:], h.authTokenHash[:]) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -500,14 +569,61 @@ func writeJSONResponseHTTP(w http.ResponseWriter, resp *mcpResponse) {
 	_, _ = w.Write([]byte{'\n'})
 }
 
-func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, payload []byte) {
-	_, _ = w.Write([]byte("event: message\ndata: "))
-	_, _ = w.Write(payload)
-	_, _ = w.Write([]byte("\n\n"))
+func setSSEWriteDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(httpSSEWriteTimeout))
+}
+
+func writeSSEEvent(w http.ResponseWriter, flusher http.Flusher, payload []byte) error {
+	setSSEWriteDeadline(w)
+	if _, err := w.Write([]byte("event: message\ndata: ")); err != nil {
+		return err
+	}
+	if _, err := w.Write(payload); err != nil {
+		return err
+	}
+	if _, err := w.Write([]byte("\n\n")); err != nil {
+		return err
+	}
 	flusher.Flush()
+	return nil
+}
+
+func writeSSEKeepalive(w http.ResponseWriter, flusher http.Flusher) error {
+	setSSEWriteDeadline(w)
+	if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+func hasNonEmptyRPCID(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return strings.TrimSpace(s) != ""
+		}
+		return false
+	}
+	return true
 }
 
 func (h *mcpHTTPHandler) handlePost(w http.ResponseWriter, r *http.Request) {
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) != 1 {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(ctVals[0])
+	if err != nil || !strings.EqualFold(mediaType, "application/json") {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxHTTPRequestBody)
 	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -546,6 +662,10 @@ func (h *mcpHTTPHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 	reqSessionID := strings.TrimSpace(r.Header.Get(httpHeaderSession))
 	var hs *httpSession
 	if envelope.Method == "initialize" {
+		if !hasNonEmptyRPCID(envelope.ID) {
+			writeJSONRPCErrorHTTP(w, http.StatusBadRequest, envelope.ID, -32600, "invalid request: initialize requires a non-empty id")
+			return
+		}
 		var status int
 		hs, status, err = h.createSession()
 		if err != nil {
@@ -631,19 +751,22 @@ func (h *mcpHTTPHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sseStarted = true
+		setSSEWriteDeadline(w)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.WriteHeader(http.StatusOK)
 		flusher.Flush()
 	}
-	drainNotifs := func() {
+	drainNotifs := func() bool {
 		for {
 			select {
 			case msg := <-callSink.notifCh:
-				writeSSEEvent(w, flusher, msg)
+				if err := writeSSEEvent(w, flusher, msg); err != nil {
+					return false
+				}
 			default:
-				return
+				return true
 			}
 		}
 	}
@@ -652,18 +775,22 @@ func (h *mcpHTTPHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		writeSSEEvent(w, flusher, data)
+		_ = writeSSEEvent(w, flusher, data)
 	}
 
 	for {
 		select {
 		case msg := <-callSink.notifCh:
 			startSSE()
-			writeSSEEvent(w, flusher, msg)
+			if err := writeSSEEvent(w, flusher, msg); err != nil {
+				return
+			}
 		case resp := <-callSink.respCh:
 			if sseStarted || len(callSink.notifCh) > 0 {
 				startSSE()
-				drainNotifs()
+				if !drainNotifs() {
+					return
+				}
 				writeSSEResp(resp)
 				return
 			}
@@ -672,7 +799,9 @@ func (h *mcpHTTPHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 		case <-callSink.doneCh:
 			if len(callSink.notifCh) > 0 {
 				startSSE()
-				drainNotifs()
+				if !drainNotifs() {
+					return
+				}
 			}
 			select {
 			case resp := <-callSink.respCh:
@@ -709,13 +838,18 @@ func (h *mcpHTTPHandler) handleGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	ch, ok := hs.subscribe()
-	if !ok {
+	ch, err := hs.subscribe()
+	if err != nil {
+		if errors.Is(err, errTooManySSESubscribers) {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
 		http.Error(w, "session not found", http.StatusNotFound)
 		return
 	}
 	defer hs.unsubscribe(ch)
 
+	setSSEWriteDeadline(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -735,12 +869,13 @@ func (h *mcpHTTPHandler) handleGet(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			hs.touch()
-			writeSSEEvent(w, flusher, msg)
+			if err := writeSSEEvent(w, flusher, msg); err != nil {
+				return
+			}
 		case <-ticker.C:
-			hs.touch()
-			_, _ = io.WriteString(w, ": keepalive\n\n")
-			flusher.Flush()
+			if err := writeSSEKeepalive(w, flusher); err != nil {
+				return
+			}
 		case <-r.Context().Done():
 			return
 		}
@@ -768,6 +903,9 @@ func serveMCPHTTP(ctx context.Context, reg *plugin.Registry, cfg mcpConfig, errO
 		fmt.Fprintf(errOut, "error: %v\n", err)
 		return 1
 	}
+	if host, _, err := net.SplitHostPort(cfg.httpAddr); err == nil && cfg.allowRemote && !isLoopbackHost(host) {
+		fmt.Fprintf(errOut, "warning: serving MCP over cleartext HTTP on non-loopback address %s; place it behind a TLS reverse proxy (Caddy, nginx, or WireGuard)\n", cfg.httpAddr)
+	}
 	handler := newMCPHTTPHandler(reg, cfg, errOut)
 	janitorCtx, stopJanitor := context.WithCancel(ctx)
 	defer stopJanitor()
@@ -778,9 +916,13 @@ func serveMCPHTTP(ctx context.Context, reg *plugin.Registry, cfg mcpConfig, errO
 		fmt.Fprintf(errOut, "error: listening on %s: %v\n", cfg.httpAddr, err)
 		return 1
 	}
+	if _, port, err := net.SplitHostPort(ln.Addr().String()); err == nil {
+		handler.boundPort = port
+	}
 	srv := &http.Server{
 		Handler:           handler.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       httpReadTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
 

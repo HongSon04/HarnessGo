@@ -303,8 +303,18 @@ func cmdHooksInit(args []string) int {
 			fmt.Fprintf(os.Stderr, "error: creating directory for %s: %v\n", p.rel, err)
 			return 1
 		}
-		if err := os.WriteFile(p.full, []byte(p.content), 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "error: writing %s: %v\n", p.rel, err)
+		if err := checkNoEscapingSymlinkParent(absOut, p.rel); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		var writeErr error
+		if !force {
+			writeErr = writeHookFileExclusive(p.full, []byte(p.content))
+		} else {
+			writeErr = writeHookFileAtomic(p.full, []byte(p.content))
+		}
+		if writeErr != nil {
+			fmt.Fprintf(os.Stderr, "error: writing %s: %v\n", p.rel, writeErr)
 			return 1
 		}
 		action := "created"
@@ -314,6 +324,72 @@ func cmdHooksInit(args []string) int {
 		fmt.Printf("%s: %s\n", action, p.full)
 	}
 	return 0
+}
+
+func writeHookFileExclusive(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	return f.Close()
+}
+
+func writeHookFileAtomic(path string, data []byte) error {
+	if err := rejectSymlinkOrDir(path); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".harness2-hook-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := rejectSymlinkOrDir(path); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func rejectSymlinkOrDir(path string) error {
+	lst, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if lst.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to overwrite symlink %s", path)
+	}
+	if lst.IsDir() {
+		return fmt.Errorf("target path %s is a directory", path)
+	}
+	return nil
 }
 
 func safeJoinWithin(root, rel string) (string, error) {
@@ -334,8 +410,14 @@ func safeJoinWithin(root, rel string) (string, error) {
 
 func checkNoEscapingSymlinkParent(root, rel string) error {
 	realRoot := root
-	if r, err := filepath.EvalSymlinks(root); err == nil {
+	if _, statErr := os.Lstat(root); statErr == nil {
+		r, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return fmt.Errorf("resolving output directory %s: %w", root, err)
+		}
 		realRoot = r
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("inspecting output directory %s: %w", root, statErr)
 	}
 	parts := strings.Split(filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel))), "/")
 	cur := root

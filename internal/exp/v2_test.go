@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestStemmerAndSynonyms(t *testing.T) {
@@ -504,4 +505,278 @@ func TestSetCacheTTL(t *testing.T) {
 		t.Fatalf("Search2 cached: res=%+v err=%v", res2, err)
 	}
 	s.SetCacheTTL(0)
+}
+
+func TestSearchQueryCapAndTriHitsSaturation(t *testing.T) {
+	// Rune-safe byte truncation never splits multi-byte UTF-8 characters.
+	vn := strings.Repeat("tiếng", 900) // > 4096 bytes with multi-byte rune
+	capped := truncateUTF8Bytes(vn, maxQueryBytes)
+	if len(capped) > maxQueryBytes {
+		t.Fatalf("truncateUTF8Bytes exceeded cap: %d > %d", len(capped), maxQueryBytes)
+	}
+	if !utf8.ValidString(capped) {
+		t.Fatal("truncateUTF8Bytes produced invalid UTF-8")
+	}
+
+	s := NewStore(t.TempDir())
+	rec, err := s.Add(ExperienceRecord{
+		Domain:   "search",
+		Cue:      "alpha000unique marker record",
+		Lesson:   "Ensure long queries remain bounded and fast",
+		Evidence: "Verified with regression test",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+
+	// Build a >5000-byte query containing >600 distinct trigrams.
+	var sb strings.Builder
+	sb.WriteString("alpha000unique ")
+	for i := 0; i < 700; i++ {
+		sb.WriteString("q")
+		sb.WriteRune(rune('a' + (i / 26) % 26))
+		sb.WriteRune(rune('a' + i%26))
+		sb.WriteRune(rune('0' + (i % 10)))
+		sb.WriteString("xyz ")
+	}
+	longQ := sb.String()
+	if len(longQ) <= maxQueryBytes {
+		t.Fatalf("expected long query > %d bytes, got %d", maxQueryBytes, len(longQ))
+	}
+	res, err := s.Search(longQ, "", 5)
+	if err != nil {
+		t.Fatalf("Search long query: %v", err)
+	}
+	if len(res) == 0 || res[0].Record.ID != rec.ID {
+		t.Fatalf("expected rec %s for long query, got %+v", rec.ID, res)
+	}
+}
+
+func TestSelfSupersedeViaDomainAliasBlocked(t *testing.T) {
+	s := NewStore(t.TempDir())
+	other, err := s.Add(ExperienceRecord{
+		ID:       "other-id",
+		Domain:   "a/b",
+		Cue:      "Old alias target record",
+		Lesson:   "Old lesson",
+		Evidence: "Old evidence",
+	})
+	if err != nil {
+		t.Fatalf("Add other: %v", err)
+	}
+
+	res, err := s.AddWithOptions(ExperienceRecord{
+		ID:       "self-id",
+		Domain:   "a/b",
+		Cue:      "New alias record",
+		Lesson:   "Should not supersede itself",
+		Evidence: "Verified alias handling",
+	}, AddRecordOptions{
+		Supersedes: []string{"a__b/self-id", "a__b/" + other.ID},
+	})
+	if err != nil {
+		t.Fatalf("AddWithOptions self-id: %v", err)
+	}
+
+	gotSelf, ok, err := s.Get("a/b", res.Record.ID)
+	if err != nil || !ok {
+		t.Fatalf("Get self: ok=%v err=%v", ok, err)
+	}
+	if gotSelf.Status == statusSuperseded || gotSelf.SupersededBy != "" {
+		t.Fatalf("record superseded itself via domain alias: %+v", gotSelf)
+	}
+
+	gotOther, ok, err := s.Get("a/b", other.ID)
+	if err != nil || !ok {
+		t.Fatalf("Get other: ok=%v err=%v", ok, err)
+	}
+	if gotOther.Status != statusSuperseded || gotOther.SupersededBy != "a/b/self-id" {
+		t.Fatalf("expected alias target other-id to be superseded, got %+v", gotOther)
+	}
+}
+
+func TestConsolidateMergedKeeperNotArchivedAndStatsNoDoubleCount(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if _, err := s.AddWithOptions(ExperienceRecord{
+		ID:         "keeper",
+		Domain:     "ops",
+		Cue:        "Redis cluster failover timeout retry backoff",
+		Lesson:     "Tune cluster node timeout and jitter",
+		Evidence:   "Run one",
+		Confidence: "high",
+		Hits:       3,
+		StaleCount: 2,
+	}, AddRecordOptions{SkipSimilarCheck: true}); err != nil {
+		t.Fatalf("Add keeper: %v", err)
+	}
+	if _, err := s.AddWithOptions(ExperienceRecord{
+		ID:         "dup",
+		Domain:     "ops",
+		Cue:        "Redis cluster failover timeout retry",
+		Lesson:     "Tune cluster node timeout and jitter carefully",
+		Evidence:   "Run two",
+		Confidence: "medium",
+		Hits:       4,
+		StaleCount: 2,
+	}, AddRecordOptions{SkipSimilarCheck: true}); err != nil {
+		t.Fatalf("Add dup: %v", err)
+	}
+
+	report, err := s.Consolidate(ConsolidateOptions{DryRun: false})
+	if err != nil {
+		t.Fatalf("Consolidate: %v", err)
+	}
+	if report.MergedCount != 1 || report.SupersededCount != 1 {
+		t.Fatalf("expected 1 merge/supersede, got %+v", report)
+	}
+	if report.ArchivedCount != 0 {
+		t.Fatalf("merged keeper must not be archived in same pass, got report=%+v", report)
+	}
+
+	gotKeeper, ok, err := s.Get("ops", "keeper")
+	if err != nil || !ok {
+		t.Fatalf("Get keeper: ok=%v err=%v", ok, err)
+	}
+	if gotKeeper.Status == statusArchived {
+		t.Fatalf("keeper was immediately archived after merge: %+v", gotKeeper)
+	}
+	if gotKeeper.Hits != 7 || gotKeeper.StaleCount != 4 {
+		t.Fatalf("expected merged counters hits=7 stale=4, got %+v", gotKeeper)
+	}
+
+	stats, err := s.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	// Superseded dup counters must NOT be double-counted alongside active keeper.
+	if stats.TotalHits != 7 || stats.TotalStale != 4 || stats.TotalHelpful != 0 {
+		t.Fatalf("Stats double-counted superseded record: %+v", stats)
+	}
+}
+
+func TestRecordsFileSecurityAndWindowsReservedDomains(t *testing.T) {
+	s := NewStore(t.TempDir())
+	badDomains := []string{
+		"CON", "con.txt", "PRN", "AUX", "NUL",
+		"COM1", "com9", "LPT1", "lpt9.json",
+		"foo:bar", "foo.", "a/CON", "a./b",
+	}
+	for _, dom := range badDomains {
+		if _, err := s.Add(ExperienceRecord{
+			Domain:   dom,
+			Cue:      "Bad domain cue",
+			Lesson:   "Should fail",
+			Evidence: "Blocked by resolveDomainDir",
+		}); err == nil {
+			t.Errorf("expected domain %q to be rejected, got nil", dom)
+		}
+	}
+
+	// Expanded secretPatterns: AWS STS ASIA..., JWT eyJ..., URL userinfo.
+	secrets := []struct {
+		name string
+		val  string
+	}{
+		{"aws_sts", "ASIA" + "1234567890ABCDEF"},
+		{"jwt", "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"},
+		{"url_userinfo", "postgres://" + "appuser" + ":" + "s3cr3tpw" + "@db.internal:5432/prod"},
+	}
+	for _, tc := range secrets {
+		if _, err := s.Add(ExperienceRecord{
+			Domain:   "sec",
+			Cue:      "Secret check " + tc.name,
+			Lesson:   tc.val,
+			Evidence: "Blocked",
+		}); err == nil {
+			t.Errorf("expected secret %s to be rejected, got nil", tc.name)
+		}
+	}
+
+	// Oversized records.json (> 32 MiB) rejected cleanly.
+	bigPath := filepath.Join(t.TempDir(), recordsFileName)
+	bigFile, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatalf("create big records.json: %v", err)
+	}
+	if err := bigFile.Truncate(maxRecordsFileBytes + 1); err != nil {
+		_ = bigFile.Close()
+		t.Fatalf("truncate big records.json: %v", err)
+	}
+	_ = bigFile.Close()
+	if _, err := readRecordsFile(bigPath); err == nil {
+		t.Fatal("expected oversize records.json to be rejected")
+	}
+
+	// Symlinked records.json rejected cleanly.
+	targetPath := filepath.Join(t.TempDir(), "real.json")
+	if err := os.WriteFile(targetPath, []byte("[]"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	symPath := filepath.Join(t.TempDir(), recordsFileName)
+	if err := os.Symlink(targetPath, symPath); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+	if _, err := readRecordsFile(symPath); err == nil {
+		t.Fatal("expected symlinked records.json to be rejected")
+	}
+}
+
+func TestCacheGenAndListNames(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "zeta",
+		Project:  "proj-b",
+		Cue:      "Zeta cue",
+		Lesson:   "Zeta lesson",
+		Evidence: "Zeta ev",
+	}); err != nil {
+		t.Fatalf("Add zeta: %v", err)
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "alpha",
+		Project:  "proj-a",
+		Cue:      "Alpha cue",
+		Lesson:   "Alpha lesson",
+		Evidence: "Alpha ev",
+	}); err != nil {
+		t.Fatalf("Add alpha: %v", err)
+	}
+
+	domains, err := s.ListDomainNames()
+	if err != nil {
+		t.Fatalf("ListDomainNames: %v", err)
+	}
+	if strings.Join(domains, ",") != "alpha,zeta" {
+		t.Fatalf("unexpected ListDomainNames: %v", domains)
+	}
+
+	projects, err := s.ListProjectNames()
+	if err != nil {
+		t.Fatalf("ListProjectNames: %v", err)
+	}
+	if strings.Join(projects, ",") != "proj-a,proj-b" {
+		t.Fatalf("unexpected ListProjectNames: %v", projects)
+	}
+
+	s.cacheMu.Lock()
+	gen1 := s.cacheGen
+	s.cacheMu.Unlock()
+	if gen1 == 0 {
+		t.Fatal("expected cacheGen > 0 after writes and scans")
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "beta",
+		Project:  "proj-a",
+		Cue:      "Beta cue",
+		Lesson:   "Beta lesson",
+		Evidence: "Beta ev",
+	}); err != nil {
+		t.Fatalf("Add beta: %v", err)
+	}
+	s.cacheMu.Lock()
+	gen2 := s.cacheGen
+	s.cacheMu.Unlock()
+	if gen2 <= gen1 {
+		t.Fatalf("expected cacheGen to increase: gen1=%d gen2=%d", gen1, gen2)
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1830,8 +1831,8 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 }
 
 func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
-	if version != "0.6.0" {
-		t.Fatalf("version = %q, want 0.6.0", version)
+	if version != "1.0.0" {
+		t.Fatalf("version = %q, want 1.0.0", version)
 	}
 	t.Setenv("HARNESS2_HOME", t.TempDir())
 	reg := newTestRegistry(t)
@@ -2657,5 +2658,334 @@ func TestMCPExpCaptureFailureScrubbingAndRecall(t *testing.T) {
 		if txt, isErr := toolResultText(t, respByID(t, resps, id)); !isErr {
 			t.Errorf("capture_failure id=%s expected isError=true, got ok: %s", id, txt)
 		}
+	}
+}
+
+func TestMCPPluginConfigRedacted(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	t.Setenv("HARNESS2_HOME", home)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	dir := filepath.Join(pluginsDir, "secret-plug")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	secretVal := "sk_live_" + strings.Repeat("z", 24)
+	manifest := map[string]any{
+		"name":        "secret-plug",
+		"version":     "0.1.0",
+		"description": "plugin with config secret",
+		"kind":        "tool",
+		"entry":       exe,
+		"config": map[string]any{
+			fakeMCPPluginEnv: "1",
+			"API_SECRET":     secretVal,
+		},
+	}
+	b, _ := json.MarshalIndent(manifest, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), b, 0o644); err != nil {
+		t.Fatalf("write plugin.json: %v", err)
+	}
+
+	reg := newTestRegistry(t)
+	prof, err := plugin.LoadProfile("")
+	if err != nil {
+		t.Fatalf("LoadProfile: %v", err)
+	}
+	if _, err := reg.LoadProfileLazy(prof); err != nil {
+		t.Fatalf("LoadProfileLazy: %v", err)
+	}
+
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_plugin_list"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"harness2://plugins"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+
+	toolTxt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("plugin_list failed: %s", toolTxt)
+	}
+	r2 := respByID(t, resps, "2")
+	if r2.Error != nil {
+		t.Fatalf("resources/read plugins failed: %+v", r2.Error)
+	}
+	resTxt, _ := r2.Result["contents"].([]any)[0].(map[string]any)["text"].(string)
+
+	for label, txt := range map[string]string{"tool": toolTxt, "resource": resTxt} {
+		if strings.Contains(txt, secretVal) {
+			t.Errorf("%s leaked secret config value: %s", label, txt)
+		}
+		var list []plugin.Manifest
+		if err := json.Unmarshal([]byte(txt), &list); err != nil {
+			t.Fatalf("%s decode failed: %v", label, err)
+		}
+		found := false
+		for _, m := range list {
+			if m.Name == "secret-plug" {
+				found = true
+				if got := m.Config["API_SECRET"]; got != "<redacted>" {
+					t.Errorf("%s API_SECRET=%v, want <redacted>", label, got)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s missing secret-plug", label)
+		}
+	}
+
+	// Underlying registry manifest must remain unmodified.
+	orig, ok := reg.Get("secret-plug")
+	if !ok || orig.Config["API_SECRET"] != secretVal {
+		t.Fatalf("underlying manifest config was mutated: %+v", orig.Config)
+	}
+}
+
+func TestMCPCaptureFailureExpandedScrubAndBounds(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+
+	jsonKey := "jsn_" + strings.Repeat("k", 18)
+	clientSec := "cli_" + strings.Repeat("c", 18)
+	authTok := "aut_" + strings.Repeat("a", 18)
+	accessTok := "acc_" + strings.Repeat("x", 18)
+	privVal := "prv_" + strings.Repeat("p", 18)
+	passVal := "pwd_" + strings.Repeat("w", 18)
+	passwdVal := "pswd_" + strings.Repeat("d", 18)
+	standaloneBearer := "brr_" + strings.Repeat("b", 18)
+	standaloneBasic := "dXNlcjp" + "wYXNzMTIzNA=="
+	fakeJWT := "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "c2lnbmF0dXJlX3ZhbHVlXzEyMw"
+	urlPass := "hunt" + "er2pass99"
+	fakeSTS := "ASIA" + strings.Repeat("Q", 16)
+	beyondCap := "OVERCAP_" + strings.Repeat("Z", 20)
+
+	errOut := fmt.Sprintf(
+		`{"api_key": "%s"} client_secret=%s auth_token=%s access_token=%s private_key=%s password=%s passwd=%s token=%s Bearer %s Basic %s jwt=%s postgres://alice:%s@db.local:5432/app sts=%s`,
+		jsonKey, clientSec, authTok, accessTok, privVal, passVal, passwdVal, "tok_"+strings.Repeat("t", 16), standaloneBearer, standaloneBasic, fakeJWT, urlPass, fakeSTS,
+	)
+	bigCmd := "go test " + strings.Repeat("a", captureFailureMaxCommandBytes+256)
+	bigErr := errOut + "\n" + strings.Repeat("e", captureFailureMaxErrorBytes) + "\n" + beyondCap
+
+	var logs []string
+	env := mcpExtraEnv{
+		emitLog: func(level string, data any) {
+			logs = append(logs, fmt.Sprintf("%s:%v", level, data))
+		},
+	}
+	txt, handled, err := mcpCallExtra(t.Context(), reg, env, "harness2_exp_capture_failure", map[string]any{
+		"command":      bigCmd,
+		"error_output": bigErr,
+	})
+	if !handled || err != nil {
+		t.Fatalf("capture_failure handled=%v err=%v", handled, err)
+	}
+	for _, secret := range []string{
+		jsonKey, clientSec, authTok, accessTok, privVal, passVal, passwdVal,
+		"tok_" + strings.Repeat("t", 16), standaloneBearer, standaloneBasic, fakeJWT, "alice:" + urlPass, urlPass, fakeSTS, beyondCap,
+	} {
+		if strings.Contains(txt, secret) {
+			t.Errorf("capture_failure leaked %q", secret)
+		}
+	}
+	var out struct {
+		Truncated   bool   `json:"truncated"`
+		DistillHint string `json:"distill_hint"`
+	}
+	if err := json.Unmarshal([]byte(txt), &out); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	if !out.Truncated || !strings.Contains(out.DistillHint, "truncated") {
+		t.Errorf("expected truncated=true and note in distill_hint, got %+v", out)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("expected 1 log entry, got %v", logs)
+	}
+	if strings.Contains(logs[0], "query=") || strings.Contains(logs[0], "client_secret") || strings.Contains(logs[0], "postgres") {
+		t.Errorf("log entry leaked raw query/error_output: %q", logs[0])
+	}
+	if !strings.Contains(logs[0], "cmd_bytes=") || !strings.Contains(logs[0], "err_bytes=") {
+		t.Errorf("log entry missing size fields: %q", logs[0])
+	}
+}
+
+func TestMCPReadOnlyToolsListSkipsUnstartedPlugins(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	t.Setenv("HARNESS2_HOME", home)
+	writeFakePlugin(t, pluginsDir, "echoer", "ok", nil)
+
+	reg := newTestRegistry(t)
+	prof, err := plugin.LoadProfile("")
+	if err != nil {
+		t.Fatalf("LoadProfile: %v", err)
+	}
+	if _, err := reg.LoadProfileLazy(prof); err != nil {
+		t.Fatalf("LoadProfileLazy: %v", err)
+	}
+
+	roCfg := defaultMCPConfig()
+	roCfg.readOnly = true
+	resps, _, _, code := runMCPLinesWithConfig(t, reg, roCfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	rawTools, _ := respByID(t, resps, "1").Result["tools"].([]any)
+	for _, item := range rawTools {
+		tm, _ := item.(map[string]any)
+		if name, _ := tm["name"].(string); strings.HasPrefix(name, "plugin__echoer__") {
+			t.Errorf("read-only tools/list unexpectedly spawned echoer and exposed %q", name)
+		}
+	}
+	for _, h := range reg.Health() {
+		if h.Name == "echoer" && h.Running {
+			t.Fatalf("echoer should not be running after read-only tools/list")
+		}
+	}
+}
+
+func TestMCPPluginCallCancelledStopsPlugin(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	t.Setenv("HARNESS2_HOME", home)
+	writeFakePlugin(t, pluginsDir, "echoer", "ok", nil)
+
+	reg := newTestRegistry(t)
+	prof, err := plugin.LoadProfile("")
+	if err != nil {
+		t.Fatalf("LoadProfile: %v", err)
+	}
+	if _, err := reg.LoadProfileLazy(prof); err != nil {
+		t.Fatalf("LoadProfileLazy: %v", err)
+	}
+	// Warm up plugin so spawn overhead doesn't skew cancellation timing.
+	if _, err := reg.Tools("echoer"); err != nil {
+		t.Fatalf("warm Tools: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, handled, err := mcpCallExtra(ctx, reg, mcpExtraEnv{}, "harness2_plugin_call", map[string]any{
+		"plugin": "echoer",
+		"tool":   "slow",
+	})
+	elapsed := time.Since(start)
+	if !handled || err == nil {
+		t.Fatalf("expected cancellation error, got handled=%v err=%v", handled, err)
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Errorf("cancelled plugin call took %v, expected prompt cancellation (<250ms)", elapsed)
+	}
+}
+
+func TestMCPCompletionConcurrencyCapAndCache(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.maxConcurrency = 1
+	srv := newMCPServer(reg, io.Discard, cfg)
+
+	// Saturate semaphore slot.
+	srv.sem <- struct{}{}
+	var got *mcpResponse
+	sink := &testCaptureSink{onResp: func(r *mcpResponse) { got = r }}
+	sess := srv.newSession(sink)
+	sess.dispatchLine(t.Context(), []byte(`{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"harness2_recall"},"argument":{"name":"domain","value":""}}}`), sink)
+	<-srv.sem
+
+	if got == nil || got.Error == nil {
+		t.Fatalf("expected busy error when sem saturated, got %+v", got)
+	}
+	errObj, _ := got.Error.(map[string]any)
+	if code, _ := errObj["code"].(int); code != -32000 {
+		t.Fatalf("expected -32000 busy, got %+v", errObj)
+	}
+
+	// Verify 2s cache caches results across back-to-back calls.
+	if _, err := expStore().Add(exp.ExperienceRecord{Domain: "cache-one", Cue: "c", Lesson: "l", Evidence: "e"}); err != nil {
+		t.Fatalf("seed cache-one: %v", err)
+	}
+	res1, ec, em := mcpCompletionCompleteCached([]byte(`{"ref":{"type":"ref/prompt","name":"harness2_recall"},"argument":{"name":"domain","value":""}}`), &srv.compCache)
+	if ec != 0 {
+		t.Fatalf("first completion failed: %d %s", ec, em)
+	}
+	if _, err := expStore().Add(exp.ExperienceRecord{Domain: "cache-two", Cue: "c", Lesson: "l", Evidence: "e"}); err != nil {
+		t.Fatalf("seed cache-two: %v", err)
+	}
+	res2, ec, em := mcpCompletionCompleteCached([]byte(`{"ref":{"type":"ref/prompt","name":"harness2_recall"},"argument":{"name":"domain","value":""}}`), &srv.compCache)
+	if ec != 0 {
+		t.Fatalf("second completion failed: %d %s", ec, em)
+	}
+	v1 := res1["completion"].(map[string]any)["values"].([]string)
+	v2 := res2["completion"].(map[string]any)["values"].([]string)
+	if len(v1) != 1 || len(v2) != 1 || v2[0] != "cache-one" {
+		t.Errorf("expected cached domain list [cache-one], got first=%v second=%v", v1, v2)
+	}
+}
+
+type testCaptureSink struct {
+	onResp func(*mcpResponse)
+}
+
+func (s *testCaptureSink) sendResponse(r *mcpResponse)        { s.onResp(r) }
+func (s *testCaptureSink) sendNotification(string, any)       {}
+
+func TestIsWithinDirFailClosed(t *testing.T) {
+	base := t.TempDir()
+	missingBase := filepath.Join(base, "no-such-base")
+	if isWithinDir(missingBase, filepath.Join(missingBase, "child")) {
+		t.Errorf("expected isWithinDir to fail closed when base does not exist")
+	}
+	if !isWithinDir(base, filepath.Join(base, "future", "demo")) {
+		t.Errorf("expected nonexistent child under valid base to be allowed")
+	}
+	if isWithinDir(base, base) {
+		t.Errorf("expected isWithinDir to reject base == target")
+	}
+	if !isWithinDirMode(base, base, true) {
+		t.Errorf("expected isWithinDirMode(allowEqual=true) to accept base == target")
+	}
+	if _, err := resolveAuditPath(base); err != nil {
+		t.Errorf("expected resolveAuditPath(base) allowed, got %v", err)
+	}
+	if _, err := resolveDemoOutput(os.TempDir()); err == nil {
+		t.Errorf("expected resolveDemoOutput(os.TempDir()) rejected (exact root)")
+	}
+	if _, err := resolveAuditPath(os.TempDir()); err != nil {
+		t.Errorf("expected resolveAuditPath(os.TempDir()) allowed, got %v", err)
+	}
+
+	// Dangling symlink inside base pointing to a nonexistent external path must fail closed.
+	outsideTarget := filepath.Join(t.TempDir(), "does-not-exist-outside")
+	linkPath := filepath.Join(base, "dangling")
+	if err := os.Symlink(outsideTarget, linkPath); err == nil {
+		if isWithinDir(base, linkPath) {
+			t.Errorf("expected dangling symlink %s -> %s to fail closed", linkPath, outsideTarget)
+		}
+	} else {
+		t.Logf("symlink creation unavailable on this host: %v", err)
+	}
+}
+
+func TestParseMCPConfigAuthTokenTrimAndReject(t *testing.T) {
+	for _, bad := range [][]string{
+		{"--auth-token", "   "},
+		{"--auth-token=   "},
+		{"--auth-token", "\t\n"},
+	} {
+		if _, err := parseMCPConfig(bad); err == nil {
+			t.Errorf("parseMCPConfig(%v) expected error for whitespace-only token", bad)
+		}
+	}
+	cfg, err := parseMCPConfig([]string{"--auth-token", "  tok_trimmed  "})
+	if err != nil || cfg.authToken != "tok_trimmed" {
+		t.Fatalf("expected trimmed token, got cfg=%+v err=%v", cfg, err)
 	}
 }

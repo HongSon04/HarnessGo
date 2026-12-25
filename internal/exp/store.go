@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,6 +39,7 @@ const (
 	maxLinksCount           = 20
 	maxLinkRunes            = 120
 	maxRecordsPerDomain     = 1000
+	maxRecordsFileBytes     = 32 << 20 // 32 MiB
 	autoLinkMinSim          = 0.35
 	autoLinkMaxSim          = 0.85
 	autoLinkMaxCount        = 3
@@ -59,11 +61,14 @@ var (
 		regexp.MustCompile(`gh[opurs]_[A-Za-z0-9]{20,}`),
 		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
 		regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
+		regexp.MustCompile(`ASIA[0-9A-Z]{16}`),
 		regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`),
 		regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),
 		regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
 		regexp.MustCompile(`hf_[A-Za-z0-9]{20,}`),
 		regexp.MustCompile(`sk_live_[A-Za-z0-9]{20,}`),
+		regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
+		regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`),
 	}
 )
 
@@ -158,6 +163,7 @@ type SearchOptions struct {
 	SpreadHops          int    `json:"spread_hops,omitempty"`
 	BudgetChars         int    `json:"budget_chars,omitempty"`
 	MaxTokens           int    `json:"max_tokens,omitempty"`
+	SkipVectorWrite     bool   `json:"skip_vector_write,omitempty"`
 }
 
 // AddRecordOptions configures AddWithOptions behavior.
@@ -246,6 +252,7 @@ type Store struct {
 	cache        map[string]*cachedDomain
 	cachedDirs   []*cachedDomain
 	corpusIdx    *corpusIndex
+	cacheGen     uint64
 	rootModTime  time.Time
 	hasRootStat  bool
 	hasExtraDirs bool
@@ -354,7 +361,11 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 			if tID == "" {
 				continue
 			}
-			if strings.EqualFold(tDom, normRec.Domain) {
+			tdName, _, rErr := s.resolveDomainDir(tDom)
+			if rErr != nil {
+				continue
+			}
+			if strings.EqualFold(tdName, dirName) {
 				if tID == normRec.ID {
 					continue
 				}
@@ -419,6 +430,9 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 			}
 			changed := false
 			for i := range tRecs {
+				if strings.EqualFold(tdName, dirName) && tRecs[i].ID == normRec.ID {
+					continue
+				}
 				if slices.Contains(ids, tRecs[i].ID) {
 					tRecs[i].Status = statusSuperseded
 					tRecs[i].ValidTo = now
@@ -474,9 +488,6 @@ func (s *Store) Search(query, domain string, limit int) ([]SearchResult, error) 
 // minimum confidence, bi-temporal status/as_of, causal spreading activation,
 // optional dense vector RRF fusion, and strict output budget packing.
 func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = defaultSearchLimit
@@ -512,18 +523,24 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 	var targetDirName string
 	var entries []*cachedDomain
 	var idx *corpusIndex
+	var root string
 
+	s.mu.RLock()
+	root = s.Root
 	if trimmedDomain != "" {
 		dirName, dirPath, err := s.resolveDomainDir(trimmedDomain)
 		if err != nil {
+			s.mu.RUnlock()
 			return nil, err
 		}
 		targetDirName = dirName
 		entry, err := s.loadDomainCachedEntry(dirName, filepath.Join(dirPath, recordsFileName))
 		if err != nil {
+			s.mu.RUnlock()
 			return nil, err
 		}
 		if entry == nil || len(entry.docs) == 0 {
+			s.mu.RUnlock()
 			return []SearchResult{}, nil
 		}
 		entries = []*cachedDomain{entry}
@@ -532,12 +549,17 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 		var err error
 		entries, idx, err = s.readAllDomainEntriesAndIndexLocked()
 		if err != nil {
+			s.mu.RUnlock()
 			return nil, err
 		}
 		if len(entries) == 0 || idx == nil || len(idx.docs) == 0 {
+			s.mu.RUnlock()
 			return []SearchResult{}, nil
 		}
 	}
+	// Release read lock before ranking / outbound HTTP embedding calls.
+	// entries and idx are immutable snapshots after construction.
+	s.mu.RUnlock()
 
 	allowed := func(_ int, d *indexedRecord) bool {
 		if minConfRank > 0 && d.confRank < minConfRank {
@@ -607,7 +629,7 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 		return results, nil
 	}
 
-	results := rankCorpusHybrid(s.Root, idx, allowed, hasFilter, opts.IncludeSuperseded && !hasAsOf, opts.SpreadHops, qTrim, targetDirName, limit, opts.IncludeScoreDetails)
+	results := rankCorpusHybrid(root, idx, allowed, hasFilter, opts.IncludeSuperseded && !hasAsOf, opts.SpreadHops, qTrim, targetDirName, limit, opts.IncludeScoreDetails, opts.SkipVectorWrite)
 	if budgetChars > 0 {
 		results = packResultsToBudget(results, budgetChars, opts.Compact)
 	}
@@ -1137,9 +1159,11 @@ func (s *Store) Stats() (StoreStats, error) {
 				}
 				projects[p]++
 			}
-			totalHits += rec.Hits
-			totalHelpful += rec.HelpfulCount
-			totalStale += rec.StaleCount
+			if isRecordActive(rec) {
+				totalHits += rec.Hits
+				totalHelpful += rec.HelpfulCount
+				totalStale += rec.StaleCount
+			}
 		}
 	}
 	return StoreStats{
@@ -1165,6 +1189,55 @@ func (s *Store) ListDomains() ([]DomainSummary, error) {
 		return nil, err
 	}
 	return buildDomainSummaries(buckets), nil
+}
+
+// ListDomainNames returns sorted non-empty domain names from cached entries
+// without cloning full ExperienceRecord payloads.
+func (s *Store) ListDomainNames() ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entries, err := s.readAllDomainEntriesCachedLocked()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.domain
+	}
+	return names, nil
+}
+
+// ListProjectNames returns sorted unique project names from cached entries
+// without cloning full ExperienceRecord payloads.
+func (s *Store) ListProjectNames() ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entries, err := s.readAllDomainEntriesCachedLocked()
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	var names []string
+	for _, e := range entries {
+		for i := range e.docs {
+			p := e.docs[i].projectTrim
+			if p == "" {
+				continue
+			}
+			key := strings.ToLower(p)
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				names = append(names, p)
+			}
+		}
+	}
+	slices.Sort(names)
+	if names == nil {
+		return []string{}, nil
+	}
+	return names, nil
 }
 
 // ListDomain returns all records in domain sorted by UpdatedAt descending. It
@@ -1717,6 +1790,37 @@ func (s *Store) removeDomainFiles(dirName, dirPath string) error {
 	return nil
 }
 
+func isWindowsReservedName(name string) bool {
+	base := name
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateDomainSegment(rawDomain, seg string) error {
+	if seg == "" || seg == "." || seg == ".." {
+		return fmt.Errorf("invalid domain %q: unsafe path segment", rawDomain)
+	}
+	if strings.ContainsRune(seg, ':') {
+		return fmt.Errorf("invalid domain %q: colon is not allowed", rawDomain)
+	}
+	if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+		return fmt.Errorf("invalid domain %q: trailing dot or space is not allowed", rawDomain)
+	}
+	if isWindowsReservedName(seg) {
+		return fmt.Errorf("invalid domain %q: reserved device name", rawDomain)
+	}
+	return nil
+}
+
 func (s *Store) resolveDomainDir(rawDomain string) (string, string, error) {
 	root := strings.TrimSpace(s.Root)
 	if root == "" {
@@ -1745,9 +1849,8 @@ func (s *Store) resolveDomainDir(rawDomain string) (string, string, error) {
 	if strings.ContainsAny(trimmed, `/\`) {
 		segments := rawSepSplitRe.Split(trimmed, -1)
 		for _, seg := range segments {
-			seg = strings.TrimSpace(seg)
-			if seg == "" || seg == "." || seg == ".." {
-				return "", "", fmt.Errorf("invalid domain %q: unsafe path segment", rawDomain)
+			if err := validateDomainSegment(rawDomain, strings.TrimSpace(seg)); err != nil {
+				return "", "", err
 			}
 		}
 		rawJoined := filepath.Join(absRoot, trimmed)
@@ -1759,6 +1862,9 @@ func (s *Store) resolveDomainDir(rawDomain string) (string, string, error) {
 	dirName := DomainDir(trimmed)
 	if dirName == "" || dirName == "." || dirName == ".." || strings.ContainsAny(dirName, `/\`) {
 		return "", "", fmt.Errorf("invalid domain %q", rawDomain)
+	}
+	if err := validateDomainSegment(rawDomain, dirName); err != nil {
+		return "", "", err
 	}
 
 	absDir, err := filepath.Abs(filepath.Join(absRoot, dirName))
@@ -1929,8 +2035,41 @@ func generateRecordID(domain, cue string) string {
 	return hex.EncodeToString(sum[:])[:12]
 }
 
+func readFileLimitedRegular(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular file %s", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+		return nil, fmt.Errorf("refusing non-regular or replaced file %s", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
 func readRecordsFile(path string) ([]ExperienceRecord, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileLimitedRegular(path, maxRecordsFileBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []ExperienceRecord{}, nil
@@ -1952,6 +2091,10 @@ func readRecordsFile(path string) ([]ExperienceRecord, error) {
 }
 
 func writeFileAtomic(path string, data []byte) error {
+	return writeFileAtomicMode(path, data, 0o644)
+}
+
+func writeFileAtomicMode(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -1976,7 +2119,7 @@ func writeFileAtomic(path string, data []byte) error {
 		cleanup()
 		return err
 	}
-	if err := os.Chmod(tmpPath, 0o644); err != nil {
+	if err := os.Chmod(tmpPath, perm); err != nil {
 		cleanup()
 		return err
 	}

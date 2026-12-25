@@ -15,6 +15,9 @@ const (
 	bm25K1 = 1.2
 	rrfK   = 60
 
+	maxQueryBytes    = 4096
+	maxQueryTrigrams = 512
+
 	trigramMinQueryRunes     = 4
 	trigramDiceThreshold     = 0.12
 	trigramLongQueryMinRunes = 12
@@ -905,6 +908,17 @@ func calcPseudoTF(d *indexedRecord, tf [6]uint16, avgLen [6]float64) float64 {
 	return pseudoTF
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
 func rankCorpusHybrid(
 	root string,
 	idx *corpusIndex,
@@ -916,6 +930,7 @@ func rankCorpusHybrid(
 	targetDirName string,
 	limit int,
 	includeDetails bool,
+	skipVectorWrite bool,
 ) []SearchResult {
 	totalDocs := len(idx.docs)
 	if totalDocs == 0 {
@@ -955,13 +970,16 @@ func rankCorpusHybrid(
 	}
 
 	now := time.Now().UTC()
-	trimmedQuery := strings.TrimSpace(rawQuery)
+	trimmedQuery := strings.TrimSpace(truncateUTF8Bytes(strings.TrimSpace(rawQuery), maxQueryBytes))
 	qFolded := normalizeSpacesFolded(foldDiacritics(trimmedQuery))
 	qTokens := filterQueryStopwords(tokenizeCodeAware(trimmedQuery))
 
 	var qTrigrams []trigram
 	if utf8.RuneCountInString(qFolded) >= trigramMinQueryRunes {
 		qTrigrams = extractSortedTrigrams(qFolded)
+		if len(qTrigrams) > maxQueryTrigrams {
+			qTrigrams = qTrigrams[:maxQueryTrigrams]
+		}
 	}
 
 	sc := searchScratchPool.Get().(*searchScratch)
@@ -1123,7 +1141,9 @@ func rankCorpusHybrid(
 				if sc.triHits[dID] == 0 {
 					sc.triTouch = append(sc.triTouch, int32(dID))
 				}
-				sc.triHits[dID]++
+				if sc.triHits[dID] < math.MaxUint16 {
+					sc.triHits[dID]++
+				}
 			}
 		}
 		for _, dID := range sc.triTouch {
@@ -1146,7 +1166,7 @@ func rankCorpusHybrid(
 	var vecOrder []int
 	if vecSims := computeVectorSimilarities(root, trimmedQuery, idx.docs, func(docIdx int, d *indexedRecord) bool {
 		return !hasFilter || allowed(docIdx, d)
-	}); len(vecSims) > 0 {
+	}, targetDirName == "", skipVectorWrite); len(vecSims) > 0 {
 		vecOrder = make([]int, 0, len(vecSims))
 		for docIdx, sim := range vecSims {
 			pos := getOrCreateCand(docIdx)

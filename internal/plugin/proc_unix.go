@@ -14,9 +14,10 @@ func setPluginProcAttrs(cmd *exec.Cmd) {
 }
 
 func killPluginTree(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return
 	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	pid := cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
 	_ = cmd.Process.Kill()
 }

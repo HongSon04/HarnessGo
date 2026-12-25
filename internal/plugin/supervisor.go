@@ -12,9 +12,10 @@ import (
 // Configurable supervisor settings. Tests may lower them and restore their
 // previous values afterward.
 var (
-	ToolsCacheTTL      = 30 * time.Second
-	RestartBackoffBase = 250 * time.Millisecond
-	RestartBackoffMax  = 15 * time.Second
+	ToolsCacheTTL          = 30 * time.Second
+	RestartBackoffBase     = 250 * time.Millisecond
+	RestartBackoffMax      = 15 * time.Second
+	RestartStabilityWindow = 5 * time.Second
 )
 
 // PluginHealth reports runtime supervision state for one registered plugin.
@@ -162,6 +163,30 @@ func (l *loaded) recordStartFailure(err error) {
 	l.backoffUntil = l.startErrAt.Add(restartBackoff(l.failCount))
 }
 
+func (l *loaded) recordDeadClientLocked(c *MCPClient) {
+	c.setOnToolsChanged(nil)
+	uptime := time.Duration(0)
+	if !l.startedAt.IsZero() {
+		uptime = time.Since(l.startedAt)
+	}
+	l.client = nil
+	l.startedAt = time.Time{}
+	l.invalidateToolsCache()
+	l.restarts++
+	if uptime < RestartStabilityWindow {
+		l.failCount++
+		now := time.Now()
+		l.startErr = fmt.Errorf("plugin %q exited after %s", l.manifest.Name, uptime.Round(time.Millisecond))
+		l.startErrAt = now
+		l.backoffUntil = now.Add(restartBackoff(l.failCount))
+	} else {
+		l.failCount = 0
+		l.startErr = nil
+		l.startErrAt = time.Time{}
+		l.backoffUntil = time.Time{}
+	}
+}
+
 func (l *loaded) clearDeadClient(c *MCPClient) bool {
 	if c == nil || c.Alive() {
 		return false
@@ -171,9 +196,7 @@ func (l *loaded) clearDeadClient(c *MCPClient) bool {
 		l.startMu.Unlock()
 		return false
 	}
-	l.client = nil
-	l.invalidateToolsCache()
-	l.restarts++
+	l.recordDeadClientLocked(c)
 	l.startMu.Unlock()
 	_ = c.Close()
 	return true
@@ -324,6 +347,10 @@ func (r *Registry) Health() []PluginHealth {
 		if l.external {
 			l.startMu.Lock()
 			client := l.client
+			if client != nil && client.Alive() && !l.startedAt.IsZero() && time.Since(l.startedAt) >= RestartStabilityWindow {
+				l.failCount = 0
+				l.backoffUntil = time.Time{}
+			}
 			h.Restarts = l.restarts
 			h.FailCount = l.failCount
 			if l.startErr != nil {

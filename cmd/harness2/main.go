@@ -80,7 +80,7 @@ func run(args []string) int {
 	}
 }
 
-const version = "0.6.0"
+const version = "1.0.0"
 
 func usage() {
 	fmt.Fprint(os.Stderr, `harness2 — native Go port of Harness²

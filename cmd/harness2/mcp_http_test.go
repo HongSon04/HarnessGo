@@ -429,3 +429,269 @@ func TestMCPHTTPSSEStreamAndProgressPost(t *testing.T) {
 	}
 	t.Logf("goroutines before=%d after=%d", baseGoroutines, runtime.NumGoroutine())
 }
+
+func TestMCPHTTPHostMultiOriginAndContentType(t *testing.T) {
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.httpAddr = "127.0.0.1:8787"
+	h := newMCPHTTPHandler(reg, cfg, io.Discard)
+	ts := httptest.NewServer(h.routes())
+	defer func() {
+		h.closeAllSessions()
+		ts.Close()
+	}()
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
+
+	// Multi-Origin header -> 403.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Add("Origin", "http://localhost:3000")
+	req.Header.Add("Origin", "http://127.0.0.1:3000")
+	req.Host = "127.0.0.1:8787"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("multi-origin POST: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("multi-Origin status=%d, want 403", resp.StatusCode)
+	}
+
+	// DNS-rebinding / mismatched port Host headers -> 403.
+	for _, badHost := range []string{"evil.com:8787", "localhost.evil.com:8787", "127.0.0.1:9999", "evil.com"} {
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+		r.Header.Set("Content-Type", "application/json")
+		r.Host = badHost
+		rs, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("Host %q POST: %v", badHost, err)
+		}
+		_ = rs.Body.Close()
+		if rs.StatusCode != http.StatusForbidden {
+			t.Errorf("Host %q status=%d, want 403", badHost, rs.StatusCode)
+		}
+	}
+
+	// Valid loopback hosts matching bound port -> 200.
+	for _, goodHost := range []string{"127.0.0.1:8787", "localhost:8787", "[::1]:8787"} {
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+		r.Header.Set("Content-Type", "application/json")
+		r.Host = goodHost
+		rs, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("Host %q POST: %v", goodHost, err)
+		}
+		_ = rs.Body.Close()
+		if rs.StatusCode != http.StatusOK {
+			t.Errorf("Host %q status=%d, want 200", goodHost, rs.StatusCode)
+		}
+	}
+
+	// Non-JSON / missing / duplicate Content-Type -> 415.
+	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"} {
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+		r.Host = "127.0.0.1:8787"
+		if ct != "" {
+			r.Header.Set("Content-Type", ct)
+		}
+		rs, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("CT %q POST: %v", ct, err)
+		}
+		_ = rs.Body.Close()
+		if rs.StatusCode != http.StatusUnsupportedMediaType {
+			t.Errorf("Content-Type %q status=%d, want 415", ct, rs.StatusCode)
+		}
+	}
+	dupReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	dupReq.Host = "127.0.0.1:8787"
+	dupReq.Header.Add("Content-Type", "application/json")
+	dupReq.Header.Add("Content-Type", "text/plain")
+	dupResp, err := http.DefaultClient.Do(dupReq)
+	if err != nil {
+		t.Fatalf("dup CT POST: %v", err)
+	}
+	_ = dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Errorf("duplicate Content-Type status=%d, want 415", dupResp.StatusCode)
+	}
+
+	// application/json; charset=utf-8 -> 200.
+	charsetReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	charsetReq.Host = "127.0.0.1:8787"
+	charsetReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+	charsetResp, err := http.DefaultClient.Do(charsetReq)
+	if err != nil {
+		t.Fatalf("charset CT POST: %v", err)
+	}
+	_ = charsetResp.Body.Close()
+	if charsetResp.StatusCode != http.StatusOK {
+		t.Errorf("charset Content-Type status=%d, want 200", charsetResp.StatusCode)
+	}
+}
+
+func TestMCPHTTPSSEKeepaliveNoTouchAndSubscriberCap(t *testing.T) {
+	reg := newTestRegistry(t)
+	h := newMCPHTTPHandler(reg, defaultMCPConfig(), io.Discard)
+	h.keepalive = 20 * time.Millisecond
+	h.idleTTL = 100 * time.Millisecond
+	ts := httptest.NewServer(h.routes())
+	defer func() {
+		h.closeAllSessions()
+		ts.Close()
+	}()
+
+	initResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		nil,
+	)
+	sid := initResp.Header.Get(httpHeaderSession)
+	_ = initResp.Body.Close()
+
+	// Open maxSubscribersPerSession SSE streams.
+	cancels := make([]context.CancelFunc, 0, maxSubscribersPerSession)
+	resps := make([]*http.Response, 0, maxSubscribersPerSession)
+	defer func() {
+		for _, c := range cancels {
+			c()
+		}
+		for _, r := range resps {
+			_ = r.Body.Close()
+		}
+	}()
+	for i := 0; i < maxSubscribersPerSession; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/mcp", nil)
+		req.Header.Set(httpHeaderSession, sid)
+		rs, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			t.Fatalf("SSE open #%d: %v", i, err)
+		}
+		if rs.StatusCode != http.StatusOK {
+			cancel()
+			_ = rs.Body.Close()
+			t.Fatalf("SSE open #%d status=%d, want 200", i, rs.StatusCode)
+		}
+		cancels = append(cancels, cancel)
+		resps = append(resps, rs)
+	}
+
+	// 5th subscriber exceeds cap -> 429 Too Many Requests.
+	extraReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/mcp", nil)
+	extraReq.Header.Set(httpHeaderSession, sid)
+	extraResp, err := http.DefaultClient.Do(extraReq)
+	if err != nil {
+		t.Fatalf("5th SSE open: %v", err)
+	}
+	_ = extraResp.Body.Close()
+	if extraResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("5th SSE status=%d, want 429", extraResp.StatusCode)
+	}
+
+	// Wait past idleTTL while keepalive ticks fire; keepalives must NOT keep the session alive.
+	time.Sleep(180 * time.Millisecond)
+	afterIdle := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+		map[string]string{httpHeaderSession: sid},
+	)
+	_ = afterIdle.Body.Close()
+	if afterIdle.StatusCode != http.StatusNotFound {
+		t.Fatalf("session survived idleTTL via SSE keepalives: status=%d, want 404", afterIdle.StatusCode)
+	}
+}
+
+func TestServeMCPHTTPRemoteWarning(t *testing.T) {
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.httpAddr = "192.0.2.1:0" // TEST-NET-1: fails bind cleanly without firewall prompt
+	cfg.allowRemote = true
+	cfg.authToken = "tok_" + strings.Repeat("r", 20)
+
+	var errBuf bytes.Buffer
+	_ = serveMCPHTTP(t.Context(), reg, cfg, &errBuf)
+	if !strings.Contains(errBuf.String(), "cleartext HTTP") || !strings.Contains(errBuf.String(), "TLS") {
+		t.Fatalf("expected cleartext HTTP / TLS reverse proxy warning, got %q", errBuf.String())
+	}
+}
+
+func TestMCPHTTPAuditHarnessPathScope(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	h := newMCPHTTPHandler(reg, defaultMCPConfig(), io.Discard)
+	ts := httptest.NewServer(h.routes())
+	defer func() {
+		h.closeAllSessions()
+		ts.Close()
+	}()
+
+	initResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		nil,
+	)
+	sid := initResp.Header.Get(httpHeaderSession)
+	_ = initResp.Body.Close()
+	hdrs := map[string]string{httpHeaderSession: sid}
+
+	// Path inside os.TempDir() -> allowed.
+	allowedDir := t.TempDir()
+	allowedJSON, _ := json.Marshal(allowedDir)
+	okResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_audit_harness","arguments":{"path":%s}}}`, string(allowedJSON)),
+		hdrs,
+	)
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("allowed audit status=%d", okResp.StatusCode)
+	}
+	if txt, isErr := toolResultText(t, readJSONBody(t, okResp)); isErr {
+		t.Fatalf("allowed audit failed: %s", txt)
+	}
+
+	// Path outside allowed roots -> rejected.
+	outside := "/etc"
+	if runtime.GOOS == "windows" {
+		outside = `C:\Windows\System32`
+	}
+	outsideJSON, _ := json.Marshal(outside)
+	badResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_audit_harness","arguments":{"path":%s}}}`, string(outsideJSON)),
+		hdrs,
+	)
+	if badResp.StatusCode != http.StatusOK {
+		t.Fatalf("outside audit HTTP status=%d", badResp.StatusCode)
+	}
+	if txt, isErr := toolResultText(t, readJSONBody(t, badResp)); !isErr {
+		t.Fatalf("expected outside audit path rejected in HTTP mode, got ok: %s", txt)
+	}
+}
+
+func TestMCPHTTPInitializeRequiresID(t *testing.T) {
+	reg := newTestRegistry(t)
+	h := newMCPHTTPHandler(reg, defaultMCPConfig(), io.Discard)
+	ts := httptest.NewServer(h.routes())
+	defer func() {
+		h.closeAllSessions()
+		ts.Close()
+	}()
+
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":"","method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":"   ","method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+	} {
+		resp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp", body, nil)
+		sid := resp.Header.Get(httpHeaderSession)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || sid != "" {
+			t.Errorf("initialize %s got status=%d sid=%q, want 400 with empty sid", body, resp.StatusCode, sid)
+		}
+	}
+	h.mu.Lock()
+	count := len(h.sessions)
+	h.mu.Unlock()
+	if count != 0 {
+		t.Fatalf("expected 0 sessions created for invalid initialize calls, got %d", count)
+	}
+}

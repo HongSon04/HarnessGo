@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,13 +27,29 @@ const (
 	envEmbedAPIKey       = "HARNESS2_EMBED_API_KEY"
 	envEmbedAllowPrivate = "HARNESS2_EMBED_ALLOW_PRIVATE"
 
-	defaultEmbedModel  = "nomic-embed-text"
-	vectorCacheFile    = ".vectors.json"
-	maxEmbedRespBytes  = 4 << 20 // 4 MiB
-	embedQueryTimeout  = 2 * time.Second
-	embedBatchTimeout  = 5 * time.Second
-	embedMinCosineSim  = 0.25
-	embedBatchMaxItems = 64
+	defaultEmbedModel   = "nomic-embed-text"
+	vectorCacheFile     = ".vectors.json"
+	maxEmbedRespBytes   = 4 << 20  // 4 MiB
+	maxVectorCacheBytes = 16 << 20 // 16 MiB
+	embedQueryTimeout   = 2 * time.Second
+	embedBatchTimeout   = 5 * time.Second
+	embedMinCosineSim   = 0.25
+	embedBatchMaxItems  = 64
+)
+
+var (
+	vectorCacheMu sync.Mutex
+
+	blockedEmbedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),          // "This network" (RFC 1122 / Linux loopback alias)
+		netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT (RFC 6598)
+		netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking (RFC 2544)
+		netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast
+		netip.MustParsePrefix("fc00::/7"),           // IPv6 ULA
+		netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 (RFC 6052)
+		netip.MustParsePrefix("2002::/16"),          // 6to4 (RFC 3056)
+		netip.MustParsePrefix("2001::/32"),          // Teredo (RFC 4380)
+	}
 )
 
 type embedConfig struct {
@@ -79,19 +96,36 @@ func isBlockedEmbedAddr(addr netip.Addr) bool {
 	if a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsPrivate() {
 		return true
 	}
-	// Block CGNAT 100.64.0.0/10 and cloud metadata IPv4 explicitly (already link-local).
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	if a.Is4() && cgnat.Contains(a) {
-		return true
-	}
-	// Block IPv6 documentation/discard/ULA prefixes.
-	if a.Is6() {
-		ula := netip.MustParsePrefix("fc00::/7")
-		if ula.Contains(a) {
+	for _, prefix := range blockedEmbedPrefixes {
+		if prefix.Contains(a) {
 			return true
 		}
 	}
 	return false
+}
+
+func urlOrigin(u *url.URL) (scheme, host, port string) {
+	if u == nil {
+		return "", "", ""
+	}
+	scheme = strings.ToLower(u.Scheme)
+	host = strings.ToLower(u.Hostname())
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return scheme, host, port
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	sa, ha, pa := urlOrigin(a)
+	sb, hb, pb := urlOrigin(b)
+	return sa != "" && sa == sb && ha == hb && pa == pb
 }
 
 // validateEmbedURL enforces SSRF protections on embedding endpoints and redirect
@@ -182,8 +216,21 @@ func newEmbedHTTPClient(allowPrivate bool) *http.Client {
 			if len(via) >= 3 {
 				return errors.New("too many redirects")
 			}
+			if !allowPrivate {
+				for _, prev := range via {
+					if !isLoopbackHost(prev.URL.Hostname()) && isLoopbackHost(req.URL.Hostname()) {
+						return errors.New("disallowed redirect from non-loopback host to loopback host")
+					}
+				}
+			}
 			if _, err := validateEmbedURL(req.Context(), req.URL.String(), allowPrivate); err != nil {
 				return err
+			}
+			for _, prev := range via {
+				if !sameOrigin(prev.URL, req.URL) {
+					req.Header.Del("Authorization")
+					break
+				}
 			}
 			return nil
 		},
@@ -371,7 +418,7 @@ type vectorCache struct {
 
 func loadVectorCache(root string) *vectorCache {
 	path := filepath.Join(root, vectorCacheFile)
-	data, err := os.ReadFile(path)
+	data, err := readFileLimitedRegular(path, maxVectorCacheBytes)
 	if err != nil {
 		return &vectorCache{Entries: make(map[string]quantizedVector)}
 	}
@@ -382,22 +429,55 @@ func loadVectorCache(root string) *vectorCache {
 	return &vc
 }
 
-func saveVectorCache(root string, vc *vectorCache) {
-	if root == "" || vc == nil {
+func saveVectorCache(root string, updates map[string]quantizedVector, validKeys map[string]struct{}) {
+	if root == "" {
+		return
+	}
+	vectorCacheMu.Lock()
+	defer vectorCacheMu.Unlock()
+
+	path := filepath.Join(root, vectorCacheFile)
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return
+	}
+
+	vc := loadVectorCache(root)
+	dirty := false
+	if validKeys != nil {
+		for k := range vc.Entries {
+			if _, ok := validKeys[k]; !ok {
+				delete(vc.Entries, k)
+				dirty = true
+			}
+		}
+	}
+	for k, v := range updates {
+		if validKeys != nil {
+			if _, ok := validKeys[k]; !ok {
+				continue
+			}
+		}
+		vc.Entries[k] = v
+		dirty = true
+	}
+	if !dirty {
 		return
 	}
 	data, err := json.Marshal(vc)
 	if err != nil {
 		return
 	}
-	_ = writeFileAtomic(filepath.Join(root, vectorCacheFile), data)
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return
+	}
+	_ = writeFileAtomicMode(path, data, 0o600)
 }
 
 // computeVectorSimilarities returns cosine similarities keyed by doc index for
 // documents meeting embedMinCosineSim. On unset env var, network failure,
 // timeout, or SSRF block it returns nil silently so search falls back cleanly
 // to 2-Way RRF.
-func computeVectorSimilarities(root, query string, docs []*indexedRecord, allowed func(int, *indexedRecord) bool) map[int]float64 {
+func computeVectorSimilarities(root, query string, docs []*indexedRecord, allowed func(int, *indexedRecord) bool, pruneStale bool, skipWrite bool) map[int]float64 {
 	cfg, ok := loadEmbedConfig()
 	if !ok || strings.TrimSpace(query) == "" || len(docs) == 0 {
 		return nil
@@ -412,6 +492,23 @@ func computeVectorSimilarities(root, query string, docs []*indexedRecord, allowe
 	qVec := qVecs[0]
 
 	vc := loadVectorCache(root)
+	var validKeys map[string]struct{}
+	if pruneStale {
+		validKeys = make(map[string]struct{}, len(docs))
+		for _, d := range docs {
+			validKeys[d.rec.Domain+"/"+d.rec.ID] = struct{}{}
+		}
+	}
+	needsPrune := false
+	if validKeys != nil {
+		for k := range vc.Entries {
+			if _, exists := validKeys[k]; !exists {
+				needsPrune = true
+				break
+			}
+		}
+	}
+
 	type missingDoc struct {
 		docIdx int
 		key    string
@@ -436,8 +533,8 @@ func computeVectorSimilarities(root, query string, docs []*indexedRecord, allowe
 		}
 	}
 
+	var updates map[string]quantizedVector
 	if len(missing) > 0 {
-		dirty := false
 		bCtx, bCancel := context.WithTimeout(context.Background(), embedBatchTimeout)
 		defer bCancel()
 		for start := 0; start < len(missing); start += embedBatchMaxItems {
@@ -459,18 +556,22 @@ func computeVectorSimilarities(root, query string, docs []*indexedRecord, allowe
 					continue
 				}
 				scale, q := quantizeVector(vec)
-				vc.Entries[batch[i].key] = quantizedVector{
+				qv := quantizedVector{
 					Model: cfg.model,
 					Hash:  batch[i].hash,
 					Scale: scale,
 					Vec:   q,
 				}
-				dirty = true
+				vc.Entries[batch[i].key] = qv
+				if updates == nil {
+					updates = make(map[string]quantizedVector, len(missing))
+				}
+				updates[batch[i].key] = qv
 			}
 		}
-		if dirty {
-			saveVectorCache(root, vc)
-		}
+	}
+	if !skipWrite && (len(updates) > 0 || needsPrune) {
+		saveVectorCache(root, updates, validKeys)
 	}
 
 	sims := make(map[int]float64)

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -100,4 +101,106 @@ func TestHooksGenCombinedAuditClean(t *testing.T) {
 	if !report.OK || len(report.Errors) != 0 || len(report.Warnings) != 0 {
 		t.Fatalf("combined audit failed: ok=%v errors=%v warnings=%v", report.OK, report.Errors, report.Warnings)
 	}
+}
+
+func TestHooksGenAtomicAndExclusiveWrites(t *testing.T) {
+	t.Run("exclusive write refuses existing file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "hooks.json")
+		if err := writeHookFileExclusive(target, []byte("first")); err != nil {
+			t.Fatalf("initial writeHookFileExclusive: %v", err)
+		}
+		err := writeHookFileExclusive(target, []byte("second"))
+		if !errors.Is(err, os.ErrExist) {
+			t.Fatalf("expected os.ErrExist, got %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read target: %v", err)
+		}
+		if string(got) != "first" {
+			t.Fatalf("existing file was modified: %q", string(got))
+		}
+	})
+
+	t.Run("atomic overwrite replaces file cleanly without temp residue", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "hooks.json")
+		if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+			t.Fatalf("seed target: %v", err)
+		}
+		if err := writeHookFileAtomic(target, []byte("new")); err != nil {
+			t.Fatalf("writeHookFileAtomic: %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatalf("read target: %v", err)
+		}
+		if string(got) != "new" {
+			t.Fatalf("got %q, want %q", string(got), "new")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir: %v", err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "hooks.json" {
+			t.Fatalf("unexpected directory entries after atomic write: %+v", entries)
+		}
+	})
+
+	t.Run("atomic overwrite rejects directory and symlink targets", func(t *testing.T) {
+		dir := t.TempDir()
+		subDir := filepath.Join(dir, "as-dir")
+		if err := os.Mkdir(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := writeHookFileAtomic(subDir, []byte("x")); err == nil {
+			t.Fatalf("expected error when overwriting directory")
+		}
+
+		outside := filepath.Join(t.TempDir(), "outside.json")
+		if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+			t.Fatalf("write outside: %v", err)
+		}
+		link := filepath.Join(dir, "as-link")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := writeHookFileAtomic(link, []byte("overwrite")); err == nil {
+			t.Fatalf("expected error when overwriting symlink")
+		}
+		if err := writeHookFileExclusive(link, []byte("overwrite")); err == nil {
+			t.Fatalf("expected error on exclusive write to symlink")
+		}
+		got, _ := os.ReadFile(outside)
+		if string(got) != "keep" {
+			t.Fatalf("outside symlink target was modified: %q", string(got))
+		}
+	})
+
+	t.Run("cmdHooks force fails on conflicting directory target", func(t *testing.T) {
+		out := t.TempDir()
+		conflictDir := filepath.Join(out, "hooks", "hooks.json")
+		if err := os.MkdirAll(conflictDir, 0o755); err != nil {
+			t.Fatalf("mkdir conflict: %v", err)
+		}
+		code, _ := captureStdout(t, func() int {
+			return cmdHooks([]string{"init", "antigravity", "--output", out, "--force"})
+		})
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when target path is a directory")
+		}
+	})
+
+	t.Run("checkNoEscapingSymlinkParent errors on unresolvable existing root", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := filepath.Join(dir, "does-not-exist")
+		brokenRoot := filepath.Join(dir, "broken-root")
+		if err := os.Symlink(missing, brokenRoot); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := checkNoEscapingSymlinkParent(brokenRoot, "hooks/hooks.json"); err == nil {
+			t.Fatalf("expected error when existing root fails EvalSymlinks")
+		}
+	})
 }

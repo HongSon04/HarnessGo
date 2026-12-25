@@ -53,9 +53,10 @@ const (
 // Default timeouts for MCP JSON-RPC calls. Tests may override them to run
 // faster; callers should restore the previous values after modifying.
 var (
-	MCPInitTimeout    = 15 * time.Second
-	MCPRequestTimeout = 60 * time.Second
-	MCPNotifyTimeout  = 5 * time.Second
+	MCPInitTimeout     = 15 * time.Second
+	MCPRequestTimeout  = 60 * time.Second
+	MCPNotifyTimeout   = 5 * time.Second
+	CloseReaderTimeout = 2 * time.Second
 )
 
 const (
@@ -266,6 +267,7 @@ type loaded struct {
 
 	startMu      sync.Mutex
 	client       *MCPClient // non-nil once an external MCP plugin has started
+	startedAt    time.Time
 	closed       bool
 	startErr     error
 	startErrAt   time.Time
@@ -288,12 +290,14 @@ func (l *loaded) ensureStarted() (*MCPClient, error) {
 	var deadClient *MCPClient
 	if l.client != nil {
 		if l.client.Alive() {
+			if !l.startedAt.IsZero() && time.Since(l.startedAt) >= RestartStabilityWindow {
+				l.failCount = 0
+				l.backoffUntil = time.Time{}
+			}
 			return l.client, nil
 		}
 		deadClient = l.client
-		l.client = nil
-		l.invalidateToolsCache()
-		l.restarts++
+		l.recordDeadClientLocked(deadClient)
 	}
 	if l.startErr != nil && time.Now().Before(l.backoffUntil) {
 		if deadClient != nil {
@@ -312,16 +316,23 @@ func (l *loaded) ensureStarted() (*MCPClient, error) {
 		l.recordStartFailure(err)
 		return nil, err
 	}
-	client, err := startMCPClientWithOptions(entry, l.manifest.Args, l.manifest.Dir, l.manifest.Config, l.env, l.invalidateToolsCache)
+	client, err := startMCPClientWithOptions(entry, l.manifest.Args, l.manifest.Dir, l.manifest.Config, l.env, nil)
 	if err != nil {
 		l.recordStartFailure(err)
 		return nil, err
 	}
-	l.failCount = 0
+	client.setOnToolsChanged(func() {
+		l.startMu.Lock()
+		current := l.client == client && !l.closed
+		l.startMu.Unlock()
+		if current {
+			l.invalidateToolsCache()
+		}
+	})
 	l.startErr = nil
 	l.startErrAt = time.Time{}
-	l.backoffUntil = time.Time{}
 	l.client = client
+	l.startedAt = time.Now()
 	return client, nil
 }
 
@@ -674,6 +685,10 @@ func (r *Registry) Close() error {
 			l.closed = true
 			client := l.client
 			l.client = nil
+			l.startedAt = time.Time{}
+			if client != nil {
+				client.setOnToolsChanged(nil)
+			}
 			l.invalidateToolsCache()
 			l.startMu.Unlock()
 			if client != nil {
@@ -849,6 +864,10 @@ func (r *Registry) ReloadProfile(p Profile) (ReloadResult, error) {
 		item.loaded.closed = true
 		client := item.loaded.client
 		item.loaded.client = nil
+		item.loaded.startedAt = time.Time{}
+		if client != nil {
+			client.setOnToolsChanged(nil)
+		}
 		item.loaded.invalidateToolsCache()
 		item.loaded.startMu.Unlock()
 		if client != nil {
@@ -985,6 +1004,7 @@ type MCPClient struct {
 	onToolsChanged func()
 
 	readerDone chan struct{}
+	stopOnce   sync.Once
 	closeOnce  sync.Once
 }
 
@@ -1012,27 +1032,65 @@ func stringifyEnvValue(v any) (string, bool) {
 
 var protectedPluginEnv = map[string]struct{}{
 	"PATH":                  {},
+	"PATHEXT":               {},
 	"HOME":                  {},
 	"USERPROFILE":           {},
 	"LD_PRELOAD":            {},
 	"LD_LIBRARY_PATH":       {},
+	"LD_AUDIT":              {},
 	"DYLD_INSERT_LIBRARIES": {},
 	"DYLD_LIBRARY_PATH":     {},
+	"DYLD_FRAMEWORK_PATH":   {},
 	"NODE_OPTIONS":          {},
+	"NODE_EXTRA_CA_CERTS":   {},
 	"PYTHONPATH":            {},
+	"PYTHONSTARTUP":         {},
+	"PYTHONHOME":            {},
 	"RUBYOPT":               {},
 	"PERL5OPT":              {},
+	"GOFLAGS":               {},
+	"JAVA_TOOL_OPTIONS":     {},
+	"SSL_CERT_FILE":         {},
 	"BASH_ENV":              {},
 	"ENV":                   {},
+	"SHELL":                 {},
+	"IFS":                   {},
 	"GIT_SSH_COMMAND":       {},
+	"GIT_CONFIG_GLOBAL":     {},
+	"GIT_EXEC_PATH":         {},
 	"COMSPEC":               {},
 	"SYSTEMROOT":            {},
+}
+
+func isValidPluginEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c == '=' || c == 0 {
+			return false
+		}
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+		} else {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func buildPluginEnv(cfg map[string]any, extraEnv map[string]string) []string {
 	envMap := config.ScrubEnv(nil)
 	set := func(k, v string) {
-		if k == "" {
+		if !isValidPluginEnvKey(k) {
+			return
+		}
+		if _, blocked := protectedPluginEnv[strings.ToUpper(k)]; blocked {
 			return
 		}
 		if runtime.GOOS == "windows" {
@@ -1041,17 +1099,11 @@ func buildPluginEnv(cfg map[string]any, extraEnv map[string]string) []string {
 		envMap[k] = v
 	}
 	for k, v := range cfg {
-		if _, blocked := protectedPluginEnv[strings.ToUpper(k)]; blocked {
-			continue
-		}
 		if s, ok := stringifyEnvValue(v); ok {
 			set(k, s)
 		}
 	}
 	for k, v := range extraEnv {
-		if _, blocked := protectedPluginEnv[strings.ToUpper(k)]; blocked {
-			continue
-		}
 		set(k, v)
 	}
 	out := make([]string, 0, len(envMap))
@@ -1171,17 +1223,39 @@ func (c *MCPClient) writeJSONCtx(ctx context.Context, msg any, timeout time.Dura
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+		c.abortWrite()
 		return ctx.Err()
 	case <-timer.C:
-		c.closed.Store(true)
+		select {
+		case err := <-done:
+			return err
+		default:
+		}
+		c.abortWrite()
+		return fmt.Errorf("plugin stdin write timed out after %s", timeout)
+	}
+}
+
+func (c *MCPClient) stopProcess() {
+	c.closed.Store(true)
+	c.stopOnce.Do(func() {
 		if c.stdinPipe != nil {
 			_ = c.stdinPipe.Close()
 		}
 		if c.cmd != nil && c.cmd.Process != nil {
 			killPluginTree(c.cmd)
 		}
-		return fmt.Errorf("plugin stdin write timed out after %s", timeout)
-	}
+	})
+}
+
+func (c *MCPClient) abortWrite() {
+	c.stopProcess()
+	go func() { _ = c.Close() }()
 }
 
 func (c *MCPClient) writeJSONSync(msg any) error {
@@ -1421,22 +1495,27 @@ func (c *MCPClient) CallTool(tool string, args map[string]any) (string, error) {
 	return c.CallToolWithTimeout(context.Background(), tool, args, MCPRequestTimeout)
 }
 
-// Close stops the plugin process tree, waits for the reader goroutine to exit,
-// and reaps the child process.
+// Close stops the plugin process tree, waits for the reader goroutine to exit
+// (bounded by CloseReaderTimeout), and reaps the child process.
 func (c *MCPClient) Close() error {
 	if c == nil {
 		return nil
 	}
 	c.closeOnce.Do(func() {
-		c.closed.Store(true)
-		if c.stdinPipe != nil {
-			_ = c.stdinPipe.Close()
-		}
-		if c.cmd != nil && c.cmd.Process != nil {
-			killPluginTree(c.cmd)
-		}
+		c.stopProcess()
 		if c.readerDone != nil {
-			<-c.readerDone
+			timeout := CloseReaderTimeout
+			if timeout <= 0 {
+				timeout = 2 * time.Second
+			}
+			timer := time.NewTimer(timeout)
+			select {
+			case <-c.readerDone:
+				if !timer.Stop() {
+					<-timer.C
+				}
+			case <-timer.C:
+			}
 		}
 		if c.cmd != nil && c.cmd.Process != nil {
 			// The process was killed on purpose: its non-zero exit status is expected.

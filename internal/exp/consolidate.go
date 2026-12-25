@@ -321,6 +321,7 @@ func (s *Store) consolidateLocked(
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	modifiedBuckets := make(map[int]bool)
+	mergedKeepers := make(map[[2]int]bool)
 
 	var groupKeys []int
 	for root, members := range groups {
@@ -400,6 +401,7 @@ func (s *Store) consolidateLocked(
 			keeper.UpdatedAt = now
 			buckets[kb].records[kr] = keeper
 			modifiedBuckets[kb] = true
+			mergedKeepers[[2]int{kb, kr}] = true
 			cluster.AutoMerged = true
 		}
 
@@ -419,7 +421,7 @@ func (s *Store) consolidateLocked(
 				HelpfulCount: rec.HelpfulCount,
 				Confidence:   rec.Confidence,
 			}
-			if !dryRun && rec.StaleCount >= 3 && rec.HelpfulCount == 0 {
+			if !dryRun && rec.StaleCount >= 3 && rec.HelpfulCount == 0 && !mergedKeepers[[2]int{it.bucketIdx, it.recIdx}] {
 				rec.Status = statusArchived
 				rec.ValidTo = now
 				rec.UpdatedAt = now

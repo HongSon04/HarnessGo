@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -458,8 +459,10 @@ func auditAntigravityForMulti(dir string, report *AuditReport) []ruleDoc {
 		report.addFinding("error", "H2-AGY-HOOKS-001", "antigravity", nestedHooks, 0, err.Error(), false)
 	} else if exists {
 		report.Stats.HooksJSON = true
-		if _, err := parseJSONObject(content); err != nil {
+		if obj, err := parseJSONObject(content); err != nil {
 			report.addFinding("error", "H2-AGY-HOOKS-001", "antigravity", nestedHooks, 0, fmt.Sprintf("invalid JSON object: %v", err), false)
+		} else {
+			checkHooksSuspiciousPatterns(nestedHooks, "antigravity", "H2-AGY-HOOKS-001", content, obj, report)
 		}
 	}
 
@@ -604,8 +607,10 @@ func auditCursor(dir string, report *AuditReport) []ruleDoc {
 		report.addFinding("error", "H2-CURSOR-HOOKS-001", "cursor", hooksRel, 0, err.Error(), false)
 	} else if exists {
 		report.Stats.HooksJSON = true
-		if _, err := parseJSONObject(content); err != nil {
+		if obj, err := parseJSONObject(content); err != nil {
 			report.addFinding("error", "H2-CURSOR-HOOKS-001", "cursor", hooksRel, 0, fmt.Sprintf("invalid JSON object: %v", err), false)
+		} else {
+			checkHooksSuspiciousPatterns(hooksRel, "cursor", "H2-CURSOR-HOOKS-001", content, obj, report)
 		}
 	}
 
@@ -648,6 +653,50 @@ func auditIDEJSONMCP(rel, ide, ruleID, content string, allowedKeys []string, rep
 		if err != nil {
 			report.addFinding("error", ruleID, ide, rel, 0, fmt.Sprintf("server %q must be a JSON object: %v", name, err), false)
 			continue
+		}
+		if rawCmd, hasCmd := srv["command"]; hasCmd && !isJSONNull(rawCmd) {
+			var cmd string
+			if err := json.Unmarshal(rawCmd, &cmd); err != nil {
+				report.addFinding("error", ruleID, ide, rel, findLineForSubstring(content, `"command"`),
+					fmt.Sprintf("server %q field \"command\" must be a string", name), false)
+			}
+		}
+		var urlVal string
+		if rawURL, hasURL := srv["url"]; hasURL && !isJSONNull(rawURL) {
+			if err := json.Unmarshal(rawURL, &urlVal); err != nil {
+				report.addFinding("error", ruleID, ide, rel, findLineForSubstring(content, `"url"`),
+					fmt.Sprintf("server %q field \"url\" must be a string", name), false)
+			}
+		}
+		var serverURL string
+		if rawServerURL, hasServerURL := srv["serverUrl"]; hasServerURL && !isJSONNull(rawServerURL) {
+			if err := json.Unmarshal(rawServerURL, &serverURL); err != nil {
+				report.addFinding("error", ruleID, ide, rel, findLineForSubstring(content, `"serverUrl"`),
+					fmt.Sprintf("server %q field \"serverUrl\" must be a string", name), false)
+			}
+		}
+		seenEndpoints := map[string]bool{}
+		for _, ep := range []string{strings.TrimSpace(urlVal), strings.TrimSpace(serverURL)} {
+			if ep == "" || seenEndpoints[ep] {
+				continue
+			}
+			seenEndpoints[ep] = true
+			lower := strings.ToLower(ep)
+			if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+				report.addFinding("error", ruleID, ide, rel, findLineForSubstring(content, ep),
+					fmt.Sprintf("server %q url %q must start with http:// or https://", name, ep), false)
+				continue
+			}
+			parsed, err := url.Parse(ep)
+			if err != nil || parsed.Host == "" {
+				report.addFinding("error", ruleID, ide, rel, findLineForSubstring(content, ep),
+					fmt.Sprintf("server %q url %q must have a valid non-empty host", name, ep), false)
+				continue
+			}
+			if isCleartextNonLoopbackHTTP(parsed) {
+				report.addFinding("warning", ruleID, ide, rel, findLineForSubstring(content, ep),
+					fmt.Sprintf("server %q uses cleartext non-loopback HTTP URL %q (prefer https://)", name, parsed.Redacted()), false)
+			}
 		}
 		if rawArgs, hasArgs := srv["args"]; hasArgs && !isJSONNull(rawArgs) {
 			var items []json.RawMessage
@@ -806,6 +855,102 @@ func inspectClaudeHookObject(rel, content, label string, hookObj map[string]json
 		if pat.re.MatchString(cmd) {
 			report.addFinding("warning", "H2-CLAUDE-001", "claude-code", rel, line,
 				fmt.Sprintf("hook %s command contains possible inline secret (%s)", label, pat.label), false)
+		}
+	}
+}
+
+const maxHookScanDepth = 16
+
+type suspiciousHookMatch struct {
+	label    string
+	command  string
+	patLabel string
+}
+
+func checkHooksSuspiciousPatterns(rel, ide, ruleID, content string, obj map[string]json.RawMessage, report *AuditReport) {
+	for _, m := range findSuspiciousHookCommands(obj) {
+		report.addFinding("warning", ruleID, ide, rel, findLineForSubstring(content, m.command),
+			fmt.Sprintf("hook %s command contains suspicious pattern (%s)", m.label, m.patLabel), false)
+	}
+}
+
+func findSuspiciousHookCommands(obj map[string]json.RawMessage) []suspiciousHookMatch {
+	var root any = obj
+	if rawHooks, hasHooks := obj["hooks"]; hasHooks && !isJSONNull(rawHooks) {
+		if hooksMap, err := parseJSONObject(string(rawHooks)); err == nil {
+			root = hooksMap
+		}
+	}
+	var matches []suspiciousHookMatch
+	collectSuspiciousHookCommands(root, "", 0, &matches)
+	return matches
+}
+
+func collectSuspiciousHookCommands(node any, path string, depth int, out *[]suspiciousHookMatch) {
+	if depth > maxHookScanDepth || node == nil {
+		return
+	}
+	switch v := node.(type) {
+	case map[string]json.RawMessage:
+		if rawCmd, hasCmd := v["command"]; hasCmd && !isJSONNull(rawCmd) {
+			hookType, _ := jsonStringField(v, "type")
+			hookType = strings.ToLower(strings.TrimSpace(hookType))
+			if hookType == "" || hookType == "command" {
+				var cmd string
+				if err := json.Unmarshal(rawCmd, &cmd); err == nil {
+					cmd = strings.TrimSpace(cmd)
+				} else {
+					var parts []string
+					if err := json.Unmarshal(rawCmd, &parts); err == nil {
+						cmd = strings.TrimSpace(strings.Join(parts, " "))
+					}
+				}
+				if cmd != "" {
+					label := path
+					if label == "" {
+						label = "root"
+					}
+					for _, pat := range suspiciousShellPatterns {
+						if pat.re.MatchString(cmd) {
+							*out = append(*out, suspiciousHookMatch{
+								label:    label,
+								command:  cmd,
+								patLabel: pat.label,
+							})
+						}
+					}
+				}
+			}
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			if k == "command" {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			nextPath := k
+			if path != "" {
+				nextPath = path + "." + k
+			}
+			collectSuspiciousHookCommands(v[k], nextPath, depth+1, out)
+		}
+	case json.RawMessage:
+		if isJSONNull(v) {
+			return
+		}
+		var subObj map[string]json.RawMessage
+		if err := json.Unmarshal(v, &subObj); err == nil && subObj != nil {
+			collectSuspiciousHookCommands(subObj, path, depth+1, out)
+			return
+		}
+		var subArr []json.RawMessage
+		if err := json.Unmarshal(v, &subArr); err == nil {
+			for i, item := range subArr {
+				collectSuspiciousHookCommands(item, fmt.Sprintf("%s[%d]", path, i), depth+1, out)
+			}
 		}
 	}
 }

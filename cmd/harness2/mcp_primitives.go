@@ -58,6 +58,10 @@ func parseMCPLogLevel(params json.RawMessage) (int32, int, string) {
 }
 
 func mcpCompletionComplete(params json.RawMessage) (map[string]any, int, string) {
+	return mcpCompletionCompleteCached(params, nil)
+}
+
+func mcpCompletionCompleteCached(params json.RawMessage, cache *completionCache) (map[string]any, int, string) {
 	trimmed := bytes.TrimSpace(params)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, -32602, "invalid params: expected object with ref and argument"
@@ -86,6 +90,7 @@ func mcpCompletionComplete(params json.RawMessage) (map[string]any, int, string)
 	}
 	prefix := strings.ToLower(strings.TrimSpace(*p.Argument.Value))
 
+	domainsList, projectsList := cache.lists()
 	var candidates []string
 	switch refType {
 	case "ref/prompt":
@@ -97,13 +102,13 @@ func mcpCompletionComplete(params json.RawMessage) (map[string]any, int, string)
 		case "harness2_recall", "harness2_distill":
 			switch argName {
 			case "domain":
-				candidates = completionDomains()
+				candidates = domainsList
 			case "project":
-				candidates = completionProjects()
+				candidates = projectsList
 			}
 		case "harness2_evolve":
 			if argName == "domain" {
-				candidates = completionDomains()
+				candidates = domainsList
 			}
 		}
 
@@ -113,7 +118,7 @@ func mcpCompletionComplete(params json.RawMessage) (map[string]any, int, string)
 			return nil, -32602, "invalid params: ref/resource requires uri"
 		}
 		if uri == resourceTmplExpDom && argName == "domain" {
-			candidates = completionDomains()
+			candidates = domainsList
 		}
 
 	default:
@@ -462,6 +467,32 @@ func mcpResourceTemplatesList() []map[string]any {
 	}
 }
 
+func redactPluginManifests(in []plugin.Manifest) []plugin.Manifest {
+	if in == nil {
+		return []plugin.Manifest{}
+	}
+	out := make([]plugin.Manifest, len(in))
+	for i, m := range in {
+		out[i] = m
+		if len(m.Args) > 0 {
+			out[i].Args = append([]string(nil), m.Args...)
+		}
+		if len(m.Hooks) > 0 {
+			out[i].Hooks = append([]string(nil), m.Hooks...)
+		}
+		if len(m.Config) > 0 {
+			redacted := make(map[string]any, len(m.Config))
+			for k := range m.Config {
+				redacted[k] = "<redacted>"
+			}
+			out[i].Config = redacted
+		} else {
+			out[i].Config = nil
+		}
+	}
+	return out
+}
+
 func mcpResourcesRead(reg *plugin.Registry, params json.RawMessage) (map[string]any, int, string) {
 	trimmed := bytes.TrimSpace(params)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -506,7 +537,7 @@ func mcpResourcesRead(reg *plugin.Registry, params json.RawMessage) (map[string]
 	case resourceURIPlugins:
 		manifests := []plugin.Manifest{}
 		if reg != nil {
-			manifests = reg.List()
+			manifests = redactPluginManifests(reg.List())
 		}
 		data, err := json.MarshalIndent(manifests, "", "  ")
 		if err != nil {

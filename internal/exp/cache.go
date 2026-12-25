@@ -110,10 +110,14 @@ func (s *Store) acquireFileLock() (*fileLock, error) {
 			return nil, fmt.Errorf("acquire store lock: %w", err)
 		}
 
-		// Reclaim abandoned locks older than staleLockAge.
-		if info, statErr := os.Stat(lp); statErr == nil && time.Since(info.ModTime()) > staleLockAge {
-			_ = os.Remove(lp)
-			continue
+		// Reclaim abandoned locks older than staleLockAge after re-verifying stat.
+		if info, statErr := os.Stat(lp); statErr == nil && info.Mode().IsRegular() && time.Since(info.ModTime()) > staleLockAge {
+			if info2, statErr2 := os.Stat(lp); statErr2 == nil && info2.Mode().IsRegular() &&
+				os.SameFile(info, info2) && info2.ModTime().Equal(info.ModTime()) && time.Since(info2.ModTime()) > staleLockAge {
+				if rmErr := os.Remove(lp); rmErr == nil || os.IsNotExist(rmErr) {
+					continue
+				}
+			}
 		}
 
 		if time.Now().After(deadline) {
@@ -141,12 +145,15 @@ func (l *fileLock) unlock() {
 }
 
 func readRecordsFileWithStat(path string) ([]ExperienceRecord, diskSnapshot, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return []ExperienceRecord{}, diskSnapshot{exists: false}, nil
 		}
 		return nil, diskSnapshot{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, diskSnapshot{}, fmt.Errorf("refusing non-regular file %s", path)
 	}
 	records, err := readRecordsFile(path)
 	if err != nil {
@@ -160,7 +167,7 @@ func readRecordsFileWithStat(path string) ([]ExperienceRecord, diskSnapshot, err
 }
 
 func verifyDiskSnapshot(path string, snap diskSnapshot) error {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			if snap.exists {
@@ -169,6 +176,9 @@ func verifyDiskSnapshot(path string, snap diskSnapshot) error {
 			return nil
 		}
 		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("concurrent modification detected: %s is no longer a regular file", path)
 	}
 	if !snap.exists {
 		return fmt.Errorf("concurrent modification detected: %s was created externally", path)
@@ -200,6 +210,7 @@ func (s *Store) ensureCacheLocked() {
 func (s *Store) invalidateSnapshotLocked() {
 	s.cachedDirs = nil
 	s.corpusIdx = nil
+	s.cacheGen++
 	s.hasRootStat = false
 	s.hasExtraDirs = false
 	s.lastCheck = time.Time{}
@@ -239,25 +250,41 @@ func (s *Store) clearCache() {
 // reloading and re-indexing only when records.json mtime or size changes.
 // Callers must hold s.mu.RLock() or s.mu.Lock().
 func (s *Store) loadDomainCachedEntry(dirName, recPath string) (*cachedDomain, error) {
-	info, err := os.Stat(recPath)
+	entry, _, _, err := s.loadDomainCachedEntryGen(dirName, recPath)
+	return entry, err
+}
+
+func (s *Store) loadDomainCachedEntryGen(dirName, recPath string) (*cachedDomain, uint64, bool, error) {
+	info, err := os.Lstat(recPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			s.deleteCachedDomain(dirName)
-			return nil, nil
+			var gen uint64
+			s.cacheMu.Lock()
+			had := s.cache != nil && s.cache[dirName] != nil
+			if had {
+				delete(s.cache, dirName)
+				s.invalidateSnapshotLocked()
+				gen = s.cacheGen
+			}
+			s.cacheMu.Unlock()
+			return nil, gen, had, nil
 		}
-		return nil, err
+		return nil, 0, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, false, fmt.Errorf("refusing non-regular file %s", recPath)
 	}
 
 	s.cacheMu.Lock()
 	entry := s.cache[dirName]
 	s.cacheMu.Unlock()
 	if entry != nil && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
-		return entry, nil
+		return entry, 0, false, nil
 	}
 
 	records, err := readRecordsFile(recPath)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	sortRecordsByUpdatedDesc(records)
 
@@ -266,9 +293,10 @@ func (s *Store) loadDomainCachedEntry(dirName, recPath string) (*cachedDomain, e
 	s.ensureCacheLocked()
 	s.cache[dirName] = entry
 	s.invalidateSnapshotLocked()
+	gen := s.cacheGen
 	s.cacheMu.Unlock()
 
-	return entry, nil
+	return entry, gen, true, nil
 }
 
 // loadDomainCached returns a cloned copy of records for dirName, reusing the
@@ -296,6 +324,7 @@ func (s *Store) readAllDomainEntriesAndIndexLocked() ([]*cachedDomain, *corpusIn
 	lastCheck := s.lastCheck
 	cachedDirs := s.cachedDirs
 	cachedIdx := s.corpusIdx
+	observedGen := s.cacheGen
 	hasRoot := s.hasRootStat
 	prevRootMod := s.rootModTime
 	hasExtra := s.hasExtraDirs
@@ -320,8 +349,8 @@ func (s *Store) readAllDomainEntriesAndIndexLocked() ([]*cachedDomain, *corpusIn
 		fresh := true
 		for _, e := range cachedDirs {
 			recPath := filepath.Join(s.Root, e.dirName, recordsFileName)
-			info, statErr := os.Stat(recPath)
-			if statErr != nil || !info.ModTime().Equal(e.modTime) || info.Size() != e.size {
+			info, statErr := os.Lstat(recPath)
+			if statErr != nil || !info.Mode().IsRegular() || !info.ModTime().Equal(e.modTime) || info.Size() != e.size {
 				fresh = false
 				break
 			}
@@ -331,8 +360,8 @@ func (s *Store) readAllDomainEntriesAndIndexLocked() ([]*cachedDomain, *corpusIn
 				cachedIdx = buildCorpusIndex(cachedDirs)
 			}
 			s.cacheMu.Lock()
-			// Only update snapshot fields if no concurrent writer invalidated them.
-			if s.cachedDirs != nil && len(s.cachedDirs) == len(cachedDirs) && s.hasRootStat && s.rootModTime.Equal(prevRootMod) {
+			// Only publish snapshot fields if cache generation is unchanged.
+			if s.cacheGen == observedGen {
 				s.corpusIdx = cachedIdx
 				if ttl > 0 {
 					s.lastCheck = time.Now()
@@ -355,15 +384,19 @@ func (s *Store) readAllDomainEntriesAndIndexLocked() ([]*cachedDomain, *corpusIn
 
 	result := make([]*cachedDomain, 0, len(dirEntries))
 	extraDir := false
+	expectedGen := observedGen
 	for _, dirEntry := range dirEntries {
 		if !dirEntry.IsDir() {
 			continue
 		}
 		dirName := dirEntry.Name()
 		recPath := filepath.Join(s.Root, dirName, recordsFileName)
-		entry, err := s.loadDomainCachedEntry(dirName, recPath)
+		entry, reloadedGen, reloaded, err := s.loadDomainCachedEntryGen(dirName, recPath)
 		if err != nil {
 			return nil, nil, err
+		}
+		if reloaded && reloadedGen == expectedGen+1 {
+			expectedGen = reloadedGen
 		}
 		if entry == nil || len(entry.docs) == 0 {
 			extraDir = true
@@ -378,23 +411,26 @@ func (s *Store) readAllDomainEntriesAndIndexLocked() ([]*cachedDomain, *corpusIn
 	idx := buildCorpusIndex(result)
 
 	s.cacheMu.Lock()
-	s.ensureCacheLocked()
-	if len(s.cache) > len(result) {
-		for dirName := range s.cache {
-			if !entriesContainDir(result, dirName) {
-				delete(s.cache, dirName)
+	if s.cacheGen == expectedGen {
+		s.ensureCacheLocked()
+		if len(s.cache) > len(result) {
+			for dirName := range s.cache {
+				if !entriesContainDir(result, dirName) {
+					delete(s.cache, dirName)
+				}
 			}
 		}
-	}
-	s.cachedDirs = result
-	s.corpusIdx = idx
-	s.rootModTime = rootInfo.ModTime()
-	s.hasRootStat = true
-	s.hasExtraDirs = extraDir
-	if ttl > 0 {
-		s.lastCheck = time.Now()
-	} else {
-		s.lastCheck = time.Time{}
+		s.cachedDirs = result
+		s.corpusIdx = idx
+		s.cacheGen++
+		s.rootModTime = rootInfo.ModTime()
+		s.hasRootStat = true
+		s.hasExtraDirs = extraDir
+		if ttl > 0 {
+			s.lastCheck = time.Now()
+		} else {
+			s.lastCheck = time.Time{}
+		}
 	}
 	s.cacheMu.Unlock()
 

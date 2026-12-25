@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1244,6 +1245,10 @@ func TestMCPClientAliveAndPing(t *testing.T) {
 }
 
 func TestCrashAndAutoRestart(t *testing.T) {
+	oldWindow := RestartStabilityWindow
+	RestartStabilityWindow = 0
+	t.Cleanup(func() { RestartStabilityWindow = oldWindow })
+
 	home := t.TempDir()
 	t.Setenv("HARNESS2_HOME", home)
 	spawnLog := filepath.Join(t.TempDir(), "spawns.log")
@@ -1695,4 +1700,349 @@ func TestTypedHookPayloads(t *testing.T) {
 	if !reflect.DeepEqual(ap, map[string]any{"label": "p0", "channel": "api", "ok": true, "cost_usd": 0.25, "attempts": 2}) {
 		t.Fatalf("AfterProposePayload.ToMap() = %#v", ap)
 	}
+}
+
+func TestBuildPluginEnvValidationAndProtected(t *testing.T) {
+	scrubKeys := []string{
+		"HARNESS2_MCP_TOKEN", "HARNESS2_EMBED_API_KEY", "HF_TOKEN",
+		"GITLAB_TOKEN", "GL_TOKEN", "NPM_TOKEN", "DATABASE_URL", "DOCKER_AUTH_CONFIG",
+	}
+	for _, k := range scrubKeys {
+		t.Setenv(k, "dummy-"+"val")
+	}
+	protectedKeys := []string{
+		"PATHEXT", "PYTHONSTARTUP", "PYTHONHOME", "GOFLAGS", "JAVA_TOOL_OPTIONS",
+		"LD_AUDIT", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "GIT_CONFIG_GLOBAL",
+		"GIT_EXEC_PATH", "DYLD_FRAMEWORK_PATH", "SHELL", "IFS",
+	}
+	cfg := map[string]any{
+		"VALID_CFG_1":  "ok",
+		"LD_PRELOAD=X": "evil",
+		"BAD\x00KEY":   "evil",
+		"1LEADING":     "evil",
+		"BAD-KEY":      "evil",
+		"BAD KEY":      "evil",
+		"NEWLINE\n":    "evil",
+		"":             "evil",
+	}
+	extra := map[string]string{
+		"_VALID_EXTRA": "yes",
+		"FOO=BAR":      "evil",
+		"NULL\x00NAME": "evil",
+	}
+	for _, k := range protectedKeys {
+		cfg[strings.ToLower(k)] = "injected-cfg"
+		extra[k] = "injected-extra"
+	}
+
+	envMap := make(map[string]string)
+	for _, kv := range buildPluginEnv(cfg, extra) {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("malformed env entry: %q", kv)
+		}
+		if strings.ContainsAny(k, "=\x00") {
+			t.Fatalf("env key contains '=' or NUL: %q", k)
+		}
+		envMap[k] = v
+	}
+
+	if envMap["VALID_CFG_1"] != "ok" || envMap["_VALID_EXTRA"] != "yes" {
+		t.Fatalf("valid keys missing: VALID_CFG_1=%q _VALID_EXTRA=%q", envMap["VALID_CFG_1"], envMap["_VALID_EXTRA"])
+	}
+	for _, k := range scrubKeys {
+		if _, exists := envMap[k]; exists {
+			t.Fatalf("secret env var %q leaked into plugin env", k)
+		}
+	}
+	for _, k := range protectedKeys {
+		if v := envMap[k]; v == "injected-cfg" || v == "injected-extra" {
+			t.Fatalf("protected env var %q was overridden with %q", k, v)
+		}
+	}
+	for _, bad := range []string{"LD_PRELOAD=X", "BAD\x00KEY", "1LEADING", "BAD-KEY", "BAD KEY", "NEWLINE\n", "", "FOO=BAR", "NULL\x00NAME"} {
+		if _, exists := envMap[bad]; exists {
+			t.Fatalf("invalid env key %q leaked into plugin env", bad)
+		}
+	}
+	for _, bad := range []string{"LD_PRELOAD", "FOO", "BAD", "BAD-KEY", "BAD KEY", "1LEADING", "NEWLINE", "NULL"} {
+		if envMap[bad] == "evil" {
+			t.Fatalf("malformed key %q injected into plugin env", bad)
+		}
+	}
+}
+
+func TestWriteJSONCtxCancelUnblocksWriterAndReaps(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	c := &MCPClient{
+		stdinPipe: pw,
+		stdin:     bufio.NewWriterSize(pw, 1),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := c.writeJSONCtx(ctx, map[string]any{"msg": strings.Repeat("a", 64)}, time.Second)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("writeJSONCtx cancel took too long: %s", elapsed)
+	}
+	if !c.closed.Load() {
+		t.Fatal("expected client marked closed after writeJSONCtx cancel")
+	}
+	waitForCondition(t, time.Second, func() bool {
+		if c.writeMu.TryLock() {
+			c.writeMu.Unlock()
+			return true
+		}
+		return false
+	}, "writeMu released after canceled write")
+
+	// Verify Notify timeout kills and asynchronously reaps the stalled child process.
+	oldNotify := MCPNotifyTimeout
+	MCPNotifyTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { MCPNotifyTimeout = oldNotify })
+
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "HARNESS2_TEST_MCP=1", "HARNESS2_TEST_MCP_MODE=hang")
+	setPluginProcAttrs(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		t.Fatal(err)
+	}
+	hangClient := &MCPClient{
+		cmd:        cmd,
+		stdinPipe:  stdin,
+		stdin:      bufio.NewWriter(stdin),
+		stderr:     newTailBuffer(maxStderrBytes),
+		pending:    map[string]chan rpcResponse{},
+		readerDone: make(chan struct{}),
+	}
+	go hangClient.readLoop(stdout)
+
+	err = hangClient.Notify("big", map[string]any{"data": strings.Repeat("x", 2<<20)})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected Notify timeout error, got %v", err)
+	}
+	if !hangClient.closed.Load() {
+		t.Fatal("expected hangClient closed after Notify timeout")
+	}
+	waitForCondition(t, 5*time.Second, func() bool {
+		return cmd.ProcessState != nil
+	}, "killed child reaped after Notify timeout")
+}
+
+func TestCloseBoundsReaderDoneWait(t *testing.T) {
+	oldTimeout := CloseReaderTimeout
+	CloseReaderTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { CloseReaderTimeout = oldTimeout })
+
+	c := &MCPClient{
+		readerDone: make(chan struct{}), // never closed, simulating grandchild holding stdout open
+	}
+	start := time.Now()
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Close hung waiting on readerDone for %s", elapsed)
+	}
+	if !c.closed.Load() {
+		t.Fatal("expected client marked closed after Close")
+	}
+}
+
+func TestRestartStormBackoff(t *testing.T) {
+	oldWindow := RestartStabilityWindow
+	oldBase := RestartBackoffBase
+	oldMax := RestartBackoffMax
+	RestartStabilityWindow = 500 * time.Millisecond
+	RestartBackoffBase = time.Second
+	RestartBackoffMax = 3 * time.Second
+	t.Cleanup(func() {
+		RestartStabilityWindow = oldWindow
+		RestartBackoffBase = oldBase
+		RestartBackoffMax = oldMax
+	})
+
+	home := t.TempDir()
+	t.Setenv("HARNESS2_HOME", home)
+	spawnLog := filepath.Join(t.TempDir(), "storm-spawns.log")
+
+	writeFile(t, filepath.Join(PluginsDir(), "storm", "plugin.json"), fmt.Sprintf(
+		`{"name":"storm","kind":"tool","entry":%q,"config":{"HARNESS2_TEST_MCP":"1","HARNESS2_TEST_SPAWN_LOG":%q}}`,
+		os.Args[0], spawnLog,
+	))
+
+	r := NewRegistry()
+	defer r.Close()
+	if _, err := r.LoadProfileLazy(Profile{Name: "storm", Plugins: []string{"storm"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	backoffWindow := func() (time.Duration, time.Time) {
+		r.mu.RLock()
+		l := r.plugins["storm"]
+		r.mu.RUnlock()
+		l.startMu.Lock()
+		defer l.startMu.Unlock()
+		return l.backoffUntil.Sub(l.startErrAt), l.backoffUntil
+	}
+
+	// Start attempt 1 and crash before stability window -> failCount=1, backoff=1s.
+	if _, err := r.CallTool("storm", "pid", nil); err != nil {
+		t.Fatalf("start 1: %v", err)
+	}
+	if _, err := r.CallTool("storm", "crash", nil); err == nil {
+		t.Fatal("expected crash 1 error")
+	}
+	if h := healthByName(t, r, "storm"); h.FailCount != 1 {
+		t.Fatalf("FailCount after crash 1 = %d, want 1", h.FailCount)
+	}
+	d1, until1 := backoffWindow()
+	if d1 != RestartBackoffBase {
+		t.Fatalf("backoff duration after crash 1 = %s, want %s", d1, RestartBackoffBase)
+	}
+	if _, err := r.CallTool("storm", "pid", nil); err == nil {
+		t.Fatal("expected backoff error immediately after crash 1")
+	}
+	if spawns := countLines(spawnLog); spawns != 1 {
+		t.Fatalf("spawns inside backoff 1 = %d, want 1", spawns)
+	}
+
+	// Wait past backoff 1 -> attempt 2 initializes, failCount must NOT reset yet.
+	if wait := time.Until(until1) + 40*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	if _, err := r.CallTool("storm", "pid", nil); err != nil {
+		t.Fatalf("start 2: %v", err)
+	}
+	if spawns := countLines(spawnLog); spawns != 2 {
+		t.Fatalf("spawns after start 2 = %d, want 2", spawns)
+	}
+	if h := healthByName(t, r, "storm"); h.FailCount != 1 {
+		t.Fatalf("FailCount reset prematurely after initialize: %+v", h)
+	}
+
+	// Crash attempt 2 quickly -> failCount=2, backoff=2s.
+	if _, err := r.CallTool("storm", "crash", nil); err == nil {
+		t.Fatal("expected crash 2 error")
+	}
+	if h := healthByName(t, r, "storm"); h.FailCount != 2 {
+		t.Fatalf("FailCount after crash 2 = %d, want 2", h.FailCount)
+	}
+	d2, until2 := backoffWindow()
+	if d2 != 2*RestartBackoffBase {
+		t.Fatalf("backoff duration after crash 2 = %s, want %s", d2, 2*RestartBackoffBase)
+	}
+	if _, err := r.CallTool("storm", "pid", nil); err == nil {
+		t.Fatal("expected backoff error inside doubled 2s window")
+	}
+	if spawns := countLines(spawnLog); spawns != 2 {
+		t.Fatalf("spawns inside backoff 2 = %d, want 2", spawns)
+	}
+
+	// Wait past remaining backoff -> attempt 3 stays alive past stability window, resetting failCount.
+	if wait := time.Until(until2) + 40*time.Millisecond; wait > 0 {
+		time.Sleep(wait)
+	}
+	if _, err := r.CallTool("storm", "pid", nil); err != nil {
+		t.Fatalf("start 3: %v", err)
+	}
+	time.Sleep(RestartStabilityWindow + 50*time.Millisecond)
+	if h := healthByName(t, r, "storm"); h.FailCount != 0 || !h.Alive {
+		t.Fatalf("expected FailCount reset after stability window, got %+v", h)
+	}
+
+	// Crash after stability window resets state and allows immediate restart.
+	if _, err := r.CallTool("storm", "crash", nil); err == nil {
+		t.Fatal("expected crash 3 error")
+	}
+	if h := healthByName(t, r, "storm"); h.FailCount != 0 {
+		t.Fatalf("expected FailCount 0 after stable crash, got %+v", h)
+	}
+	if _, err := r.CallTool("storm", "pid", nil); err != nil {
+		t.Fatalf("immediate restart after stable crash failed: %v", err)
+	}
+	if spawns := countLines(spawnLog); spawns != 4 {
+		t.Fatalf("spawns after restart = %d, want 4", spawns)
+	}
+}
+
+func TestStaleOnToolsChangedClearedAndGuarded(t *testing.T) {
+	oldWindow := RestartStabilityWindow
+	RestartStabilityWindow = 0
+	t.Cleanup(func() { RestartStabilityWindow = oldWindow })
+
+	home := t.TempDir()
+	t.Setenv("HARNESS2_HOME", home)
+	writeFile(t, filepath.Join(PluginsDir(), "cbplug", "plugin.json"), fmt.Sprintf(
+		`{"name":"cbplug","kind":"tool","entry":%q,"config":{"HARNESS2_TEST_MCP":"1"}}`,
+		os.Args[0],
+	))
+
+	r := NewRegistry()
+	defer r.Close()
+	if _, err := r.LoadProfileLazy(Profile{Name: "cbplug", Plugins: []string{"cbplug"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Tools("cbplug"); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.RLock()
+	client1 := r.plugins["cbplug"].client
+	r.mu.RUnlock()
+	client1.mu.Lock()
+	staleCB := client1.onToolsChanged
+	client1.mu.Unlock()
+	if staleCB == nil {
+		t.Fatal("expected onToolsChanged callback set on client1")
+	}
+
+	// Crash client1 and restart into client2 with fresh tools cache.
+	if _, err := r.CallTool("cbplug", "crash", nil); err == nil {
+		t.Fatal("expected crash error")
+	}
+	client1.mu.Lock()
+	afterCB := client1.onToolsChanged
+	client1.mu.Unlock()
+	if afterCB != nil {
+		t.Fatal("expected client1.onToolsChanged cleared in clearDeadClient")
+	}
+
+	if _, err := r.Tools("cbplug"); err != nil {
+		t.Fatal(err)
+	}
+	if h := healthByName(t, r, "cbplug"); h.CachedTools != 2 {
+		t.Fatalf("expected 2 cached tools on client2, got %d", h.CachedTools)
+	}
+
+	// Invoking the captured stale callback from client1 must not invalidate client2's cache.
+	staleCB()
+	if h := healthByName(t, r, "cbplug"); h.CachedTools != 2 {
+		t.Fatalf("stale callback invalidated client2 tools cache: got %d", h.CachedTools)
+	}
+}
+
+func TestKillPluginTreeGuardsInvalidPID(t *testing.T) {
+	killPluginTree(nil)
+	killPluginTree(&exec.Cmd{})
+	killPluginTree(&exec.Cmd{Process: &os.Process{Pid: 0}})
+	killPluginTree(&exec.Cmd{Process: &os.Process{Pid: -1}})
 }

@@ -108,7 +108,7 @@ func (m *ModeResult) ToDict() map[string]any {
 			"error":            errText,
 		})
 	}
-	var led map[string]any
+	var led any
 	if m.Ledger != nil {
 		led = m.Ledger.ToDict()
 	}

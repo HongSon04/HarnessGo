@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -561,10 +562,31 @@ func tarMembers(path string) ([]tarMember, error) {
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		body, _ := io.ReadAll(tr)
+		if err := validateTarMemberName(hdr.Name); err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, tarMember{Name: hdr.Name, Size: int(hdr.Size), File: true, Body: body})
 	}
 	return out, nil
+}
+
+func validateTarMemberName(name string) error {
+	norm := strings.ReplaceAll(name, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return fmt.Errorf("unsafe tar member path %q", name)
+	}
+	if len(norm) >= 2 && norm[1] == ':' && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) {
+		return fmt.Errorf("unsafe tar member path %q", name)
+	}
+	clean := path.Clean(norm)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("unsafe tar member path %q", name)
+	}
+	return nil
 }
 
 // renderBinaries renders every xlsx/pptx in items natively (zip + XML, stdlib

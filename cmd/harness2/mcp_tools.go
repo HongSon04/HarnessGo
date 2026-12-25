@@ -502,6 +502,8 @@ func isExtraTool(name string) bool {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_graph",
+		"harness2_exp_distill_git",
 		"harness2_exp_capture_failure",
 		"harness2_exp_forget",
 		"harness2_audit_harness":
@@ -1247,6 +1249,98 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		env.log("info", fmt.Sprintf("consolidate complete: scanned=%d merged=%d archived=%d", rep.ScannedRecords, rep.MergedCount, rep.ArchivedCount))
 		return marshalMCPJSON(rep)
 
+	case "harness2_exp_graph":
+		format, err := mcpStr(args, "format", "json")
+		if err != nil {
+			return "", true, err
+		}
+		format = strings.ToLower(strings.TrimSpace(format))
+		switch format {
+		case "json", "mermaid", "dot":
+		default:
+			return "", true, fmt.Errorf("format must be json, mermaid, or dot, got %q", format)
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		includeSuperseded, err := mcpBool(args, "include_superseded")
+		if err != nil {
+			return "", true, err
+		}
+		maxNodes, err := mcpIntStrict(args, "max_nodes", 200, 1, 1000)
+		if err != nil {
+			return "", true, err
+		}
+		g, err := expStore().BuildGraph(exp.GraphOptions{
+			Domain:            domain,
+			Project:           project,
+			IncludeSuperseded: includeSuperseded,
+			MaxNodes:          maxNodes,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		switch format {
+		case "mermaid":
+			return marshalMCPJSON(map[string]any{
+				"format":  "mermaid",
+				"nodes":   len(g.Nodes),
+				"edges":   len(g.Edges),
+				"diagram": exp.FormatGraphMermaid(g),
+			})
+		case "dot":
+			return marshalMCPJSON(map[string]any{
+				"format":  "dot",
+				"nodes":   len(g.Nodes),
+				"edges":   len(g.Edges),
+				"diagram": exp.FormatGraphDOT(g),
+			})
+		default:
+			return marshalMCPJSON(g)
+		}
+
+	case "harness2_exp_distill_git":
+		rev, err := mcpStr(args, "rev", "HEAD")
+		if err != nil {
+			return "", true, err
+		}
+		repoDir, err := mcpStr(args, "repo_dir", "")
+		if err != nil {
+			return "", true, err
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		var absRepo string
+		if strings.TrimSpace(repoDir) == "" {
+			absRepo, err = defaultAuditPath()
+		} else {
+			absRepo, err = resolveAuditPath(repoDir)
+		}
+		if err != nil {
+			return "", true, err
+		}
+		draft, err := exp.DistillGitCommit(exp.GitDistillOptions{
+			RepoDir: absRepo,
+			Rev:     rev,
+			Domain:  domain,
+			Project: project,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		return marshalMCPJSON(draft)
+
 	case "harness2_exp_capture_failure":
 		command, err := mcpStr(args, "command", "")
 		if err != nil {
@@ -1757,6 +1851,80 @@ func mcpToolsExtra() []map[string]any {
 					"archived_count":      map[string]any{"type": "integer"},
 				},
 				"required": []string{"dry_run", "scanned_records"},
+			},
+		},
+		{
+			"name":        "harness2_exp_graph",
+			"description": "Export the Experience Library relationship graph (link and supersedes edges) as JSON, Mermaid flowchart, or Graphviz DOT.",
+			"annotations": toolAnnotations("Export Experience Graph", true, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"format":             map[string]any{"type": "string", "enum": []string{"json", "mermaid", "dot"}, "description": "output format: json (default), mermaid, or dot"},
+					"domain":             map[string]any{"type": "string", "description": "optional domain filter"},
+					"project":            map[string]any{"type": "string", "description": "optional project filter (case-insensitive)"},
+					"include_superseded": map[string]any{"type": "boolean", "description": "include superseded records and edges"},
+					"max_nodes":          map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "description": "maximum nodes to include (1..1000, default 200)"},
+				},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"oneOf": []map[string]any{
+					{
+						"type": "object",
+						"properties": map[string]any{
+							"nodes":         map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+							"edges":         map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+							"domains":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"total_records": map[string]any{"type": "integer"},
+						},
+						"required": []string{"nodes", "edges", "domains", "total_records"},
+					},
+					{
+						"type": "object",
+						"properties": map[string]any{
+							"format":  map[string]any{"type": "string", "enum": []string{"mermaid", "dot"}},
+							"nodes":   map[string]any{"type": "integer"},
+							"edges":   map[string]any{"type": "integer"},
+							"diagram": map[string]any{"type": "string"},
+						},
+						"required": []string{"format", "nodes", "edges", "diagram"},
+					},
+				},
+			},
+		},
+		{
+			"name":        "harness2_exp_distill_git",
+			"description": "Read-only git commit distiller: inspects a single commit, scrubs secrets from metadata and diff, and returns a draft ExperienceRecord ready for harness2_exp_add.",
+			"annotations": toolAnnotations("Distill Git Commit", true, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rev":      map[string]any{"type": "string", "description": "git revision to inspect (default HEAD)"},
+					"repo_dir": map[string]any{"type": "string", "description": "optional repository directory path (defaults to workspace root or cwd; validated against allowed roots)"},
+					"domain":   map[string]any{"type": "string", "description": "optional domain override"},
+					"project":  map[string]any{"type": "string", "description": "optional project override"},
+				},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"rev":                map[string]any{"type": "string"},
+					"short_rev":          map[string]any{"type": "string"},
+					"subject":            map[string]any{"type": "string"},
+					"author_date":        map[string]any{"type": "string"},
+					"files_changed":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"suggested_domain":   map[string]any{"type": "string"},
+					"suggested_project":  map[string]any{"type": "string"},
+					"suggested_cue":      map[string]any{"type": "string"},
+					"suggested_lesson":   map[string]any{"type": "string"},
+					"suggested_evidence": map[string]any{"type": "string"},
+					"suggested_edits":    map[string]any{"type": "string"},
+					"suggested_tags":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"record":             map[string]any{"type": "object", "additionalProperties": true},
+					"secrets_scrubbed":   map[string]any{"type": "integer"},
+				},
+				"required": []string{"rev", "short_rev", "subject", "files_changed", "suggested_domain", "suggested_project", "suggested_cue", "suggested_lesson", "suggested_evidence", "record", "secrets_scrubbed"},
 			},
 		},
 		{

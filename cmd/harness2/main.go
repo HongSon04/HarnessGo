@@ -52,6 +52,8 @@ func run(args []string) int {
 		return cmdExp(args[1:])
 	case "audit":
 		return cmdAudit(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
 	case "hooks":
 		return cmdHooks(args[1:])
 	case "judge":
@@ -80,18 +82,19 @@ func run(args []string) int {
 	}
 }
 
-const version = "1.0.0"
+const version = "2.0.0"
 
 func usage() {
 	fmt.Fprint(os.Stderr, `harness2 — native Go port of Harness²
 
   harness2 demo [--output DIR] [--k N] [--mode both|parallel|sequential] [--profile NAME]
-  harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]  stdio or HTTP MCP server
-  harness2 install [all|cursor|windsurf|vscode|antigravity|claude-desktop|claude-code] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project]
+  harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]  (also serves /ui dashboard + /api/* + SSE watcher)
+  harness2 install [all|cursor|windsurf|vscode|antigravity|claude-desktop|claude-code] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project] [--http URL] [--token-env VAR] [--with-hooks]
+  harness2 doctor [--fix] [--json] [--profile NAME]  check installation, plugins, hooks, and experience store health
   harness2 plugin [--profile NAME] <cmd>   plugin registry: list|info|add|remove|doctor|health|profile|call [--timeout DUR]
-  harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|stats|export|import>  cross-session experience library
+  harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|stats|export|import>  cross-session experience library
   harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json|text|sarif]  audit harness directories (multi-IDE + SARIF 2.1.0)
-  harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]  generate safe IDE reflexion hooks
+  harness2 hooks <init|run> ...            generate or run IDE reflexion hooks
   harness2 judge --bench ..    score selected runs, cache judged.json
   harness2 report --bench ..   render the score report
   harness2 run --bench .. [--profile NAME] run one adaptation sweep

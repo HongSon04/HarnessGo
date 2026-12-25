@@ -79,22 +79,22 @@ A complete working example is in `examples/plugins/wordcount/main.go`.
 Save `plugin.json`, `bundle.json`, and profile JSON files as **BOM-free UTF-8**
 (a leading `\uFEFF` breaks strict JSON parsers).
 
-## Resilient Supervisor (`v1.0.0`)
+## Resilient Supervisor (`v1.0.0` / `v2.0.0`)
 
 External plugins are supervised in `internal/plugin/supervisor.go`:
 
 - **Crash auto-restart with exponential backoff & stability window:** dead subprocesses restart automatically with backoff (`250ms` base, doubling up to `15s`) and reset failure count only after staying alive past the stability window (`5s`), preventing restart storms.
 - **TTL `tools/list` caching:** tool schemas are cached in memory (`30s` default TTL) with generation tracking and invalidated immediately on `notifications/tools/list_changed` or `ReloadProfile`.
 - **Per-call timeouts:** use `harness2 plugin call --timeout 30s <plugin> <tool> [json]` on the CLI or `timeout_ms` (`100..300000`) in MCP `harness2_plugin_call`.
-- **Non-spawning health inspection:** `harness2 plugin health [--profile NAME]` (and `health` inside MCP `harness2_plugin_doctor`) reports `running`, `alive`, `restarts`, `fail_count`, `cached_tools`, and `last_error` without spawning stopped plugins.
-- **Environment hygiene & redaction:** child processes receive a scrubbed environment (`HARNESS2_MCP_TOKEN`, `HARNESS2_EMBED_API_KEY`, and other host/runner secrets removed via `config.ScrubEnv`), strict env key validation (`isValidPluginEnvKey` + protected loader/shell vars blocked), and redacted `Manifest.Config` values (`<redacted>`) over MCP (`harness2_plugin_list` and `harness2://plugins`).
+- **Non-spawning health inspection:** `harness2 plugin health [--profile NAME]`, `harness2 doctor [--fix] [--json] [--profile NAME]`, MCP `harness2_plugin_doctor`, and the Web Dashboard **Plugins** tab (`GET /api/plugins` on `harness2 mcp --http 127.0.0.1:8787`) report `running`, `alive`, `restarts`, `fail_count`, `cached_tools`, and `last_error` without spawning stopped plugins.
+- **Environment hygiene & redaction:** child processes receive a scrubbed environment (`HARNESS2_MCP_TOKEN`, `HARNESS2_EMBED_API_KEY`, and other host/runner secrets removed via `config.ScrubEnv`), strict env key validation (`isValidPluginEnvKey` + protected loader/shell vars blocked), and redacted `Manifest.Config` values (`<redacted>`) over MCP (`harness2_plugin_list`, `harness2://plugins`, and `/api/plugins`).
 
 ## Profiles and bundles
 
 - **Profile** — a named composition of plugins plus config, stored at
   `.harness2/profiles/<name>.json`. `{"name":"web","plugins":["*"]}` loads every
   plugin in `.harness2/plugins/`. Select a profile at runtime with
-  `--profile <name>` on `run`, `demo`, `mcp`, and `plugin` commands.
+  `--profile <name>` on `run`, `demo`, `mcp`, `install`, `doctor`, and `plugin` commands.
 - **Bundle or single plugin** — `harness2 plugin add <dir>` installs either a
   bundle directory (with `bundle.json` listing plugin subdirectories) or a
   single plugin directory (with `plugin.json`) into the plugin home.
@@ -110,30 +110,44 @@ harness2 plugin [--profile NAME] doctor
 harness2 plugin [--profile NAME] health
 harness2 plugin profile [name]
 harness2 plugin [--profile NAME] call [--timeout DUR] <plugin> <tool> [json-args]
+harness2 doctor [--fix] [--json] [--profile NAME]
+harness2 install [target] [--http URL] [--token-env VARNAME] [--with-hooks] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project]
 harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]
+harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]
 harness2 audit [path] [--ide auto|all|antigravity|cursor|claude-code|windsurf|copilot] [--strict] [--fix] [--format json|text|sarif]
 ```
 
 Built-in plugins registered by the CLI: `harness2-demo` (local recursion demo),
 `harness2-hooks` (lifecycle hook bus), and `harness2-exp` (Cognitive Retrieval
-v2 Experience Library and multi-IDE harness auditor).
+v2 Experience Library with graph export, sync, git commit distillation, and
+multi-IDE harness auditor).
 
-`harness2 plugin list`, `doctor`, and `health` are **non-spawning**: they
-inspect manifests and supervision state without launching external MCP
-subprocesses.
+`harness2 plugin list`, `doctor`, `health`, and `harness2 doctor` are
+**non-spawning**: they inspect manifests and supervision state without launching
+external MCP subprocesses.
 
-## Antigravity Plugin & Multi-IDE Audit
+## Antigravity Plugin, Live Reflexion Hooks & Multi-IDE Audit
 
 `~/.gemini/config/plugins/harness2/` packages harness2 as a native Antigravity
-plugin backed by `harness2.exe mcp`, with plain-markdown rules and slash
-skills. Generate BOM-free, injection-safe reflexion hooks for Antigravity,
-Claude Code, or Cursor with `harness2 hooks init <ide> [--output DIR]`.
+plugin backed by `harness2.exe mcp` (24 built-in tools), with plain-markdown
+rules and slash skills.
+
+- **Static templates (`hooks init`):** generates BOM-free, injection-safe hook
+  configs and rule templates referencing `harness2_exp_search` and
+  `harness2_exp_add` for Antigravity, Claude Code, and Cursor (or pass
+  `--with-hooks` to `harness2 install`).
+- **Live hook handler (`hooks run`):** reads stdin JSON (capped at 256 KiB,
+  **always exits `0`** so IDE tool execution is never blocked), scrubs failure
+  output, and injects matching verified lessons (`hookSpecificOutput.additionalContext`
+  for Claude Code; compact JSON for Cursor and Antigravity). `Stop` events emit
+  a brief distill reminder.
 
 Validate any plugin or workspace harness with:
 
 ```text
 harness2 audit ~/.gemini/config/plugins/harness2 --ide antigravity --format text
 harness2 audit . --ide all --strict --format sarif
+harness2 doctor --fix
 ```
 
 Checks manifest schema, MCP command resolution, cleartext non-loopback `http://`

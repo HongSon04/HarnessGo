@@ -348,8 +348,9 @@ type mcpHTTPHandler struct {
 	idleTTL       time.Duration
 	keepalive     time.Duration
 
-	mu       sync.Mutex
-	sessions map[string]*httpSession
+	mu            sync.Mutex
+	sessions      map[string]*httpSession
+	watcherActive atomic.Bool
 }
 
 func newMCPHTTPHandler(reg *plugin.Registry, cfg mcpConfig, errOut io.Writer) *mcpHTTPHandler {
@@ -384,6 +385,7 @@ func (h *mcpHTTPHandler) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", h.handleHealthz)
 	mux.HandleFunc("/mcp", h.handleMCP)
+	h.registerUIRoutes(mux)
 	return mux
 }
 
@@ -511,6 +513,37 @@ func (h *mcpHTTPHandler) closeAllSessions() {
 	h.mu.Unlock()
 	for _, hs := range all {
 		hs.close()
+	}
+}
+
+func (h *mcpHTTPHandler) activeSessionCount() int {
+	h.mu.Lock()
+	n := len(h.sessions)
+	h.mu.Unlock()
+	return n
+}
+
+func (h *mcpHTTPHandler) broadcastNotification(method string, params any) {
+	if strings.TrimSpace(method) == "" {
+		return
+	}
+	data, err := json.Marshal(&mcpNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		fmt.Fprintf(h.srv.errOut, "error: marshaling MCP notification: %v\n", err)
+		return
+	}
+	h.mu.Lock()
+	sessions := make([]*httpSession, 0, len(h.sessions))
+	for _, hs := range h.sessions {
+		sessions = append(sessions, hs)
+	}
+	h.mu.Unlock()
+	for _, hs := range sessions {
+		hs.broadcastNotificationBytes(data)
 	}
 }
 
@@ -911,6 +944,16 @@ func serveMCPHTTP(ctx context.Context, reg *plugin.Registry, cfg mcpConfig, errO
 	defer stopJanitor()
 	handler.startJanitor(janitorCtx)
 
+	watchDone := startExperienceWatcher(janitorCtx, expStore().Root, defaultWatcherInterval, func() {
+		handler.broadcastNotification("notifications/resources/list_changed", nil)
+	})
+	handler.watcherActive.Store(true)
+	defer func() {
+		handler.watcherActive.Store(false)
+		stopJanitor()
+		<-watchDone
+	}()
+
 	ln, err := net.Listen("tcp", cfg.httpAddr)
 	if err != nil {
 		fmt.Fprintf(errOut, "error: listening on %s: %v\n", cfg.httpAddr, err)
@@ -928,7 +971,7 @@ func serveMCPHTTP(ctx context.Context, reg *plugin.Registry, cfg mcpConfig, errO
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(errOut, "harness2 MCP Streamable HTTP listening on http://%s/mcp\n", ln.Addr().String())
+		fmt.Fprintf(errOut, "harness2 MCP Streamable HTTP listening on http://%s/mcp (dashboard: http://%s/ui/)\n", ln.Addr().String(), ln.Addr().String())
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

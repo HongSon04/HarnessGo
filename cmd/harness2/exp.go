@@ -95,6 +95,12 @@ func cmdExp(args []string) int {
 		return cmdExpMerge(args[1:])
 	case "consolidate":
 		return cmdExpConsolidate(args[1:])
+	case "graph":
+		return cmdExpGraph(args[1:])
+	case "sync":
+		return cmdExpSync(args[1:])
+	case "distill-git":
+		return cmdExpDistillGit(args[1:])
 	case "stats":
 		return cmdExpStats(args[1:])
 	case "export":
@@ -112,7 +118,7 @@ func cmdExp(args []string) int {
 }
 
 func expUsage() {
-	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|stats|export|import> ...
+	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|stats|export|import> ...
 
   search [--query Q] [--domain D] [--project P] [--tag T] [--min-confidence high|medium|low] [--limit N] [--compact] [--details] [--budget-chars N] [--max-tokens N] [--include-superseded] [--as-of RFC3339] [--spread-hops -1..2] [--json] [query]
       search experience records across domains (or within one domain)
@@ -130,6 +136,12 @@ func expUsage() {
       merge records from domain D1 into D2, removing D1 when empty
   consolidate [--dry-run|--apply] [--project P] [--domain D] [--min-similarity F] [--max-lesson-runes N] [--stale-threshold N]
       detect near-duplicates, fragmented projects, oversized lessons, and stale records (defaults to --dry-run)
+  graph [--format json|mermaid|dot] [--domain D] [--project P] [--include-superseded] [--max-nodes N]
+      export the experience relationship graph as JSON, Mermaid, or Graphviz DOT
+  sync --remote PATH [--direction both|pull|push] [--dry-run|--apply]
+      synchronize local experience store with another store directory (defaults to --dry-run)
+  distill-git [--rev HEAD] [--repo DIR] [--domain D] [--project P] [--save]
+      distill a secret-scrubbed draft experience record from a git commit (optionally saving it)
   stats
       print JSON summary statistics for the experience store
   export [--domain D] [--format json|jsonl]
@@ -680,6 +692,229 @@ func cmdExpConsolidate(args []string) int {
 		return 1
 	}
 	return printJSON(report)
+}
+
+func cmdExpGraph(args []string) int {
+	var (
+		format            = "json"
+		domain            string
+		project           string
+		includeSuperseded bool
+		maxNodes          = 200
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--include-superseded" {
+			includeSuperseded = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--format"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			format, i = strings.ToLower(strings.TrimSpace(val)), ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--project"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			project, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--max-nodes"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 || n > 1000 {
+				fmt.Fprintf(os.Stderr, "error: --max-nodes must be an integer between 1 and 1000, got %q\n", val)
+				return 1
+			}
+			maxNodes, i = n, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	switch format {
+	case "json", "mermaid", "dot":
+	default:
+		fmt.Fprintf(os.Stderr, "error: --format must be json, mermaid, or dot, got %q\n", format)
+		return 1
+	}
+
+	g, err := expStore().BuildGraph(exp.GraphOptions{
+		Domain:            domain,
+		Project:           project,
+		IncludeSuperseded: includeSuperseded,
+		MaxNodes:          maxNodes,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	switch format {
+	case "mermaid":
+		fmt.Print(exp.FormatGraphMermaid(g))
+		return 0
+	case "dot":
+		fmt.Print(exp.FormatGraphDOT(g))
+		return 0
+	default:
+		return printJSON(g)
+	}
+}
+
+func cmdExpSync(args []string) int {
+	var (
+		remote    string
+		direction = "both"
+		setDryRun bool
+		setApply  bool
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--dry-run" {
+			setDryRun = true
+			continue
+		}
+		if args[i] == "--apply" {
+			setApply = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--remote"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			remote, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--direction"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			direction, i = strings.ToLower(strings.TrimSpace(val)), ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	if setDryRun && setApply {
+		fmt.Fprintln(os.Stderr, "error: specify --dry-run or --apply, not both")
+		return 1
+	}
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		fmt.Fprintln(os.Stderr, "error: --remote is required")
+		return 1
+	}
+	switch direction {
+	case "both", "pull", "push":
+	default:
+		fmt.Fprintf(os.Stderr, "error: --direction must be both, pull, or push, got %q\n", direction)
+		return 1
+	}
+
+	absRemote, err := filepath.Abs(remote)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	remoteStore := exp.NewStore(absRemote)
+	report, err := exp.SyncStores(expStore(), remoteStore, exp.SyncOptions{
+		DryRun:    !setApply,
+		Direction: direction,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(report)
+}
+
+func cmdExpDistillGit(args []string) int {
+	var (
+		rev     = "HEAD"
+		repoDir string
+		domain  string
+		project string
+		save    bool
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--save" {
+			save = true
+			continue
+		}
+		flags := []struct {
+			name string
+			dst  *string
+		}{
+			{"--rev", &rev},
+			{"--repo", &repoDir},
+			{"--domain", &domain},
+			{"--project", &project},
+		}
+		matched := false
+		for _, f := range flags {
+			if val, ni, ok, err := nextFlagValue(args, i, f.name); ok {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				*f.dst, i, matched = val, ni, true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+
+	draft, err := exp.DistillGitCommit(exp.GitDistillOptions{
+		RepoDir: repoDir,
+		Rev:     rev,
+		Domain:  domain,
+		Project: project,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if !save {
+		return printJSON(draft)
+	}
+	res, err := expStore().AddWithOptions(draft.Record, exp.AddRecordOptions{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(res)
 }
 
 func cmdExpImport(args []string) int {

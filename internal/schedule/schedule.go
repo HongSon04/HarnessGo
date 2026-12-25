@@ -266,7 +266,7 @@ func mergedStatus(merged map[string]any) string {
 	if len(modes) == 0 {
 		return "partial"
 	}
-	if errs, ok := merged["errors"].([]any); ok && len(errs) > 0 {
+	if len(anySlice(merged["errors"])) > 0 {
 		return "partial"
 	}
 	for mode, value := range modes {
@@ -331,6 +331,9 @@ func lockFile(path string) (func(), error) {
 					}
 				}
 			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("create lock %s: %w", path, err)
 		}
 		if st, serr := os.Stat(path); serr == nil && time.Since(st.ModTime()) > 60*time.Second {
 			_ = os.Remove(path)
@@ -418,7 +421,7 @@ func writeSummary(summaryPath string, res *TaskResult) {
 }
 
 func mergeErrors(old map[string]any, res *TaskResult, merged map[string]any) []any {
-	errs, _ := merged["errors"].([]any)
+	errs := anySlice(merged["errors"])
 	if errs == nil {
 		errs = []any{}
 	}

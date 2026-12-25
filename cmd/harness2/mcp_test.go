@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -763,6 +764,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_graph",
+		"harness2_exp_distill_git",
 		"harness2_exp_capture_failure",
 		"harness2_exp_forget",
 		"harness2_plugin_doctor",
@@ -774,8 +777,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 			t.Errorf("tools/list missing %q", name)
 		}
 	}
-	if len(rawTools) != 22 {
-		t.Errorf("expected 22 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
+	if len(rawTools) != 24 {
+		t.Errorf("expected 24 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
 	}
 }
 
@@ -1214,7 +1217,7 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 	instr, _ := initRes["instructions"].(string)
 	for _, tok := range []string{
-		"22 built-in tools",
+		"24 built-in tools",
 		"BM25F",
 		"compact: true",
 		"budget_chars",
@@ -1225,6 +1228,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_graph",
+		"harness2_exp_distill_git",
 		"harness2_exp_capture_failure",
 		"harness2_plugin_doctor",
 		"harness2_plugin_reload",
@@ -1234,6 +1239,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		"logging/setLevel",
 		"notifications/progress",
 		"Streamable HTTP",
+		"/ui",
+		"harness2 doctor",
 	} {
 		if !strings.Contains(instr, tok) {
 			t.Errorf("instructions missing %q: %q", tok, instr)
@@ -1241,8 +1248,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 
 	rawTools, _ := respByID(t, resps, "2").Result["tools"].([]any)
-	if len(rawTools) != 22 {
-		t.Fatalf("expected 22 built-in tools, got %d", len(rawTools))
+	if len(rawTools) != 24 {
+		t.Fatalf("expected 24 built-in tools, got %d", len(rawTools))
 	}
 	readOnlyByName := map[string]bool{}
 	for _, item := range rawTools {
@@ -1263,7 +1270,7 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		ro, _ := ann["readOnlyHint"].(bool)
 		readOnlyByName[name] = ro
 	}
-	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_get", "harness2_exp_stats", "harness2_exp_capture_failure", "harness2_plugin_doctor"} {
+	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_get", "harness2_exp_stats", "harness2_exp_graph", "harness2_exp_distill_git", "harness2_exp_capture_failure", "harness2_plugin_doctor"} {
 		if !readOnlyByName[roTool] {
 			t.Errorf("expected %q to have readOnlyHint=true", roTool)
 		}
@@ -1831,8 +1838,8 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 }
 
 func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
-	if version != "1.0.0" {
-		t.Fatalf("version = %q, want 1.0.0", version)
+	if version != "2.0.0" {
+		t.Fatalf("version = %q, want 2.0.0", version)
 	}
 	t.Setenv("HARNESS2_HOME", t.TempDir())
 	reg := newTestRegistry(t)
@@ -2987,5 +2994,396 @@ func TestParseMCPConfigAuthTokenTrimAndReject(t *testing.T) {
 	cfg, err := parseMCPConfig([]string{"--auth-token", "  tok_trimmed  "})
 	if err != nil || cfg.authToken != "tok_trimmed" {
 		t.Fatalf("expected trimmed token, got cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func captureStdoutForTest(t *testing.T, fn func() int) (string, int) {
+	t.Helper()
+	origOut := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	rc := fn()
+	_ = w.Close()
+	os.Stdout = origOut
+	out := <-done
+	_ = r.Close()
+	return out, rc
+}
+
+func initTempGitRepoForTest(t *testing.T, fileName, fileBody, commitMsg string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.name", "Test User")
+	runGit("config", "user.email", "test@example.invalid")
+	runGit("config", "commit.gpgsign", "false")
+	fullPath := filepath.Join(repo, filepath.FromSlash(fileName))
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(fullPath), err)
+	}
+	if err := os.WriteFile(fullPath, []byte(fileBody), 0o644); err != nil {
+		t.Fatalf("write %s: %v", fullPath, err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", commitMsg)
+	return repo
+}
+
+func TestMCPExpGraphFormatsAndValidation(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	store := expStore()
+	if _, err := store.Add(exp.ExperienceRecord{
+		ID:         "n1",
+		Domain:     "arch",
+		Project:    "proj-a",
+		Cue:        "first cue",
+		Lesson:     "first lesson",
+		Evidence:   "ev1",
+		Confidence: "high",
+	}); err != nil {
+		t.Fatalf("seed n1: %v", err)
+	}
+	if _, err := store.Add(exp.ExperienceRecord{
+		ID:         "n2",
+		Domain:     "arch",
+		Project:    "proj-a",
+		Cue:        "second cue",
+		Lesson:     "second lesson",
+		Evidence:   "ev2",
+		Confidence: "medium",
+		Links:      []string{"arch/n1"},
+	}); err != nil {
+		t.Fatalf("seed n2: %v", err)
+	}
+	if _, err := store.AddWithOptions(exp.ExperienceRecord{
+		ID:         "n3",
+		Domain:     "arch",
+		Project:    "proj-a",
+		Cue:        "third cue",
+		Lesson:     "third lesson",
+		Evidence:   "ev3",
+		Confidence: "high",
+	}, exp.AddRecordOptions{
+		Supersedes: []string{"arch/n1"},
+	}); err != nil {
+		t.Fatalf("seed n3: %v", err)
+	}
+
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.readOnly = true
+	resps, _, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{"include_superseded":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{"format":"mermaid","include_superseded":true}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{"format":"dot","include_superseded":true}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{"max_nodes":1,"include_superseded":true}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{"format":"xml"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"harness2_exp_graph","arguments":{"max_nodes":0}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+
+	// Default JSON omits superseded node n1.
+	r2 := respByID(t, resps, "2")
+	txt2, isErr := toolResultText(t, r2)
+	if isErr {
+		t.Fatalf("graph json failed: %s", txt2)
+	}
+	var g2 exp.GraphData
+	if err := json.Unmarshal([]byte(txt2), &g2); err != nil {
+		t.Fatalf("decode GraphData: %v", err)
+	}
+	if len(g2.Nodes) != 2 || g2.TotalRecords != 2 {
+		t.Fatalf("expected 2 active nodes, got nodes=%d total=%d", len(g2.Nodes), g2.TotalRecords)
+	}
+	if sc, ok := r2.Result["structuredContent"].(map[string]any); !ok || sc["nodes"] == nil {
+		t.Fatalf("expected structuredContent object for json graph, got %#v", r2.Result["structuredContent"])
+	}
+
+	// include_superseded=true returns 3 nodes and both link + supersedes edges.
+	txt3, isErr := toolResultText(t, respByID(t, resps, "3"))
+	if isErr {
+		t.Fatalf("graph include_superseded failed: %s", txt3)
+	}
+	var g3 exp.GraphData
+	if err := json.Unmarshal([]byte(txt3), &g3); err != nil {
+		t.Fatalf("decode g3: %v", err)
+	}
+	if len(g3.Nodes) != 3 || len(g3.Edges) != 2 {
+		t.Fatalf("expected 3 nodes and 2 edges, got nodes=%d edges=%d", len(g3.Nodes), len(g3.Edges))
+	}
+
+	// Mermaid returns object-typed structuredContent with diagram.
+	r4 := respByID(t, resps, "4")
+	txt4, isErr := toolResultText(t, r4)
+	if isErr {
+		t.Fatalf("graph mermaid failed: %s", txt4)
+	}
+	var env4 struct {
+		Format  string `json:"format"`
+		Nodes   int    `json:"nodes"`
+		Edges   int    `json:"edges"`
+		Diagram string `json:"diagram"`
+	}
+	if err := json.Unmarshal([]byte(txt4), &env4); err != nil {
+		t.Fatalf("decode mermaid envelope: %v", err)
+	}
+	if env4.Format != "mermaid" || env4.Nodes != 3 || env4.Edges != 2 || !strings.HasPrefix(env4.Diagram, "flowchart LR") {
+		t.Fatalf("unexpected mermaid envelope: %+v", env4)
+	}
+	if sc, ok := r4.Result["structuredContent"].(map[string]any); !ok || sc["format"] != "mermaid" {
+		t.Fatalf("expected object structuredContent for mermaid, got %#v", r4.Result["structuredContent"])
+	}
+
+	// DOT returns object-typed structuredContent with diagram.
+	r5 := respByID(t, resps, "5")
+	txt5, isErr := toolResultText(t, r5)
+	if isErr {
+		t.Fatalf("graph dot failed: %s", txt5)
+	}
+	var env5 struct {
+		Format  string `json:"format"`
+		Nodes   int    `json:"nodes"`
+		Edges   int    `json:"edges"`
+		Diagram string `json:"diagram"`
+	}
+	if err := json.Unmarshal([]byte(txt5), &env5); err != nil {
+		t.Fatalf("decode dot envelope: %v", err)
+	}
+	if env5.Format != "dot" || env5.Nodes != 3 || env5.Edges != 2 || !strings.HasPrefix(env5.Diagram, "digraph harness2") {
+		t.Fatalf("unexpected dot envelope: %+v", env5)
+	}
+	if sc, ok := r5.Result["structuredContent"].(map[string]any); !ok || sc["format"] != "dot" {
+		t.Fatalf("expected object structuredContent for dot, got %#v", r5.Result["structuredContent"])
+	}
+
+	// max_nodes=1 caps returned nodes.
+	txt6, isErr := toolResultText(t, respByID(t, resps, "6"))
+	if isErr {
+		t.Fatalf("graph max_nodes=1 failed: %s", txt6)
+	}
+	var g6 exp.GraphData
+	if err := json.Unmarshal([]byte(txt6), &g6); err != nil {
+		t.Fatalf("decode g6: %v", err)
+	}
+	if len(g6.Nodes) != 1 || g6.TotalRecords != 3 {
+		t.Fatalf("expected 1 node out of 3 total, got nodes=%d total=%d", len(g6.Nodes), g6.TotalRecords)
+	}
+
+	for _, id := range []string{"7", "8"} {
+		if _, isErr := toolResultText(t, respByID(t, resps, id)); !isErr {
+			t.Errorf("id=%s expected isError=true", id)
+		}
+	}
+}
+
+func TestMCPExpDistillGit(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	fakeLive := "sk_live_" + "1234567890abcdefghijklmnop"
+	fakeKV := "supersecret" + "value999"
+	body := fmt.Sprintf("package auth\n// %s\nconst k = %q\n", fakeLive, "api_key="+fakeKV)
+	repo := initTempGitRepoForTest(t, "internal/auth/token.go", body, "fix(auth): scrub leaked token on timeout")
+	repoJSON, _ := json.Marshal(repo)
+
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.readOnly = true
+	resps, _, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_distill_git","arguments":{"repo_dir":%s,"rev":"HEAD","domain":"security","project":"demo-proj"}}}`, string(repoJSON)),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_distill_git","arguments":{"repo_dir":%s,"rev":"--output=pwn"}}}`, string(repoJSON)),
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_distill_git","arguments":{"repo_dir":"../../outside-escape","rev":"HEAD"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+
+	r2 := respByID(t, resps, "2")
+	txt2, isErr := toolResultText(t, r2)
+	if isErr {
+		t.Fatalf("distill_git failed: %s", txt2)
+	}
+	if strings.Contains(txt2, fakeLive) || strings.Contains(txt2, fakeKV) {
+		t.Fatalf("distill_git leaked unredacted secret in output: %s", txt2)
+	}
+	var draft exp.GitDistillDraft
+	if err := json.Unmarshal([]byte(txt2), &draft); err != nil {
+		t.Fatalf("decode GitDistillDraft: %v", err)
+	}
+	if draft.SecretsScrubbed == 0 {
+		t.Errorf("expected secrets_scrubbed > 0, got %+v", draft)
+	}
+	if draft.SuggestedDomain != "security" || draft.SuggestedProject != "demo-proj" {
+		t.Errorf("unexpected domain/project override: domain=%q project=%q", draft.SuggestedDomain, draft.SuggestedProject)
+	}
+	if draft.Record.Cue == "" || draft.Record.Lesson == "" || draft.Record.Evidence == "" {
+		t.Errorf("expected populated draft record, got %+v", draft.Record)
+	}
+	if sc, ok := r2.Result["structuredContent"].(map[string]any); !ok || sc["short_rev"] == nil {
+		t.Fatalf("expected structuredContent for distill_git, got %#v", r2.Result["structuredContent"])
+	}
+
+	if txt3, isErr := toolResultText(t, respByID(t, resps, "3")); !isErr {
+		t.Errorf("expected rev injection error, got ok: %s", txt3)
+	}
+	if txt4, isErr := toolResultText(t, respByID(t, resps, "4")); !isErr {
+		t.Errorf("expected out-of-root repo_dir error, got ok: %s", txt4)
+	}
+}
+
+func TestCLIExpGraphSyncDistillGit(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	local := expStore()
+	if _, err := local.Add(exp.ExperienceRecord{
+		ID:         "loc-1",
+		Domain:     "cli",
+		Cue:        "local cue",
+		Lesson:     "local lesson",
+		Evidence:   "local ev",
+		Confidence: "high",
+	}); err != nil {
+		t.Fatalf("seed local: %v", err)
+	}
+
+	// cmdExpGraph formats & validation.
+	out, rc := captureStdoutForTest(t, func() int { return cmdExpGraph([]string{"--format", "json"}) })
+	if rc != 0 {
+		t.Fatalf("cmdExpGraph json rc=%d", rc)
+	}
+	var gd exp.GraphData
+	if err := json.Unmarshal([]byte(out), &gd); err != nil || len(gd.Nodes) != 1 {
+		t.Fatalf("unexpected graph json out=%q err=%v", out, err)
+	}
+	out, rc = captureStdoutForTest(t, func() int { return cmdExpGraph([]string{"--format", "mermaid"}) })
+	if rc != 0 || !strings.HasPrefix(out, "flowchart LR") {
+		t.Fatalf("cmdExpGraph mermaid rc=%d out=%q", rc, out)
+	}
+	out, rc = captureStdoutForTest(t, func() int { return cmdExpGraph([]string{"--format", "dot"}) })
+	if rc != 0 || !strings.HasPrefix(out, "digraph harness2") {
+		t.Fatalf("cmdExpGraph dot rc=%d out=%q", rc, out)
+	}
+	if rc := cmdExpGraph([]string{"--format", "yaml"}); rc == 0 {
+		t.Errorf("expected error for invalid graph format")
+	}
+	if rc := cmdExpGraph([]string{"--max-nodes", "0"}); rc == 0 {
+		t.Errorf("expected error for --max-nodes 0")
+	}
+
+	// cmdExpSync validation + dry-run / apply.
+	remoteDir := t.TempDir()
+	remote := exp.NewStore(remoteDir)
+	if _, err := remote.Add(exp.ExperienceRecord{
+		ID:         "rem-1",
+		Domain:     "cli",
+		Cue:        "remote cue",
+		Lesson:     "remote lesson",
+		Evidence:   "remote ev",
+		Confidence: "medium",
+	}); err != nil {
+		t.Fatalf("seed remote: %v", err)
+	}
+	if rc := cmdExpSync(nil); rc == 0 {
+		t.Errorf("expected error when --remote omitted")
+	}
+	if rc := cmdExpSync([]string{"--remote", remoteDir, "--dry-run", "--apply"}); rc == 0 {
+		t.Errorf("expected error when both --dry-run and --apply supplied")
+	}
+	if rc := cmdExpSync([]string{"--remote", remoteDir, "--direction", "sideways"}); rc == 0 {
+		t.Errorf("expected error for invalid --direction")
+	}
+
+	out, rc = captureStdoutForTest(t, func() int { return cmdExpSync([]string{"--remote", remoteDir}) })
+	if rc != 0 {
+		t.Fatalf("cmdExpSync default dry-run rc=%d", rc)
+	}
+	var dryRep exp.SyncReport
+	if err := json.Unmarshal([]byte(out), &dryRep); err != nil {
+		t.Fatalf("decode dry sync report: %v (%q)", err, out)
+	}
+	if !dryRep.DryRun || dryRep.PulledAdded != 1 || dryRep.PushedAdded != 1 {
+		t.Fatalf("unexpected dry sync report: %+v", dryRep)
+	}
+	recs, err := local.ListDomain("cli")
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("dry-run mutated local store: len=%d err=%v", len(recs), err)
+	}
+
+	out, rc = captureStdoutForTest(t, func() int { return cmdExpSync([]string{"--remote", remoteDir, "--apply"}) })
+	if rc != 0 {
+		t.Fatalf("cmdExpSync --apply rc=%d", rc)
+	}
+	var applyRep exp.SyncReport
+	if err := json.Unmarshal([]byte(out), &applyRep); err != nil {
+		t.Fatalf("decode apply sync report: %v (%q)", err, out)
+	}
+	if applyRep.DryRun || applyRep.PulledAdded != 1 || applyRep.PushedAdded != 1 {
+		t.Fatalf("unexpected apply sync report: %+v", applyRep)
+	}
+	localRecs, _ := local.ListDomain("cli")
+	remoteRecs, _ := remote.ListDomain("cli")
+	if len(localRecs) != 2 || len(remoteRecs) != 2 {
+		t.Fatalf("expected 2 records in both stores after --apply, got local=%d remote=%d", len(localRecs), len(remoteRecs))
+	}
+
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExpSync([]string{"--remote", remoteDir, "--direction", "pull", "--dry-run"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExpSync pull dry-run rc=%d", rc)
+	}
+	var pullRep exp.SyncReport
+	if err := json.Unmarshal([]byte(out), &pullRep); err != nil || pullRep.Unchanged != 2 {
+		t.Fatalf("expected unchanged=2 after sync, got rep=%+v err=%v", pullRep, err)
+	}
+
+	// cmdExpDistillGit draft vs --save.
+	repo := initTempGitRepoForTest(t, "pkg/cache/evict.go", "package cache\n// fix race on evict\n", "fix(cache): avoid race during eviction")
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExpDistillGit([]string{"--repo", repo, "--rev", "HEAD", "--domain", "vcs", "--project", "p1"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExpDistillGit draft rc=%d", rc)
+	}
+	var draft exp.GitDistillDraft
+	if err := json.Unmarshal([]byte(out), &draft); err != nil || draft.SuggestedDomain != "vcs" || draft.SuggestedProject != "p1" {
+		t.Fatalf("unexpected draft: %+v err=%v", draft, err)
+	}
+	if vcsRecs, _ := local.ListDomain("vcs"); len(vcsRecs) != 0 {
+		t.Fatalf("expected draft mode not to persist record, got %d", len(vcsRecs))
+	}
+
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExpDistillGit([]string{"--repo", repo, "--rev", "HEAD", "--domain", "vcs", "--project", "p1", "--save"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExpDistillGit --save rc=%d", rc)
+	}
+	var addRes exp.AddResult
+	if err := json.Unmarshal([]byte(out), &addRes); err != nil || addRes.Record.Domain != "vcs" || addRes.Record.ID == "" {
+		t.Fatalf("unexpected AddResult: %+v err=%v", addRes, err)
+	}
+	if vcsRecs, _ := local.ListDomain("vcs"); len(vcsRecs) != 1 {
+		t.Fatalf("expected --save to persist 1 record, got %d", len(vcsRecs))
 	}
 }

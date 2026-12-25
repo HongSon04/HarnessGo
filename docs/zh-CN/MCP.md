@@ -2,15 +2,26 @@
   <a href="../vi/MCP.md">Tiếng Việt</a> · <a href="../MCP.md">English</a> · <strong>中文</strong>
 </p>
 
-# Harness² MCP 服务器（通用版 — Stdio 与 Streamable HTTP）
+# Harness² MCP 服务器（通用版 — Stdio、Streamable HTTP 与 Web 仪表盘）
 
-`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` 是零依赖原生 Go **MCP `2025-11-25`** 服务器（自动协商 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），同时支持 **stdio**（换行分隔 JSON-RPC 2.0）与 **Streamable HTTP**（`/mcp` + `/healthz`）。兼容**所有支持 MCP 的 IDE 与 AI 客户端**，不仅限于 Antigravity。
+`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` 是零依赖原生 Go **MCP `2025-11-25`** 服务器（自动协商 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），同时支持 **stdio**（换行分隔 JSON-RPC 2.0）与 **Streamable HTTP**（`/mcp`、`/healthz`、内嵌 Web 仪表盘 `/ui/`、`/api/*` 及实时 SSE 监听器）。兼容**所有支持 MCP 的 IDE 与 AI 客户端**，不仅限于 Antigravity。
 
 ---
 
 ## 各 IDE / 客户端配置
 
-请将 `/path/to/harness2`（Windows 为 `C:\\path\\to\\harness2.exe`）替换为实际路径，并始终设置 `HARNESS2_HOME`，确保无论客户端从哪个目录启动都能正确解析插件与经验库。也可以直接运行 `harness2 install` 一键配置 9 款已检测到的 IDE。
+请将 `/path/to/harness2`（Windows 为 `C:\\path\\to\\harness2.exe`）替换为实际路径，并始终设置 `HARNESS2_HOME`，确保无论客户端从哪个目录启动都能正确解析插件与经验库。也可以直接运行 `harness2 install` 一键配置 9 款已检测到的 IDE（支持 `--http URL`、`--token-env VARNAME`、`--with-hooks`、`--profile NAME`、`--scope user|project`、`--dry-run` 与 `--uninstall`）。
+
+```bash
+# 一键配置 stdio MCP 并生成实时反思钩子
+harness2 install --with-hooks
+
+# 或接入共享本机 HTTP 服务器，通过环境变量引用 Bearer 令牌
+harness2 install --http http://127.0.0.1:8787 --token-env HARNESS2_MCP_TOKEN
+
+# 全面诊断二进制、经验库、9 款 IDE 配置、插件与 Embedding
+harness2 doctor --fix
+```
 
 ### 1. Cursor（`~/.cursor/mcp.json` 或 `.cursor/mcp.json`）
 
@@ -79,10 +90,10 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\path\to\harness2\.harness2" -- "C:\
 
 ---
 
-## Streamable HTTP 传输
+## Streamable HTTP 传输、Web 仪表盘与 SSE 监听器
 
 ```bash
-# 仅监听回环地址（本机多客户端共享的安全默认模式）
+# 仅监听回环地址（本机多客户端共享安全默认模式，并在 /ui/ 提供 Web 仪表盘）
 ./harness2 mcp --http 127.0.0.1:8787
 
 # 可选只读模式与并发上限
@@ -93,18 +104,39 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
   ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
 ```
 
-- **端点：** `/mcp`（`POST` JSON-RPC、`GET` SSE 流、`DELETE` 关闭会话）与 `/healthz`。
+- **端点：**
+  - `/mcp`（`POST` JSON-RPC、`GET` SSE 流、`DELETE` 关闭会话）
+  - `/healthz`
+  - `/ui/`（`/` 与 `/ui` 返回 `302` 跳转至 `/ui/`）：零 CDN 内嵌工作台（`//go:embed ui/*`，亮/暗双主题，Bearer 令牌弹窗仅存 `sessionStorage`）。
+- **5 个仪表盘标签页：**
+  - **Search & Score Inspector：** 可视化展示 `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` 得分分解与详情/反馈抽屉（支持 `/` 聚焦搜索）。
+  - **Memory Graph：** 可交互 SVG 图谱，支持平移、缩放与筛选（实线 `link`、虚线 `supersedes`，最多 500 节点）。
+  - **Consolidate：** 卫生状况干跑与行内确认应用（绝不硬删除）。
+  - **IDE Audit：** 5 IDE 常驻 Token 仪表盘及可筛选发现列表（严格限定在服务端工作区根目录）。
+  - **Plugins：** 运行时监督健康状态（`config` 值脱敏为 `<redacted>`）。
+- **9 个 JSON API 路由（`/api/*`）：**
+  - `GET /api/overview` — 版本、只读/鉴权模式、库统计、插件健康数、活跃 SSE 会话及监听器状态
+  - `GET /api/search` — 混合检索并附带得分明细（`--read-only` 下跳过向量缓存写入）
+  - `GET /api/record` — 按 `id`（可选 `domain`）读取单条记录
+  - `GET /api/graph` — 确定性关系图谱（上限 500 节点）
+  - `GET /api/consolidate` — 归并卫生干跑
+  - `POST /api/consolidate/apply` — 应用归并（`--read-only` 下禁用；变更时广播 `notifications/resources/list_changed`）
+  - `POST /api/feedback` — 提交 `helpful` / `stale` 反馈（`--read-only` 下禁用）
+  - `GET /api/audit` — 多 IDE 审计（严格绑定服务端工作区根目录，忽略客户端传入的 `path`）
+  - `GET /api/plugins` — 脱敏后的插件清单与运行时健康状态
+- **实时 SSE 监听器（`mcp_watcher.go`）：** 轮询经验库目录指纹（`root` mtime、`INDEX.md`、排序后的 domain 目录及 `records.json`；默认 `1s`），在检测到外部变更时向打开的 SSE 会话广播 `notifications/resources/list_changed`。
 - **安全机制：**
-  - 回环请求严格执行 `Host`、`Origin` 与 `Content-Type` CSRF 校验。
+  - 严格执行 `Host`、单值回环 `Origin` 与 `Content-Type` CSRF 校验。
+  - `/ui/` 启用严格 CSP（`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`，全量使用防 XSS DOM/SVG API（无 `innerHTML`/`localStorage`）。
   - SHA-256 恒定时间 Bearer 鉴权（`--auth-token TOKEN` 或 `HARNESS2_MCP_TOKEN`）。
   - `MCP-Protocol-Version` 请求头校验。
   - `Mcp-Session-Id` 会话生命周期：上限 **256** 个并发会话，空闲 TTL **30 分钟**。
-  - **4 MiB** 请求体大小上限。
+  - 请求体大小上限：`/mcp` **4 MiB**，`/api/*` **1 MiB**。
   - **远程绑定保护：** 缺少 `--allow-remote` 或令牌时拒绝绑定非回环地址。内置服务为明文 HTTP，如需跨主机访问**请务必置于 TLS 反向代理之后**（如 Caddy、nginx）。
 
 ---
 
-## 22 个内置工具（+ 动态插件代理）
+## 24 个内置工具（+ 动态插件代理）
 
 ### Experience Library（认知检索引擎 v2）
 
@@ -120,6 +152,8 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
 | `harness2_exp_feedback` | `id`、`outcome`（`helpful\|stale\|recalled`） | `domain`、`note` | 更新 ACT-R 计数后的记录（连续 `stale` 自动降级） |
 | `harness2_exp_merge` | `from_domain`、`to_domain` | — | `{from, to, moved, merged, skipped}` |
 | `harness2_exp_consolidate` | — | `apply`（默认 `false` = 干跑）、`project`、`domain`、`min_similarity`（`0.1..1.0`）、`max_lesson_runes`（`100..8192`）、`stale_threshold`（`1..100`） | 近似重复簇（SimHash + Jaccard）、碎片化项目、过长经验、陈旧候选及归并/归档统计（绝不硬删除） |
+| `harness2_exp_graph` | — | `format`（`json\|mermaid\|dot`，默认 `json`）、`domain`、`project`、`include_superseded`、`max_nodes`（`1..1000`，默认 `200`） | 只读导出：`json` 返回 `GraphData`（`nodes`、`edges`、`domains`、`total_records`）；`mermaid`/`dot` 返回 `{format, nodes, edges, diagram}` |
+| `harness2_exp_distill_git` | — | `rev`（默认 `HEAD`）、`repo_dir`（按允许根目录校验）、`domain`、`project` | 只读脱敏提炼：`GitDistillDraft`（含 `suggested_*`、`record` 与 `secrets_scrubbed`） |
 | `harness2_exp_capture_failure` | `error_output` | `command`、`domain`、`project`、`budget_chars`（`256..200000`，默认 `4000`） | 只读脱敏分析（抹除凭据/临时路径/行号）→ `{extracted_query, matched_lessons, is_repeat_failure, suggested_cue, distill_hint}` |
 | `harness2_exp_stats` | — | — | 总量、置信度分布、项目统计及 hits / helpful / stale 汇总 |
 
@@ -152,8 +186,9 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
 - **Resources（`resources/list`、`resources/read`）：** `harness2://experience/index`（`text/markdown`）、`harness2://experience/stats`（`application/json`）、`harness2://plugins`（`application/json`，`config` 已脱敏）及动态 `harness2://experience/<domain>`（模板 `harness2://experience/{domain}`）。
 - **自动补全（`completion/complete`）：** 为 Prompt 与 `harness2://experience/{domain}` 提供 `domain` 和 `project` 前缀补全（最多返回 100 项，带 `hasMore`）。
 - **日志（`logging/setLevel`）：** 支持 RFC 5424 级别（`debug` 至 `emergency`），通过 `notifications/message` 推送。
-- **通知机制：** `notifications/progress`、`notifications/resources/list_changed`、`notifications/tools/list_changed` 与 `notifications/cancelled`。
-- **运行参数：** `--read-only`（禁用写操作工具并跳过向量缓存写入）、`--max-concurrency N`（`1..128`，默认 `16`）。
+- **通知机制：** `notifications/progress`、`notifications/resources/list_changed`（含实时 SSE 监听器推送）、`notifications/tools/list_changed` 与 `notifications/cancelled`。
+- **结构化输出与标注：** 全部 24 个内置工具提供 `annotations`；`2025-06-18`+ 同时返回 `outputSchema` 与 `structuredContent`。
+- **运行参数：** `--read-only`（禁用写操作工具、写 API 并跳过向量缓存写入）、`--max-concurrency N`（`1..128`，默认 `16`）。
 
 ---
 
@@ -162,4 +197,4 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
 - **严格纯净 stdout（stdio）：** 启动时一次性将 `os.Stdout` 重定向至 `os.Stderr`，stdout 仅通过互斥锁输出 NDJSON JSON-RPC 帧。
 - **并发与取消：** `ping`、`tools/list`、`resources/list`、`prompts/list` 即时响应；支持 `notifications/cancelled`。
 - **标准 JSON-RPC 2.0 错误码：** `-32700`（解析错误，`id: null`）、`-32600`（请求信封无效）、`-32601`（方法不存在）、`-32602`（参数或工具无效，绝不静默回退 `k` 或 `max_tasks`）。Notification 不返回任何字节。
-- **许可证与来源：** Apache-2.0，基于 Google LLC **Harness²**（[arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)）的原生 Go 移植扩展版。受监督插件宿主详见 [../PLUGINS.md](../PLUGINS.md)。
+- **许可证与来源：** Apache-2.0，基于 Google LLC **Harness²**（[arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)）的原生 Go 移植扩展版。受监督插件宿主与反思钩子详见 [../PLUGINS.md](../PLUGINS.md)。

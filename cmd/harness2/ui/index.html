@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Harness² Workbench</title>
+  <link rel="stylesheet" href="/ui/app.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="topbar">
+    <div class="topbar-brand">
+      <h1 class="wordmark">Harness²</h1>
+      <span id="app-version" class="meta-chip" aria-label="Server version">v...</span>
+      <span id="mode-badge" class="meta-chip" aria-live="polite">Checking mode</span>
+    </div>
+
+    <div class="topbar-status" aria-label="Store status">
+      <span class="status-metric"><span class="metric-label">Records</span> <strong id="stat-records" class="mono-num">0</strong></span>
+      <span class="status-metric"><span class="metric-label">Domains</span> <strong id="stat-domains" class="mono-num">0</strong></span>
+      <span class="status-metric"><span class="metric-label">Sessions</span> <strong id="stat-sessions" class="mono-num">0</strong></span>
+      <span id="watcher-status" class="watcher-indicator" data-active="false">
+        <span class="watcher-dot" aria-hidden="true"></span>
+        <span id="watcher-label">Watcher idle</span>
+      </span>
+    </div>
+
+    <div class="topbar-actions">
+      <button type="button" id="btn-token" class="btn btn-quiet">Token</button>
+      <button type="button" id="btn-theme" class="btn btn-quiet" aria-pressed="false" aria-label="Toggle dark theme">Dark mode</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" aria-label="Workbench views">
+    <div class="tablist" role="tablist" aria-label="Sections">
+      <button type="button" role="tab" id="tab-search" class="tab-btn" aria-selected="true" aria-controls="panel-search" tabindex="0">Search</button>
+      <button type="button" role="tab" id="tab-graph" class="tab-btn" aria-selected="false" aria-controls="panel-graph" tabindex="-1">Memory Graph</button>
+      <button type="button" role="tab" id="tab-consolidate" class="tab-btn" aria-selected="false" aria-controls="panel-consolidate" tabindex="-1">Consolidate</button>
+      <button type="button" role="tab" id="tab-audit" class="tab-btn" aria-selected="false" aria-controls="panel-audit" tabindex="-1">IDE Audit</button>
+      <button type="button" role="tab" id="tab-plugins" class="tab-btn" aria-selected="false" aria-controls="panel-plugins" tabindex="-1">Plugins</button>
+    </div>
+  </nav>
+
+  <main id="main-content" class="workspace">
+    <div id="global-status" class="status-banner" role="status" aria-live="polite" hidden></div>
+
+    <!-- Search Panel -->
+    <section id="panel-search" class="panel" role="tabpanel" aria-labelledby="tab-search">
+      <div class="panel-head">
+        <div>
+          <h2>Experience Search</h2>
+          <p class="panel-sub">Hybrid BM25F, trigram Dice, vector similarity, RRF, and link-spreading recall.</p>
+        </div>
+        <span class="kbd-hint">Press <kbd>/</kbd> to focus query</span>
+      </div>
+
+      <form id="search-form" class="search-form" novalidate>
+        <div class="search-primary">
+          <label for="search-query" class="sr-only">Search query</label>
+          <input type="search" id="search-query" class="input input-search" placeholder="Search cues, lessons, tags, or error codes" autocomplete="off">
+          <button type="submit" id="btn-search-submit" class="btn btn-primary">Search</button>
+          <button type="button" id="btn-search-clear" class="btn">Clear</button>
+        </div>
+
+        <div class="filter-row">
+          <div class="field">
+            <label for="search-domain">Domain</label>
+            <select id="search-domain" class="select">
+              <option value="">All domains</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="search-project">Project</label>
+            <select id="search-project" class="select">
+              <option value="">All projects</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="search-tag">Tag</label>
+            <input type="text" id="search-tag" class="input" placeholder="e.g. windows">
+          </div>
+          <div class="field">
+            <label for="search-spread">Spread hops</label>
+            <select id="search-spread" class="select">
+              <option value="0">Default (1 hop)</option>
+              <option value="1">1 hop</option>
+              <option value="2">2 hops</option>
+              <option value="-1">Disabled</option>
+            </select>
+          </div>
+          <div class="field field-narrow">
+            <label for="search-budget">Budget chars</label>
+            <input type="number" id="search-budget" class="input mono-num" min="0" max="200000" step="100" placeholder="0 (none)">
+          </div>
+          <label class="checkbox-field" for="search-superseded">
+            <input type="checkbox" id="search-superseded">
+            <span>Include superseded</span>
+          </label>
+        </div>
+      </form>
+
+      <div class="result-meta-bar">
+        <span id="search-summary" class="muted-text" aria-live="polite">Loading recent experience records...</span>
+        <span id="search-root" class="mono-text muted-text"></span>
+      </div>
+
+      <div id="search-results" class="result-list" aria-busy="false"></div>
+    </section>
+
+    <!-- Memory Graph Panel -->
+    <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Memory Graph</h2>
+          <p class="panel-sub">Domain-grouped causal links and supersedes lineage (capped at 500 nodes).</p>
+        </div>
+        <span id="graph-summary" class="muted-text mono-num" aria-live="polite"></span>
+      </div>
+
+      <div class="toolbar">
+        <div class="field">
+          <label for="graph-domain">Domain</label>
+          <select id="graph-domain" class="select">
+            <option value="">All domains</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="graph-project">Project</label>
+          <select id="graph-project" class="select">
+            <option value="">All projects</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="graph-filter">Highlight</label>
+          <input type="search" id="graph-filter" class="input" placeholder="Match cue, id, or domain">
+        </div>
+        <label class="checkbox-field" for="graph-superseded">
+          <input type="checkbox" id="graph-superseded">
+          <span>Include superseded</span>
+        </label>
+        <div class="toolbar-buttons">
+          <button type="button" id="btn-graph-zoom-in" class="btn" aria-label="Zoom in">Zoom +</button>
+          <button type="button" id="btn-graph-zoom-out" class="btn" aria-label="Zoom out">Zoom -</button>
+          <button type="button" id="btn-graph-reset" class="btn">Reset view</button>
+          <button type="button" id="btn-graph-refresh" class="btn">Refresh</button>
+        </div>
+      </div>
+
+      <div class="graph-legend" aria-label="Graph legend">
+        <span class="legend-item">
+          <svg width="24" height="10" aria-hidden="true"><line x1="0" y1="5" x2="22" y2="5" class="legend-link"></line></svg>
+          <span>Link</span>
+        </span>
+        <span class="legend-item">
+          <svg width="24" height="10" aria-hidden="true"><line x1="0" y1="5" x2="22" y2="5" class="legend-supersedes"></line></svg>
+          <span>Supersedes</span>
+        </span>
+        <span class="legend-item">
+          <svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" class="legend-node-active"></circle></svg>
+          <span>Active record</span>
+        </span>
+        <span class="legend-item">
+          <svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="5" class="legend-node-superseded"></circle></svg>
+          <span>Superseded record</span>
+        </span>
+        <span id="graph-hover-info" class="graph-focus-readout muted-text">Drag canvas to pan, scroll to zoom, select a node for details.</span>
+      </div>
+
+      <div id="graph-stage" class="graph-stage" aria-busy="false">
+        <svg id="graph-svg" class="graph-svg" viewBox="0 0 960 560" role="group" aria-label="Experience memory relationship graph">
+          <defs>
+            <marker id="arrow-link" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" class="marker-link"></path>
+            </marker>
+            <marker id="arrow-supersedes" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" class="marker-supersedes"></path>
+            </marker>
+          </defs>
+          <g id="graph-viewport"></g>
+        </svg>
+        <div id="graph-empty" class="state-box" hidden></div>
+      </div>
+    </section>
+
+    <!-- Consolidate Panel -->
+    <section id="panel-consolidate" class="panel" role="tabpanel" aria-labelledby="tab-consolidate" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Store Consolidation</h2>
+          <p class="panel-sub">Inspect duplicate clusters, fragmented projects, oversized lessons, and stale candidates.</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="field">
+          <label for="cons-domain">Domain</label>
+          <select id="cons-domain" class="select">
+            <option value="">All domains</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="cons-project">Project</label>
+          <input type="text" id="cons-project" class="input" placeholder="Optional project filter">
+        </div>
+        <div class="toolbar-buttons">
+          <button type="button" id="btn-cons-dryrun" class="btn btn-primary">Run Dry-Run</button>
+          <button type="button" id="btn-cons-apply" class="btn btn-danger">Apply Consolidation</button>
+        </div>
+      </div>
+
+      <p id="cons-ro-note" class="inline-note" hidden>Server is running in read-only mode. Dry-run analysis is available, while Apply is disabled.</p>
+
+      <div id="cons-confirm" class="confirm-strip" role="region" aria-label="Confirm consolidation" hidden>
+        <p>Apply merges same-domain high-similarity duplicates (marking older copies superseded) and archives clearly stale records. Records are never hard-deleted.</p>
+        <div class="confirm-actions">
+          <button type="button" id="btn-cons-confirm" class="btn btn-danger">Confirm Apply</button>
+          <button type="button" id="btn-cons-cancel" class="btn">Cancel</button>
+        </div>
+      </div>
+
+      <div id="cons-content" aria-busy="false"></div>
+    </section>
+
+    <!-- IDE Audit Panel -->
+    <section id="panel-audit" class="panel" role="tabpanel" aria-labelledby="tab-audit" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Multi-IDE Harness Audit</h2>
+          <p class="panel-sub">Checks manifests, hooks, rules, always-on budget, duplicates, and contradictions on the server workspace root.</p>
+        </div>
+        <span id="audit-path" class="mono-text muted-text"></span>
+      </div>
+
+      <div class="toolbar">
+        <div class="field">
+          <label for="audit-ide">Target IDE</label>
+          <select id="audit-ide" class="select">
+            <option value="auto">auto</option>
+            <option value="all">all</option>
+            <option value="antigravity">antigravity</option>
+            <option value="cursor">cursor</option>
+            <option value="claude-code">claude-code</option>
+            <option value="windsurf">windsurf</option>
+            <option value="copilot">copilot</option>
+          </select>
+        </div>
+        <button type="button" id="btn-audit-run" class="btn btn-primary">Run Audit</button>
+        <div class="field">
+          <label for="audit-severity">Severity</label>
+          <select id="audit-severity" class="select">
+            <option value="all">All</option>
+            <option value="error">Error</option>
+            <option value="warning">Warning</option>
+            <option value="note">Note</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="audit-filter">Filter findings</label>
+          <input type="search" id="audit-filter" class="input" placeholder="Rule ID, file, or message">
+        </div>
+      </div>
+
+      <div id="audit-content" aria-busy="false"></div>
+    </section>
+
+    <!-- Plugins Panel -->
+    <section id="panel-plugins" class="panel" role="tabpanel" aria-labelledby="tab-plugins" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Plugin Health</h2>
+          <p class="panel-sub">Runtime supervision state for builtin and external MCP plugins (config values are redacted).</p>
+        </div>
+        <div class="toolbar-buttons">
+          <span id="plugins-summary" class="muted-text mono-num"></span>
+          <button type="button" id="btn-plugins-refresh" class="btn">Refresh</button>
+        </div>
+      </div>
+
+      <div id="plugins-content" aria-busy="false"></div>
+    </section>
+  </main>
+
+  <!-- Record Detail Drawer -->
+  <div id="drawer-backdrop" class="backdrop" hidden></div>
+  <aside id="record-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+    <div class="drawer-head">
+      <div class="drawer-head-text">
+        <span id="drawer-ref" class="mono-text muted-text"></span>
+        <h2 id="drawer-title">Record Detail</h2>
+      </div>
+      <button type="button" id="btn-drawer-close" class="btn btn-quiet" aria-label="Close detail drawer">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Bearer Token Modal -->
+  <div id="modal-backdrop" class="backdrop" hidden></div>
+  <div id="token-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="token-modal-title" hidden>
+    <div class="modal-head">
+      <h2 id="token-modal-title">MCP Bearer Token</h2>
+      <button type="button" id="btn-token-close" class="btn btn-quiet" aria-label="Close token dialog">Close</button>
+    </div>
+    <form id="token-form" class="modal-body" novalidate>
+      <p id="token-modal-desc" class="panel-sub">This server requires a Bearer token for API access. The token is stored only in sessionStorage for this tab and never sent in the URL.</p>
+      <div class="field">
+        <label for="token-input">Bearer token</label>
+        <input type="password" id="token-input" class="input mono-text" autocomplete="off" placeholder="Enter MCP auth token">
+      </div>
+      <p id="token-error" class="form-error" role="alert" hidden></p>
+      <div class="modal-actions">
+        <button type="submit" class="btn btn-primary">Save and Connect</button>
+        <button type="button" id="btn-token-clear" class="btn">Clear Token</button>
+        <button type="button" id="btn-token-cancel" class="btn">Cancel</button>
+      </div>
+    </form>
+  </div>
+</body>
+</html>

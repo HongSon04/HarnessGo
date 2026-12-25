@@ -52,6 +52,9 @@ func MissingRunners() string {
 
 // Run prints and runs a command.
 func Run(cmd []string, cwd string, dryRun bool) error {
+	if len(cmd) == 0 {
+		return fmt.Errorf("empty command")
+	}
 	fmt.Printf("[%s] %s\n", cwd, strings.Join(cmd, " "))
 	if dryRun {
 		return nil
@@ -65,9 +68,12 @@ func Run(cmd []string, cwd string, dryRun bool) error {
 
 // Clone checks out a dependency at its pinned commit.
 func Clone(name string, dryRun bool) error {
-	repo := filepath.Join(config.Dependencies(), name)
 	pin := config.DependencyPins()[name]
 	origin := config.DependencyOrigins()[name]
+	if pin == "" || origin == "" {
+		return fmt.Errorf("unknown dependency %q", name)
+	}
+	repo := filepath.Join(config.Dependencies(), name)
 	if _, err := os.Stat(filepath.Join(repo, ".git")); err == nil {
 		rev := exec.Command("git", "-C", repo, "rev-parse", "--verify", "HEAD")
 		out, err := rev.Output()
@@ -102,8 +108,12 @@ func Clone(name string, dryRun bool) error {
 
 // Patch applies the release patch for a dependency, idempotently.
 func Patch(name string, dryRun bool) error {
+	patchFile, ok := Patches[name]
+	if !ok || patchFile == "" {
+		return fmt.Errorf("unknown dependency %q", name)
+	}
 	repo := filepath.Join(config.Dependencies(), name)
-	source := filepath.Join(config.ThirdParty(), "patches", Patches[name])
+	source := filepath.Join(config.ThirdParty(), "patches", patchFile)
 	if dryRun {
 		_ = Run([]string{"git", "-C", repo, "apply", "--check", source}, "", true)
 		return Run([]string{"git", "-C", repo, "apply", source}, "", true)
@@ -252,12 +262,16 @@ func CodexConfigError() string {
 	}
 	body := string(data)
 	remedy := "rerun harness2 setup <bench> --substrate cx"
+	baseURL := config.CodexBaseURL()
+	modelCX := config.SolverModelCX()
+	baseJSON, _ := json.Marshal(baseURL)
+	modelJSON, _ := json.Marshal(modelCX)
 	var stale []string
-	if !strings.Contains(body, config.CodexBaseURL()) {
-		stale = append(stale, fmt.Sprintf("base_url is stale, configuration says %q", config.CodexBaseURL()))
+	if baseURL == "" || !strings.Contains(body, string(baseJSON)) {
+		stale = append(stale, fmt.Sprintf("base_url is stale, configuration says %q", baseURL))
 	}
-	if !strings.Contains(body, config.SolverModelCX()) {
-		stale = append(stale, fmt.Sprintf("model is stale, configuration says %q", config.SolverModelCX()))
+	if modelCX == "" || !strings.Contains(body, string(modelJSON)) {
+		stale = append(stale, fmt.Sprintf("model is stale, configuration says %q", modelCX))
 	}
 	if len(stale) > 0 {
 		return fmt.Sprintf("%s is stale (%s); %s", path, strings.Join(stale, "; "), remedy)
@@ -266,6 +280,9 @@ func CodexConfigError() string {
 }
 
 func copyTree(src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		return err
+	}
 	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil

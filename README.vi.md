@@ -9,14 +9,14 @@
 <h1 align="center">HarnessGo <small>(Harness²)</small></h1>
 
 <p align="center">
-  <strong>Tối ưu hóa Harness Đệ quy · MCP <code>2025-11-25</code> Đa IDE · Go Thuần (0 Dependency)</strong><br>
-  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), đóng gói gọn trong một binary ~14,5–15,5 MB gồm bộ nhớ Cognitive Retrieval v2, công cụ kiểm toán đa IDE xuất SARIF, hook reflexion an toàn và host plugin MCP có giám sát cho <strong>9 IDE &amp; AI client</strong>.
+  <strong>Tối ưu hóa Harness Đệ quy · MCP <code>2025-11-25</code> &amp; Web Dashboard Đa IDE · Go Thuần (0 Dependency)</strong><br>
+  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), phát hành <code>v2.0.0</code> trong một binary thuần stdlib duy nhất (~15 MB) gồm bộ nhớ Cognitive Retrieval v2, Web Dashboard nhúng tại <code>/ui/</code>, SSE watcher thời gian thực, hook reflexion trực tiếp, lệnh <code>doctor</code> hợp nhất, kiểm toán đa IDE xuất SARIF và host plugin MCP có giám sát cho <strong>9 IDE &amp; AI client</strong>.
 </p>
 
 <p align="center">
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white" alt="CI"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B%20stdlib-00ADD8?logo=go&logoColor=white" alt="Go"></a>
-  <a href="docs/vi/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP-10B981" alt="MCP"></a>
+  <a href="docs/vi/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP%20%2B%20UI-10B981" alt="MCP"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34A853" alt="License"></a>
 </p>
 
@@ -37,14 +37,55 @@
 
 ---
 
-## Điểm mới ở `v1.0.0`
+## Điểm mới ở `v2.0.0`
 
-### Bộ máy truy xuất nhận thức v2 (`internal/exp/`)
+### Web Dashboard nhúng sẵn & SSE Watcher thời gian thực
 
-- **Stemmer hậu tố tiếng Anh bảo thủ + 26 cụm từ đồng nghĩa kỹ thuật hai chiều** (`exact=1.0`, `stem=0.70`, `synonym=0.55`), kết hợp BM25F, trigram ký tự, gập dấu tiếng Việt (`Đ/đ`), unigram/bigram CJK và suy giảm ACT-R.
-- **Lan truyền kích hoạt đồ thị A-MEM** (1-hop `0.35`, 2-hop `0.12`, chiều đi `1.0x` / chiều về `0.7x`, chặn trần `< 0.85 * seedScore`) cùng tùy chọn `--auto-link`.
-- **Bộ nhớ song thời gian & phát hiện mâu thuẫn** (`status`: `active|superseded|archived`, `valid_from`, `valid_to`, `supersedes`, `superseded_by`, `conflicts`, `--include-superseded`, `--as-of`).
-- **Đóng gói theo ngân sách ngữ cảnh** (`--budget-chars`, `--max-tokens`), **hợp nhất bộ nhớ không xóa cứng** (`harness2 exp consolidate [--dry-run|--apply]` với SimHash 64-bit + Jaccard), và **tùy chọn 3-Way RRF dense vector 0-dependency** (`HARNESS2_EMBED_URL`, `HARNESS2_EMBED_MODEL`, `HARNESS2_EMBED_API_KEY`, `HARNESS2_EMBED_ALLOW_PRIVATE=1`) dùng `net/http` chống SSRF, cache `.vectors.json` lượng tử hóa `int8` (`0o600`), tự lùi về 2-Way RRF khi offline.
+Chạy trực tiếp cùng `harness2 mcp --http 127.0.0.1:8787`, **không dùng CDN** (`//go:embed ui/*`, thuần Go stdlib, hỗ trợ giao diện Sáng/Tối):
+
+- **`GET /ui/`** (`/` và `/ui` tự chuyển hướng `302` sang `/ui/`): CSP nghiêm ngặt (`default-src 'self'`, `frame-ancestors 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, thao tác DOM/SVG an toàn tuyệt đối chống XSS (không dùng `innerHTML`/`localStorage`), modal Bearer token chỉ lưu trong `sessionStorage`.
+- **5 tab làm việc:**
+  1. **Search & Score Inspector** — biểu đồ phân rã điểm `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` kèm ngăn chi tiết & phản hồi (`/` để focus ô tìm kiếm).
+  2. **Memory Graph** — đồ thị SVG tương tác (kéo thả, zoom, bộ lọc; nét liền `link`, nét đứt `supersedes`, giới hạn 500 nút).
+  3. **Consolidate** — chạy dry-run kiểm tra sức khỏe kho và xác nhận nội tuyến trước khi apply (không xóa cứng; khóa trong `--read-only`).
+  4. **IDE Audit** — đồng hồ ước lượng token luôn nạp cho 5 IDE & bảng lỗi lọc theo mức độ trên thư mục workspace của server.
+  5. **Plugins** — trạng thái giám sát runtime và cấu hình đã che `<redacted>`.
+- **9 JSON API route:** `/api/overview`, `/api/search`, `/api/record`, `/api/graph`, `/api/consolidate`, `/api/consolidate/apply`, `/api/feedback`, `/api/audit`, `/api/plugins`.
+- **SSE Watcher thời gian thực (`mcp_watcher.go`):** theo dõi dấu vân tay thư mục kinh nghiệm (mặc định `1s`) và phát `notifications/resources/list_changed` tới mọi phiên SSE đang mở khi kho bị chỉnh sửa từ bên ngoài.
+
+### Công cụ mở rộng Experience & 24 MCP Tool tích hợp sẵn
+
+- **`harness2 exp graph [--format json|mermaid|dot] [--domain D] [--project P] [--include-superseded] [--max-nodes N]`** (`1..1000`, mặc định `200`) — xuất tất định đồ thị quan hệ `link` / `supersedes` ra JSON, Mermaid hoặc Graphviz DOT.
+- **`harness2 exp sync --remote PATH [--direction both|pull|push] [--dry-run|--apply]`** — đồng bộ hợp nhất CRDT/union bất biến giữa hai thư mục kho (lấy `UpdatedAt` mới nhất, `CreatedAt`/`ValidFrom` sớm nhất, lấy max bộ đếm, chặn secret; mặc định `--dry-run`).
+- **`harness2 exp distill-git [--rev HEAD] [--repo DIR] [--domain D] [--project P] [--save]`** — kiểm tra rev an toàn, lọc secret và rút trích bản nháp `cue`/`lesson`/`evidence`/`tags` từ một git commit.
+- **Thêm 2 MCP tool chỉ đọc** (tổng cộng **24 tool tích hợp sẵn**): `harness2_exp_graph` (`json|mermaid|dot`) và `harness2_exp_distill_git` (tự lọc secret + giới hạn `repo_dir`).
+
+### Hook Reflexion hoạt động trực tiếp (`harness2 hooks <init|run>`)
+
+- Đã sửa đúng tên tool (`harness2_exp_search` / `harness2_exp_add`) trên cả 3 template IDE (`antigravity`, `claude-code`, `cursor`) và nối trực tiếp tới `harness2 hooks run`.
+- **`harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]`** — đọc JSON từ stdin (giới hạn 256 KiB, **luôn thoát mã `0`** để không bao giờ chặn IDE), tự chèn bài học phù hợp khi gặp lỗi (`hookSpecificOutput.additionalContext` cho Claude Code; JSON gọn cho Cursor/Antigravity).
+
+### Trình cài đặt nâng cấp & Lệnh `doctor` hợp nhất
+
+- **`harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project] [--http URL] [--token-env VARNAME] [--with-hooks]`** — hỗ trợ cấu hình Streamable HTTP (chỉ loopback `http://` hoặc `https://`), ghi header `Authorization: Bearer ${VARNAME}` thay vì token cứng, và tự chạy `hooks init` khi cần.
+- **`harness2 doctor [--fix] [--json] [--profile NAME]`** — kiểm tra binary, kho kinh nghiệm (thu hồi `.store.lock` cũ, gỡ UTF-8 BOM, quét hygiene hợp nhất), toàn bộ **9 cấu hình IDE**, plugin doctor không spawn và endpoint embedding (không lộ API key).
+
+### Khắc phục lỗi lõi & Tăng mạnh độ phủ test
+
+Đã vá **19 lỗi thực tế**, gồm: vượt rào lọc rò rỉ trong `selection.distil` qua JSON escaping, path traversal tại `hfAllowed` (`install/extras.go`), tar slip & panic `RunIDs` rỗng (`workbuddy`), nuốt lỗi `[]string` & quay vòng lock (`schedule`), ghi file `NaN`/`Inf` không nguyên tử (`judge`), dấu `[` chưa đóng (`context`), và ledger nil không kiểu (`recursion`).
+
+| Gói | Trước | `v2.0.0` |
+|---|---:|---:|
+| `schedule` | `3.4%` | **`86.7%`** |
+| `selection` | `21.2%` | **`88.5%`** |
+| `judge` | `15.1%` | **`92.3%`** |
+| `report` | `40.3%` | **`100.0%`** |
+| `workbuddy` | `16.4%` | **`61.7%`** |
+| `install` | `0.0%` | **`53.0%`** |
+
+### Nền tảng: Cognitive Retrieval v2 (`v1.0.0`)
+
+Stemmer hậu tố tiếng Anh bảo thủ + 26 cụm từ đồng nghĩa kỹ thuật hai chiều (`exact=1.0`, `stem=0.70`, `synonym=0.55`), BM25F, trigram ký tự nén, gập dấu tiếng Việt (`Đ/đ`), unigram/bigram CJK, suy giảm ACT-R, lan truyền kích hoạt đồ thị A-MEM (1-hop `0.35`, 2-hop `0.12`, chiều đi `1.0x` / chiều về `0.7x`, trần `< 0.85 * seedScore`), phát hiện mâu thuẫn song thời gian, đóng gói theo ngân sách token, `consolidate` không xóa cứng, và tùy chọn 3-Way RRF dense vector 0-dependency (`HARNESS2_EMBED_URL`, `HARNESS2_EMBED_MODEL`, `HARNESS2_EMBED_API_KEY`, `HARNESS2_EMBED_ALLOW_PRIVATE=1`) chống SSRF kèm cache `int8` `.vectors.json` (`0o600`).
 
 #### Chất lượng truy xuất (`TestRetrievalEval`, 29 truy vấn dương / 4 âm)
 
@@ -61,26 +102,19 @@
 
 #### Độ trễ & Bộ nhớ (`windows/amd64`, i5-14600KF)
 
-| Quy mô kho | `v0.4.0` | `v1.0.0` | Cải thiện |
+| Quy mô kho | `v0.4.0` | `v1.0.0+` | Cải thiện |
 |---|---|---|---|
 | `100` bản ghi | `373.8 µs` / `23.3 KB` / `103 allocs` | **`187.7 µs` / `9.2 KB` / `69 allocs`** | **Nhanh 2,0x, ít RAM 2,5x** |
 | `1.000` bản ghi | `3.45 ms` / `162.6 KB` / `142 allocs` | **`1.43 ms` / `12.8 KB` / `89 allocs`** | **Nhanh 2,4x, ít RAM 12,7x** |
-| `10.000` bản ghi (lọc chọn lọc, `TTL=0`) | — | **`374.0 µs` / `6.97 KB` / `54 allocs`** | — |
-
-### Kiểm toán đa IDE, SARIF 2.1.0, Reflexion Hook & Gia cố bảo mật
-
-- **Kiểm toán Harness đa IDE:** `harness2 audit [path] [--ide auto|all|antigravity|cursor|claude-code|windsurf|copilot] [--strict] [--fix] [--format json|text|sarif]` rà soát cả 5 IDE, ngân sách token luôn nạp (`H2-BUDGET-001`), đoạn văn trùng lặp (`H2-DUP-001`), chỉ thị mâu thuẫn (`H2-CONFLICT-001`), lệnh hook đáng ngờ, URL MCP `http://` không mã hóa ngoài loopback, BOM, secret (gồm AWS STS, JWT, userinfo trong URL), chặn FIFO/symlink và xuất **SARIF 2.1.0** cho GitHub Code Scanning.
-- **Hook Reflexion an toàn:** `harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]` sinh template tĩnh, không BOM, chống injection.
-- **Giám sát plugin bền bỉ:** tự khởi động lại kèm exponential backoff & stability window, cache `tools/list` theo TTL, giới hạn `--timeout` / `timeout_ms`, lệnh `plugin health`, 6 payload hook có kiểu dữ liệu rõ ràng, lọc biến môi trường nhạy cảm và che `<redacted>` cho `Manifest.Config` qua MCP. Xem [docs/PLUGINS.md](docs/PLUGINS.md).
-- **Red-team & Độ phủ test:** Đã rà soát bảo mật (**0 CRITICAL**; khắc phục toàn bộ 4 HIGH, 14 MEDIUM và các lỗi LOW mục tiêu kèm test hồi quy). Độ phủ các gói lõi: `context` `92.5%`, `demo` `94.9%`, `recursion` `98.2%`, `proposer` `94.2%`, `preflight` `97.1%`.
+| `10.000` bản ghi (lọc chọn lọc, `TTL=0`) | — | **`168.8 µs/op` / `6.8 KB` / `54 allocs`** | — |
 
 ---
 
 ## Tại sao chọn Go thay vì Rust?
 
-Với một MCP server stdio/HTTP và plugin host vốn bị giới hạn bởi tốc độ I/O và phản hồi từ mô hình AI (không phải CPU), ưu tiên hàng đầu là tốc độ phát triển, build nhanh và đóng gói đơn giản. Dùng Rust cho bài toán này đồng nghĩa với việc chờ `cargo build` lâu hơn và gánh thư mục `target/` cồng kềnh không cần thiết.
+Với một MCP server stdio/HTTP, giao diện web nhúng và plugin host vốn bị giới hạn bởi tốc độ I/O và phản hồi từ mô hình AI (không phải CPU), ưu tiên hàng đầu là tốc độ phát triển, build nhanh và đóng gói đơn giản. Dùng Rust cho bài toán này đồng nghĩa với việc chờ `cargo build` lâu hơn và gánh thư mục `target/` cồng kềnh không cần thiết.
 
-**Go** biên dịch toàn bộ binary **không dependency** chỉ trong **chưa tới 2 giây**, hỗ trợ cross-compile mượt mà sang Windows, macOS và Ubuntu, giúp mã nguồn gọn nhẹ và dễ bảo trì lâu dài.
+**Go** (`go 1.24`, thuần stdlib, `CGO_ENABLED=0`) biên dịch toàn bộ binary **không dependency** chỉ trong **~1 giây**, hỗ trợ cross-compile mượt mà sang Windows, macOS và Ubuntu, giúp mã nguồn gọn nhẹ và dễ bảo trì lâu dài.
 
 <p align="center">
   <img src="assets/platforms-go.jpg" alt="HarnessGo chạy native trên Windows, macOS và Ubuntu" width="100%">
@@ -117,7 +151,7 @@ Script tự tải bản release mới nhất và tự chạy `harness2 install` 
 Yêu cầu **Go 1.24+** (chỉ dùng Go stdlib, `CGO_ENABLED=0`, không cần tải package ngoài).
 
 ```bash
-# Build các binary Go
+# Build các binary Go (~1s)
 go build -o harness2 ./cmd/harness2
 go build -o harness2-jb-runner ./cmd/harness2-jb-runner
 go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount
@@ -126,6 +160,7 @@ go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount
 go vet ./...
 go test -count=1 ./...
 ./harness2 version
+./harness2 doctor
 ./harness2 plugin list
 ```
 
@@ -144,19 +179,23 @@ Chạy demo nội bộ (cần Python 3 trên `PATH` cho script kế toán nhúng
 Tự động dò và gắn `harness2 mcp` vào **9 IDE & AI client** (**Antigravity / `agy`, Cursor, Windsurf, VS Code, Cline, Roo Code, Claude Desktop, Claude Code, Perch**) mà không ghi đè mất các MCP server đang có:
 
 ```bash
-./harness2 install             # tự dò & cài cho tất cả IDE đang có
-./harness2 install --list      # kiểm tra IDE đã nhận diện & đường dẫn config
-./harness2 install --dry-run   # xem trước thay đổi (chưa ghi file)
-./harness2 install --uninstall # gỡ sạch harness2 mà không ảnh hưởng server khác
-./harness2 install vscode      # hoặc chỉ định riêng 1 IDE
+./harness2 install                                        # tự dò & cài cho tất cả IDE đang có
+./harness2 install --list                                 # kiểm tra IDE đã nhận diện & đường dẫn config
+./harness2 install --dry-run                              # xem trước thay đổi (chưa ghi file)
+./harness2 install --with-hooks                           # cài kèm hook & rule reflexion trực tiếp
+./harness2 install --http http://127.0.0.1:8787 \
+  --token-env HARNESS2_MCP_TOKEN                          # kết nối HTTP server dùng chung kèm biến môi trường token
+./harness2 install --uninstall                            # gỡ sạch harness2 mà không ảnh hưởng server khác
+./harness2 install vscode                                 # hoặc chỉ định riêng 1 IDE
+./harness2 doctor --fix                                   # rà soát kho, 9 config IDE, plugin & embedding
 ```
 
 *(Trên Windows PowerShell: `.\harness2.exe install`, xong mở lại IDE là có luôn!)*
 
-### Chế độ Streamable HTTP (tùy chọn)
+### Chế độ Streamable HTTP + Web Dashboard
 
 ```bash
-# Chỉ lắng nghe loopback (khuyên dùng khi chia sẻ giữa nhiều client trên máy)
+# Chỉ lắng nghe loopback (khuyên dùng khi chia sẻ cục bộ + mở Web Dashboard tại /ui/)
 ./harness2 mcp --http 127.0.0.1:8787
 
 # Mở remote bắt buộc kèm --allow-remote VÀ token (đặt sau reverse proxy TLS)
@@ -164,7 +203,7 @@ HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
   ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
 ```
 
-Cung cấp `/mcp` (`POST` / `GET` SSE / `DELETE`) và `/healthz` với kiểm tra CSRF (`Host`/`Origin`/`Content-Type`), xác thực Bearer constant-time bằng SHA-256, kiểm tra `MCP-Protocol-Version`, quản lý phiên `Mcp-Session-Id` (tối đa 256 phiên, hết hạn nhàn rỗi 30 phút) và giới hạn body 4 MiB.
+Cung cấp `/ui/` (Web Dashboard 5 tab), `/api/*` (9 JSON route), `/mcp` (`POST` / `GET` SSE / `DELETE`) và `/healthz` với kiểm tra CSRF (`Host`/`Origin`/`Content-Type`), xác thực Bearer constant-time bằng SHA-256, kiểm tra `MCP-Protocol-Version`, quản lý phiên `Mcp-Session-Id` (tối đa 256 phiên, hết hạn nhàn rỗi 30 phút), SSE watcher thời gian thực và giới hạn body (4 MiB `/mcp`, 1 MiB `/api/*`).
 
 <details>
 <summary>Cấu hình JSON / CLI thủ công</summary>
@@ -194,31 +233,32 @@ Xem cấu hình chi tiết cho từng IDE (**Antigravity, Cursor, Windsurf, VS C
 
 ---
 
-## 22 MCP Tool tích hợp sẵn (+ Plugin động)
+## 24 MCP Tool tích hợp sẵn (+ Plugin động)
 
-Hỗ trợ trọn vẹn nguyên thủy MCP `2025-11-25`: `annotations`, `outputSchema` + `structuredContent`, `completion/complete` (tự gợi ý `domain` & `project`), `logging/setLevel` + `notifications/message`, `notifications/progress`, `notifications/resources/list_changed`, `notifications/tools/list_changed`, `--read-only` và `--max-concurrency`.
+Hỗ trợ trọn vẹn nguyên thủy MCP `2025-11-25`: `annotations`, `outputSchema` + `structuredContent`, `completion/complete` (tự gợi ý `domain` & `project`), `logging/setLevel` + `notifications/message`, `notifications/progress`, `notifications/resources/list_changed` (đồng thời được phát bởi SSE watcher), `notifications/tools/list_changed`, `--read-only` và `--max-concurrency`.
 
 - **Prompts:** `harness2_recall`, `harness2_distill`, `harness2_evolve`
 - **Resources:** `harness2://experience/index`, `harness2://experience/stats`, `harness2://experience/{domain}`, `harness2://plugins`
 
 | Nhóm | Tool |
 |---|---|
-| **Bộ nhớ kinh nghiệm (10)** | `harness2_exp_search`, `harness2_exp_get`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget`, `harness2_exp_feedback`, `harness2_exp_merge`, `harness2_exp_consolidate`, `harness2_exp_capture_failure`, `harness2_exp_stats` |
+| **Bộ nhớ kinh nghiệm (12)** | `harness2_exp_search`, `harness2_exp_get`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget`, `harness2_exp_feedback`, `harness2_exp_merge`, `harness2_exp_consolidate`, `harness2_exp_graph`, `harness2_exp_distill_git`, `harness2_exp_capture_failure`, `harness2_exp_stats` |
 | **Kiểm toán Harness (1)** | `harness2_audit_harness` (`json` hoặc `sarif` 2.1.0) |
 | **Plugin Host (4 + động)** | `harness2_plugin_list`, `harness2_plugin_call`, `harness2_plugin_doctor`, `harness2_plugin_reload`, và proxy động `plugin__<tên>__<tool>` |
 | **Benchmark & Demo (7)** | `harness2_demo`, `harness2_tasks`, `harness2_version`, `harness2_check`, `harness2_run`, `harness2_judge`, `harness2_report` |
 
 ---
 
-## 16 lệnh CLI trong 1 binary duy nhất
+## 17 lệnh CLI trong 1 binary duy nhất
 
 | Lệnh | Chức năng |
 |---|---|
-| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` | Khởi động MCP `2025-11-25` stdio / Streamable HTTP server & host plugin động |
-| `harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user\|project]` | Tự dò và gắn `harness2 mcp` vào 9 IDE & AI client |
-| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|stats\|export\|import>` | Cognitive Retrieval v2 (`--project`, `--compact`, `--details`, `--budget-chars`, `--max-tokens`, `--supersedes`, `--auto-link`, `--include-superseded`, `--as-of`, `--spread-hops`, `consolidate --dry-run\|--apply`) |
+| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` | Khởi động MCP `2025-11-25` stdio / Streamable HTTP (phục vụ kèm `/ui/`, `/api/*` và SSE watcher) |
+| `harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user\|project] [--http URL] [--token-env VARNAME] [--with-hooks]` | Tự dò và gắn `harness2 mcp` (stdio hoặc HTTP) & hook vào 9 IDE & AI client |
+| `harness2 doctor [--fix] [--json] [--profile NAME]` | Kiểm tra binary, kho kinh nghiệm (lock, BOM, hygiene), 9 config IDE, plugin & embedding |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|graph\|sync\|distill-git\|stats\|export\|import>` | Cognitive Retrieval v2, xuất đồ thị (`json\|mermaid\|dot`), `sync` CRDT/union và `distill-git` lọc secret |
 | `harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json\|text\|sarif]` | Kiểm toán đa IDE (Antigravity, Cursor, Claude Code, Windsurf, Copilot) + SARIF 2.1.0 |
-| `harness2 hooks init <antigravity\|claude-code\|cursor> [--output DIR] [--dry-run] [--force]` | Sinh hook & rule reflexion tĩnh, không BOM, chống injection |
+| `harness2 hooks <init\|run> ...` | Sinh template hook reflexion tĩnh (`init <antigravity\|claude-code\|cursor> [--output DIR] [--dry-run] [--force]`) hoặc chạy handler stdin trực tiếp (`run [--ide ...] --event NAME [--budget-chars N] [--domain D] [--project P]`) |
 | `harness2 plugin [--profile NAME] <list\|info\|add\|remove\|doctor\|health\|profile\|call [--timeout DUR]>` | Quản lý plugin builtin & external MCP có giám sát, profile và bundle |
 | `harness2 demo [--output DIR] [--k N] [--mode both\|parallel\|sequential] [--profile NAME]` | Chạy demo đệ quy cục bộ tất định |
 | `harness2 setup <jb\|lab\|wb>` | Cài đặt repo benchmark & overlay |
@@ -246,7 +286,7 @@ Hỗ trợ trọn vẹn nguyên thủy MCP `2025-11-25`: `annotations`, `outputS
 ## Nguồn gốc, Ghi công & Giấy phép
 
 - **Nghiên cứu & mã nguồn Python gốc:** **Harness²: Recursive Agent Harnessing for an Open World** của **Google LLC** — [arXiv:2610.14224](https://arxiv.org/pdf/2610.14224) · [harness2.github.io](https://harness2.github.io).
-- **Kho mã nguồn này:** Bản port **Go thuần độc lập** (`go.mod`, 0 dependency ngoài), được mở rộng thêm **MCP stdio/HTTP server đa IDE**, **Experience Library Cognitive Retrieval v2**, **Harness Auditor đa IDE xuất SARIF**, **hook reflexion an toàn** và **host micro-plugin MCP có giám sát** (mã nguồn Python cũ đã được gỡ bỏ).
+- **Kho mã nguồn này:** Bản port **Go thuần độc lập** (`go.mod`, 0 dependency ngoài), được mở rộng thêm **MCP stdio/HTTP server đa IDE**, **Web Dashboard `/ui/` & SSE watcher**, **Experience Library Cognitive Retrieval v2** (xuất đồ thị, đồng bộ, rút trích git), **hook reflexion trực tiếp**, **lệnh `doctor` hợp nhất**, **Harness Auditor đa IDE xuất SARIF** và **host micro-plugin MCP có giám sát** (mã nguồn Python cũ đã được gỡ bỏ).
 - **Giấy phép bên thứ ba:** Các overlay, patch và file giấy phép thượng nguồn nằm trong [`third_party/`](third_party/README.md) và [`third_party/licenses/`](third_party/licenses/) (Harvey Labs, JobBench Eval, OpenCode, WorkBuddy-Bench).
 - **Giấy phép phát hành:** **[Apache License, Version 2.0](LICENSE)**.
 

@@ -4,14 +4,64 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
 	"harness2/internal/config"
 )
+
+var tokenEnvNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+type mcpInstallOptions struct {
+	exe              string
+	h2Home           string
+	profile          string
+	includeStdioType bool
+	httpURL          string
+	tokenEnv         string
+	useServerURL     bool
+	dryRun           bool
+}
+
+func validateMCPHTTPURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, fmt.Errorf("--http requires a URL")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --http URL %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported --http URL scheme %q (expected http or https)", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return nil, fmt.Errorf("invalid --http URL %q: missing host", raw)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("invalid --http URL %q: must not embed credentials", raw)
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("invalid --http URL %q: must not include a fragment", raw)
+	}
+	if scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return nil, fmt.Errorf("refusing non-loopback plaintext HTTP URL %q (use https:// or a loopback host)", raw)
+	}
+	return u, nil
+}
+
+func validateTokenEnvName(name string) error {
+	if !tokenEnvNameRe.MatchString(name) {
+		return fmt.Errorf("invalid --token-env %q (expected env var name matching ^[A-Za-z_][A-Za-z0-9_]*$)", name)
+	}
+	return nil
+}
 
 // cmdInstall wires `harness2 mcp` into one or all detected MCP clients in a
 // single command, merging safely into existing JSON configs without clobbering
@@ -21,8 +71,11 @@ func cmdInstall(args []string) int {
 	dryRun := false
 	uninstall := false
 	listOnly := false
+	withHooks := false
 	profile := ""
 	scope := "user"
+	httpURL := ""
+	tokenEnv := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -32,6 +85,8 @@ func cmdInstall(args []string) int {
 			uninstall = true
 		case a == "--list" || a == "-l":
 			listOnly = true
+		case a == "--with-hooks":
+			withHooks = true
 		case a == "--profile":
 			if i+1 >= len(args) || args[i+1] == "" {
 				fmt.Fprintln(os.Stderr, "error: --profile requires a profile name")
@@ -55,6 +110,34 @@ func cmdInstall(args []string) int {
 			i++
 		case strings.HasPrefix(a, "--scope="):
 			scope = strings.ToLower(strings.TrimPrefix(a, "--scope="))
+		case a == "--http":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprintln(os.Stderr, "error: --http requires a URL")
+				return 1
+			}
+			httpURL = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--http="):
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--http="))
+			if val == "" {
+				fmt.Fprintln(os.Stderr, "error: --http requires a URL")
+				return 1
+			}
+			httpURL = val
+		case a == "--token-env":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprintln(os.Stderr, "error: --token-env requires an environment variable name")
+				return 1
+			}
+			tokenEnv = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(a, "--token-env="):
+			val := strings.TrimSpace(strings.TrimPrefix(a, "--token-env="))
+			if val == "" {
+				fmt.Fprintln(os.Stderr, "error: --token-env requires an environment variable name")
+				return 1
+			}
+			tokenEnv = val
 		case a == "-h" || a == "--help" || a == "help":
 			fmt.Fprint(os.Stderr, `usage: harness2 install [target] [flags]
 
@@ -71,11 +154,14 @@ Targets:
   perch            Perch Terminal (.perch/mcp.json in current directory)
 
 Flags:
-  --list, -l       show detected IDEs and their config paths without modifying anything
-  --dry-run, -n    preview changes without writing files
-  --uninstall      remove harness2 entry from target config(s)
-  --profile NAME   pass --profile NAME to harness2 mcp
-  --scope S        user (default) or project
+  --list, -l           show detected IDEs and their config paths without modifying anything
+  --dry-run, -n        preview changes without writing files
+  --uninstall          remove harness2 entry from target config(s)
+  --profile NAME       pass --profile NAME to harness2 mcp
+  --scope S            user (default) or project
+  --http URL           configure Streamable HTTP transport instead of stdio (loopback http:// or https://)
+  --token-env VARNAME  emit Authorization: Bearer ${VARNAME} header for --http entries
+  --with-hooks         also run hooks init for antigravity, claude-code, or cursor
 `)
 			return 0
 		default:
@@ -90,9 +176,25 @@ Flags:
 		fmt.Fprintf(os.Stderr, "error: invalid --scope %q (expected user|project)\n", scope)
 		return 1
 	}
+	if httpURL != "" {
+		if _, err := validateMCPHTTPURL(httpURL); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+	}
+	if tokenEnv != "" {
+		if httpURL == "" {
+			fmt.Fprintln(os.Stderr, "error: --token-env requires --http")
+			return 1
+		}
+		if err := validateTokenEnvName(tokenEnv); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+	}
 
 	exe, err := os.Executable()
-	if err != nil && !uninstall {
+	if err != nil && !uninstall && httpURL == "" {
 		fmt.Fprintf(os.Stderr, "error: cannot resolve executable path: %v\n", err)
 		return 1
 	}
@@ -122,6 +224,7 @@ Flags:
 		path             string
 		rootKey          string
 		includeStdioType bool
+		useServerURL     bool
 		autoDetectDir    string
 		explicitOnly     bool
 	}
@@ -144,6 +247,7 @@ Flags:
 				name:          "windsurf",
 				path:          filepath.Join(cwd, ".codeium", "windsurf", "mcp_config.json"),
 				rootKey:       "mcpServers",
+				useServerURL:  true,
 				autoDetectDir: filepath.Join(cwd, ".codeium"),
 			},
 			{
@@ -178,6 +282,7 @@ Flags:
 				name:          "windsurf",
 				path:          filepath.Join(home, ".codeium", "windsurf", "mcp_config.json"),
 				rootKey:       "mcpServers",
+				useServerURL:  true,
 				autoDetectDir: filepath.Join(home, ".codeium", "windsurf"),
 			},
 			{
@@ -244,8 +349,21 @@ Flags:
 
 	installed := 0
 	var failures []string
+	var hookTargets []struct {
+		name string
+		dir  string
+	}
 	want := func(name string) bool { return target == "all" || target == name }
 	autoOnly := target == "all"
+	hookDirFor := func(name string) string {
+		if scope == "project" {
+			return cwd
+		}
+		if name == "antigravity" {
+			return filepath.Join(home, ".gemini", "config", "plugins", "harness2")
+		}
+		return home
+	}
 
 	for _, sp := range specs {
 		if !want(sp.name) {
@@ -261,11 +379,27 @@ Flags:
 				installed++
 			}
 		} else {
-			if err := mergeMCPJSONWithProfile(sp.path, sp.rootKey, exe, h2Home, profile, sp.includeStdioType, dryRun); err != nil {
+			opts := mcpInstallOptions{
+				exe:              exe,
+				h2Home:           h2Home,
+				profile:          profile,
+				includeStdioType: sp.includeStdioType,
+				httpURL:          httpURL,
+				tokenEnv:         tokenEnv,
+				useServerURL:     sp.useServerURL,
+				dryRun:           dryRun,
+			}
+			if err := mergeMCPJSONWithOptions(sp.path, sp.rootKey, opts); err != nil {
 				failures = append(failures, sp.name+": "+err.Error())
 			} else {
 				if sp.name == "antigravity" && !dryRun {
 					_ = ensureAntigravityPluginManifest(filepath.Dir(sp.path))
+				}
+				if withHooks && (sp.name == "antigravity" || sp.name == "cursor") {
+					hookTargets = append(hookTargets, struct {
+						name string
+						dir  string
+					}{name: sp.name, dir: hookDirFor(sp.name)})
 				}
 				installed++
 			}
@@ -287,22 +421,59 @@ Flags:
 					installed++
 				}
 			} else {
-				cmdArgs := []string{"mcp", "add", "harness2", "-e", "HARNESS2_HOME=" + h2Home, "--", exe, "mcp"}
-				if profile != "" {
-					cmdArgs = append(cmdArgs, "--profile", profile)
+				var cmdArgs []string
+				if httpURL != "" {
+					cmdArgs = []string{"mcp", "add", "--transport", "http", "harness2", httpURL}
+					if tokenEnv != "" {
+						cmdArgs = append(cmdArgs, "--header", "Authorization: Bearer ${"+tokenEnv+"}")
+					}
+				} else {
+					cmdArgs = []string{"mcp", "add", "harness2", "-e", "HARNESS2_HOME=" + h2Home, "--", exe, "mcp"}
+					if profile != "" {
+						cmdArgs = append(cmdArgs, "--profile", profile)
+					}
 				}
 				if dryRun {
 					fmt.Printf("[dry-run] %s %s\n", claudeBin, strings.Join(cmdArgs, " "))
 					installed++
+					if withHooks {
+						hookTargets = append(hookTargets, struct {
+							name string
+							dir  string
+						}{name: "claude-code", dir: hookDirFor("claude-code")})
+					}
 				} else if out, err := exec.Command(claudeBin, cmdArgs...).CombinedOutput(); err != nil {
 					failures = append(failures, fmt.Sprintf("claude-code: %v (%s)", err, strings.TrimSpace(string(out))))
 				} else {
 					fmt.Println("installed -> claude-code (CLI)")
 					installed++
+					if withHooks {
+						hookTargets = append(hookTargets, struct {
+							name string
+							dir  string
+						}{name: "claude-code", dir: hookDirFor("claude-code")})
+					}
 				}
 			}
 		} else if !autoOnly {
 			failures = append(failures, "claude-code: `claude` CLI not found on PATH")
+		}
+	} else if scope == "project" && withHooks && !uninstall && (target == "claude-code" || (target == "all" && dirExists(filepath.Join(cwd, ".claude")))) {
+		hookTargets = append(hookTargets, struct {
+			name string
+			dir  string
+		}{name: "claude-code", dir: hookDirFor("claude-code")})
+	}
+
+	if withHooks && !uninstall {
+		for _, ht := range hookTargets {
+			hArgs := []string{ht.name, "--output", ht.dir}
+			if dryRun {
+				hArgs = append(hArgs, "--dry-run")
+			}
+			if rc := cmdHooksInit(hArgs); rc != 0 {
+				failures = append(failures, fmt.Sprintf("%s hooks init failed (exit %d)", ht.name, rc))
+			}
 		}
 	}
 
@@ -393,6 +564,30 @@ func mergeMCPJSON(path, rootKey, exe, h2Home string, includeStdioType, dryRun bo
 }
 
 func mergeMCPJSONWithProfile(path, rootKey, exe, h2Home, profile string, includeStdioType, dryRun bool) error {
+	return mergeMCPJSONWithOptions(path, rootKey, mcpInstallOptions{
+		exe:              exe,
+		h2Home:           h2Home,
+		profile:          profile,
+		includeStdioType: includeStdioType,
+		dryRun:           dryRun,
+	})
+}
+
+func mergeMCPJSONWithOptions(path, rootKey string, opts mcpInstallOptions) error {
+	if opts.httpURL != "" {
+		if _, err := validateMCPHTTPURL(opts.httpURL); err != nil {
+			return err
+		}
+	}
+	if opts.tokenEnv != "" {
+		if opts.httpURL == "" {
+			return fmt.Errorf("--token-env requires --http")
+		}
+		if err := validateTokenEnvName(opts.tokenEnv); err != nil {
+			return err
+		}
+	}
+
 	doc := map[string]any{}
 	mode := os.FileMode(0o600)
 	if st, err := os.Stat(path); err == nil {
@@ -415,25 +610,50 @@ func mergeMCPJSONWithProfile(path, rootKey, exe, h2Home, profile string, include
 	if !ok || servers == nil {
 		servers = map[string]any{}
 	}
-	mcpArgs := []string{"mcp"}
-	if profile != "" {
-		mcpArgs = append(mcpArgs, "--profile", profile)
-	}
-	entry := map[string]any{
-		"command": exe,
-		"args":    mcpArgs,
-		"env": map[string]string{
-			"HARNESS2_HOME": h2Home,
-		},
-	}
-	if includeStdioType {
-		entry["type"] = "stdio"
+
+	var (
+		entry map[string]any
+		desc  string
+	)
+	if opts.httpURL != "" {
+		if opts.useServerURL {
+			entry = map[string]any{
+				"serverUrl": opts.httpURL,
+			}
+		} else {
+			entry = map[string]any{
+				"type": "http",
+				"url":  opts.httpURL,
+			}
+		}
+		if opts.tokenEnv != "" {
+			entry["headers"] = map[string]string{
+				"Authorization": "Bearer ${" + opts.tokenEnv + "}",
+			}
+		}
+		desc = opts.httpURL
+	} else {
+		mcpArgs := []string{"mcp"}
+		if opts.profile != "" {
+			mcpArgs = append(mcpArgs, "--profile", opts.profile)
+		}
+		entry = map[string]any{
+			"command": opts.exe,
+			"args":    mcpArgs,
+			"env": map[string]string{
+				"HARNESS2_HOME": opts.h2Home,
+			},
+		}
+		if opts.includeStdioType {
+			entry["type"] = "stdio"
+		}
+		desc = opts.exe + " " + strings.Join(mcpArgs, " ")
 	}
 	servers["harness2"] = entry
 	doc[rootKey] = servers
 
-	if dryRun {
-		fmt.Printf("[dry-run] would write %s (%s.harness2 -> %s %s)\n", path, rootKey, exe, strings.Join(mcpArgs, " "))
+	if opts.dryRun {
+		fmt.Printf("[dry-run] would write %s (%s.harness2 -> %s)\n", path, rootKey, desc)
 		return nil
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")

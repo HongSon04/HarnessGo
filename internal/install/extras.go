@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -77,8 +79,7 @@ func DownloadJobbench(dryRun bool) error {
 		return err
 	}
 	rev, _ := json.Marshal(map[string]string{"revision": revision})
-	_ = os.WriteFile(filepath.Join(dest, ".harness2-download.json"), rev, 0o644)
-	return nil
+	return os.WriteFile(filepath.Join(dest, ".harness2-download.json"), rev, 0o644)
 }
 
 // hfDatasetRevision reads the dataset's current revision sha from the public
@@ -113,15 +114,31 @@ func hfSnapshotDownload(repoID, revision, repoType string, allow []string, local
 	if err != nil {
 		return err
 	}
+	absLocal, err := filepath.Abs(localDir)
+	if err != nil {
+		return err
+	}
 	for _, f := range files {
 		if !hfAllowed(f, allow) {
 			continue
 		}
-		target := filepath.Join(localDir, filepath.FromSlash(f))
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		target := filepath.Join(absLocal, filepath.FromSlash(f))
+		absTarget, err := filepath.Abs(target)
+		if err != nil {
 			return err
 		}
-		resp, err := http.Get(base + f)
+		rel, err := filepath.Rel(absLocal, absTarget)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("unsafe download path %q", f)
+		}
+		if err := os.MkdirAll(filepath.Dir(absTarget), 0o755); err != nil {
+			return err
+		}
+		parts := strings.Split(f, "/")
+		for i, seg := range parts {
+			parts[i] = url.PathEscape(seg)
+		}
+		resp, err := http.Get(base + strings.Join(parts, "/"))
 		if err != nil {
 			return err
 		}
@@ -134,7 +151,7 @@ func hfSnapshotDownload(repoID, revision, repoType string, allow []string, local
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(target, body, 0o644); err != nil {
+		if err := os.WriteFile(absTarget, body, 0o644); err != nil {
 			return err
 		}
 	}
@@ -169,16 +186,31 @@ func hfListFiles(repoID, revision, repoType string) ([]string, error) {
 }
 
 // hfAllowed matches a path against the allow patterns ("dataset/**").
-func hfAllowed(path string, allow []string) bool {
+func hfAllowed(p string, allow []string) bool {
+	if p == "" || strings.Contains(p, "\\") || strings.HasPrefix(p, "/") {
+		return false
+	}
+	if len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	clean := path.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return false
+	}
 	for _, pat := range allow {
 		if strings.HasSuffix(pat, "/**") {
 			head := strings.TrimSuffix(pat, "/**")
-			if path == head || strings.HasPrefix(path, head+"/") {
+			if clean == head || strings.HasPrefix(clean, head+"/") {
 				return true
 			}
 			continue
 		}
-		if path == pat {
+		if clean == pat {
 			return true
 		}
 	}

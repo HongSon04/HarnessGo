@@ -24,8 +24,20 @@ var hookTemplates = map[string][]hookTemplateFile{
         "hooks": [
           {
             "type": "command",
-            "command": "harness2 exp search --compact --limit 5",
+            "command": "harness2 hooks run --ide antigravity --event SessionStart",
             "description": "Recall relevant cross-session lessons when starting an Antigravity session"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "harness2 hooks run --ide antigravity --event PostToolUse",
+            "description": "Recall verified lessons automatically when a tool execution fails"
           }
         ]
       }
@@ -36,8 +48,8 @@ var hookTemplates = map[string][]hookTemplateFile{
         "hooks": [
           {
             "type": "command",
-            "command": "harness2 exp stats",
-            "description": "Check HarnessGo experience library status before stopping"
+            "command": "harness2 hooks run --ide antigravity --event Stop",
+            "description": "Emit a concise distill reminder before stopping"
           }
         ]
       }
@@ -50,8 +62,8 @@ var hookTemplates = map[string][]hookTemplateFile{
 			Rel: "rules/reflexion.md",
 			Content: `# Antigravity Reflexion Workflow
 
-- Before non-trivial debugging, query prior Antigravity lessons using harness2 exp search --compact <topic> or MCP harness_exp_search.
-- After confirming a root-cause fix, record one atomic lesson via harness2 exp add or MCP harness_exp_add (cue, lesson, evidence, confidence).
+- Before non-trivial debugging, query prior Antigravity lessons using harness2 exp search --compact <topic> or MCP harness2_exp_search.
+- After confirming a root-cause fix, record one atomic lesson via harness2 exp add or MCP harness2_exp_add (cue, lesson, evidence, confidence).
 - Never persist secrets, API tokens, or raw stack dumps in rules or lessons.
 `,
 		},
@@ -67,7 +79,7 @@ var hookTemplates = map[string][]hookTemplateFile{
         "hooks": [
           {
             "type": "command",
-            "command": "harness2 exp search --compact --limit 3"
+            "command": "harness2 hooks run --ide claude-code --event PreToolUse"
           }
         ]
       }
@@ -78,7 +90,18 @@ var hookTemplates = map[string][]hookTemplateFile{
         "hooks": [
           {
             "type": "command",
-            "command": "harness2 exp stats"
+            "command": "harness2 hooks run --ide claude-code --event PostToolUse"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "harness2 hooks run --ide claude-code --event Stop"
           }
         ]
       }
@@ -91,8 +114,8 @@ var hookTemplates = map[string][]hookTemplateFile{
 			Rel: ".claude/rules/harness2-reflexion.md",
 			Content: `# Claude Code Reflexion Workflow
 
-- Start complex debugging tasks by recalling Claude Code lessons via harness2 exp search --compact <topic> or MCP harness_exp_search.
-- Once a bug fix is tested and verified, save one concise atomic lesson with harness2 exp add or MCP harness_exp_add (cue, lesson, evidence).
+- Start complex debugging tasks by recalling Claude Code lessons via harness2 exp search --compact <topic> or MCP harness2_exp_search.
+- Once a bug fix is tested and verified, save one concise atomic lesson with harness2 exp add or MCP harness2_exp_add (cue, lesson, evidence).
 - Exclude credentials, private keys, and verbose logs from stored experience records.
 `,
 		},
@@ -107,8 +130,8 @@ alwaysApply: true
 
 # Cursor Reflexion Workflow
 
-- Prior to editing code for a recurring bug, recall Cursor lessons with harness2 exp search --compact <topic> or MCP harness_exp_search.
-- When tests confirm a non-obvious fix, distill a single atomic lesson using harness2 exp add or MCP harness_exp_add (cue, lesson, evidence).
+- Prior to editing code for a recurring bug, recall Cursor lessons with harness2 exp search --compact <topic> or MCP harness2_exp_search.
+- When tests confirm a non-obvious fix, distill a single atomic lesson using harness2 exp add or MCP harness2_exp_add (cue, lesson, evidence).
 - Keep Cursor guidance brief; avoid saving tokens, keys, or raw transcripts.
 `,
 		},
@@ -119,12 +142,12 @@ alwaysApply: true
   "hooks": {
     "beforeSubmitPrompt": [
       {
-        "command": "harness2 exp search --compact --limit 3"
+        "command": "harness2 hooks run --ide cursor --event beforeSubmitPrompt"
       }
     ],
     "stop": [
       {
-        "command": "harness2 exp stats"
+        "command": "harness2 hooks run --ide cursor --event stop"
       }
     ]
   }
@@ -142,6 +165,8 @@ func cmdHooks(args []string) int {
 	switch args[0] {
 	case "init":
 		return cmdHooksInit(args[1:])
+	case "run":
+		return cmdHooksRun(args[1:])
 	case "help", "--help", "-h":
 		hooksUsage()
 		return 0
@@ -153,9 +178,12 @@ func cmdHooks(args []string) int {
 }
 
 func hooksUsage() {
-	fmt.Fprint(os.Stderr, `usage: harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]
+	fmt.Fprint(os.Stderr, `usage:
+  harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]
+  harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]
 
-Generate static, BOM-free, injection-safe reflexion hook and rule templates.
+Generate static, BOM-free, injection-safe reflexion hook/rule templates, or run
+the active reflexion hook handler against a JSON event payload on stdin.
 `)
 }
 

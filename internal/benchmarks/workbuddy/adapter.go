@@ -455,8 +455,18 @@ func RunBatch(subset Subset, substrate, labelDir, label string, taskList []strin
 	}
 	slug := fmt.Sprintf("%s%s-%s", EphemeralPrefix, sanitized, digest)
 	yamlPath := filepath.Join(config.WBRepo(), "configs", "jobs", slug+".yaml")
-	_ = os.MkdirAll(labelDir, 0o755)
-	_ = os.WriteFile(yamlPath, []byte(jobYAML(subset, substrate, label, todo, ws, k, labelDir)), 0o644)
+	if err := os.MkdirAll(labelDir, 0o755); err != nil {
+		logf(fmt.Sprintf("%s: could not create label dir %s: %v", label, labelDir, err))
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(yamlPath), 0o755); err != nil {
+		logf(fmt.Sprintf("%s: could not create jobs dir %s: %v", label, filepath.Dir(yamlPath), err))
+		return nil
+	}
+	if err := os.WriteFile(yamlPath, []byte(jobYAML(subset, substrate, label, todo, ws, k, labelDir)), 0o644); err != nil {
+		logf(fmt.Sprintf("%s: could not write job YAML %s: %v", label, yamlPath, err))
+		return nil
+	}
 
 	if timeoutS <= 0 {
 		timeoutS = int(float64(len(todo)*k)/float64(conc(substrate))*3600*1.2 + 900)
@@ -465,7 +475,12 @@ func RunBatch(subset Subset, substrate, labelDir, label string, taskList []strin
 	env["NO_FORCE_BUILD"] = "1"
 	env["HARNESS2_WB_VERTEX_URL"] = config.VertexOpenAIURL() + "/chat/completions"
 
-	slot := slots[substrate]
+	slot, ok := slots[substrate]
+	if !ok {
+		_ = os.Remove(yamlPath)
+		logf(fmt.Sprintf("%s: unknown substrate %q", label, substrate))
+		return nil
+	}
 	slot <- struct{}{}
 	defer func() { <-slot }()
 	logf(fmt.Sprintf("%s: %d task(s) x k=%d [%s]", label, len(todo), k, substrate))
@@ -766,6 +781,9 @@ func (a *Adapter) launch(req model.RunRequest, install model.Install) ([]string,
 		ws = install.StagingDir
 	}
 	k := len(req.RunIDs)
+	if k == 0 {
+		return nil, fmt.Errorf("no run ids provided")
+	}
 	label, err := a.label(req.RunIDs[0], k)
 	if err != nil {
 		return nil, err

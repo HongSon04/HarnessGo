@@ -9,14 +9,14 @@
 <h1 align="center">HarnessGo <small>(Harness²)</small></h1>
 
 <p align="center">
-  <strong>递归式 Agent Harness 优化 · 通用 MCP <code>2025-11-25</code> 服务器 · 原生 Go（零外部依赖）</strong><br>
-  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，以约 14.5–15.5 MB 单二进制集成 Cognitive Retrieval v2 记忆库、多 IDE SARIF 审计器、安全反思钩子与带监督的动态 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
+  <strong>递归式 Agent Harness 优化 · 通用 MCP <code>2025-11-25</code> 服务器与 Web 仪表盘 · 原生 Go（零外部依赖）</strong><br>
+  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.0.0</code> 以约 15 MB 纯标准库单二进制集成 Cognitive Retrieval v2 记忆库、内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、实时反思钩子、统一 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
 </p>
 
 <p align="center">
   <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white" alt="CI"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B%20stdlib-00ADD8?logo=go&logoColor=white" alt="Go"></a>
-  <a href="docs/zh-CN/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP-10B981" alt="MCP"></a>
+  <a href="docs/zh-CN/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP%20%2B%20UI-10B981" alt="MCP"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34A853" alt="License"></a>
 </p>
 
@@ -37,14 +37,55 @@
 
 ---
 
-## `v1.0.0` 核心升级
+## `v2.0.0` 核心升级
 
-### 认知检索引擎 v2（`internal/exp/`）
+### 内嵌 Web 仪表盘与实时 SSE 监听器
 
-- **保守英文词干还原 + 26 组双向工程同义词簇**（`exact=1.0`、`stem=0.70`、`synonym=0.55`），叠加 BM25F、字符三元组（Trigram）、越南语 `Đ/đ` 折叠、CJK 单字/双字分词与 ACT-R 衰减。
-- **A-MEM 因果图激活扩散**（1 跳 `0.35`、2 跳 `0.12`，出边 `1.0x` / 入边 `0.7x`，封顶 `< 0.85 * seedScore`），支持 `--auto-link` 自动关联。
-- **双时态记忆与冲突检测**（`status`：`active|superseded|archived`、`valid_from`、`valid_to`、`supersedes`、`superseded_by`、`conflicts`、`--include-superseded`、`--as-of` 时间点回溯）。
-- **上下文预算感知打包**（`--budget-chars`、`--max-tokens`）、**非破坏性记忆归并**（`harness2 exp consolidate [--dry-run|--apply]`，基于 64 位 SimHash + Jaccard，绝不硬删除），以及**可选零依赖 3-Way RRF 稠密向量融合**（`HARNESS2_EMBED_URL`、`HARNESS2_EMBED_MODEL`、`HARNESS2_EMBED_API_KEY`、`HARNESS2_EMBED_ALLOW_PRIVATE=1`），内置防 SSRF `net/http` 客户端与 `int8` 量化 `.vectors.json` 缓存（`0o600`），离线时静默回退至 2-Way RRF。
+由 `harness2 mcp --http 127.0.0.1:8787` 直接托管，**零 CDN 外部资源**（`//go:embed ui/*`，纯标准库，支持亮/暗双主题）：
+
+- **`GET /ui/`**（`/` 与 `/ui` 自动 `302` 重定向至 `/ui/`）：严格 CSP（`default-src 'self'`、`frame-ancestors 'none'`）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`，100% 防 XSS DOM/SVG API（禁用 `innerHTML`/`localStorage`），Bearer 令牌弹窗仅保存在 `sessionStorage`。
+- **5 个工作台标签页：**
+  1. **Search & Score Inspector** — 可视化拆解 `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` 得分，附侧边详情与反馈抽屉（支持 `/` 快捷键聚焦搜索）。
+  2. **Memory Graph** — 可交互 SVG 图谱，支持拖拽平移、缩放与过滤（实线 `link`、虚线 `supersedes`，节点上限 500）。
+  3. **Consolidate** — 卫生状况干跑检测与行内确认应用（绝不硬删除；`--read-only` 下禁用写入）。
+  4. **IDE Audit** — 面向服务端工作区根目录的 5 IDE 常驻 Token 仪表盘与可筛选审计发现。
+  5. **Plugins** — 运行时监督健康状态与脱敏 `<redacted>` 配置。
+- **9 个 JSON API 路由：** `/api/overview`、`/api/search`、`/api/record`、`/api/graph`、`/api/consolidate`、`/api/consolidate/apply`、`/api/feedback`、`/api/audit`、`/api/plugins`。
+- **实时 SSE 监听器（`mcp_watcher.go`）：** 轮询经验库目录指纹（默认 `1s`），在外部修改经验库时向所有打开的 SSE 会话广播 `notifications/resources/list_changed`。
+
+### 经验库增强工具与 24 个内置 MCP 工具
+
+- **`harness2 exp graph [--format json|mermaid|dot] [--domain D] [--project P] [--include-superseded] [--max-nodes N]`**（`1..1000`，默认 `200`）— 将 `link` 与 `supersedes` 关系确定性导出为 JSON、Mermaid 或 Graphviz DOT。
+- **`harness2 exp sync --remote PATH [--direction both|pull|push] [--dry-run|--apply]`** — 幂等 CRDT/并集合并跨库同步（取最新 `UpdatedAt`、最早 `CreatedAt`/`ValidFrom`、各计数最大值并拒绝密钥；默认 `--dry-run`）。
+- **`harness2 exp distill-git [--rev HEAD] [--repo DIR] [--domain D] [--project P] [--save]`** — 安全校验 git rev、自动密钥脱敏，并从单次提交启发式生成 `cue`/`lesson`/`evidence`/`tags` 草稿。
+- **新增 2 个只读 MCP 工具**（总计 **24 个内置工具**）：`harness2_exp_graph`（`json|mermaid|dot`）与 `harness2_exp_distill_git`（含密钥脱敏与 `repo_dir` 范围校验）。
+
+### 实时反思钩子（`harness2 hooks <init|run>`）
+
+- 已统一修正全部 3 款 IDE 规则模板（`antigravity`、`claude-code`、`cursor`）中的工具名（`harness2_exp_search` / `harness2_exp_add`），并默认接入 `harness2 hooks run`。
+- **`harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]`** — 从 stdin 读取 JSON（上限 256 KiB，**始终返回退出码 `0`** 以避免阻塞 IDE 工具调用），在失败时自动注入匹配的历史经验（Claude Code 输出 `hookSpecificOutput.additionalContext`；Cursor/Antigravity 输出紧凑 JSON）。
+
+### 升级版安装器与统一 `doctor` 诊断
+
+- **`harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project] [--http URL] [--token-env VARNAME] [--with-hooks]`** — 支持配置 Streamable HTTP 端点（仅限回环 `http://` 或 `https://`）、通过 `Authorization: Bearer ${VARNAME}` 引用环境变量避免明文落盘，并可联动执行 `hooks init`。
+- **`harness2 doctor [--fix] [--json] [--profile NAME]`** — 一键检查二进制元数据、经验库健康度（回收过期 `.store.lock`、剥离 UTF-8 BOM、归并卫生扫描）、全部 **9 款 IDE 配置**、无派生进程的插件诊断与可选 Embedding 端点（不泄露 API Key）。
+
+### 核心 Bug 修复与测试覆盖率提升
+
+共修复 **19 个真实 Bug**，包括 `selection.distil` 泄露熔断的 JSON 转义绕过、`install/extras.go` `hfAllowed` 路径穿越、`workbuddy` tar slip 与空 `RunIDs` panic、`schedule` `[]string` 错误吞没与锁自旋、`judge` `NaN`/`Inf` 与非原子写入、`context` 未闭合 `[` 以及 `recursion` 无类型 nil ledger。
+
+| 包名 | 修复前 | `v2.0.0` |
+|---|---:|---:|
+| `schedule` | `3.4%` | **`86.7%`** |
+| `selection` | `21.2%` | **`88.5%`** |
+| `judge` | `15.1%` | **`92.3%`** |
+| `report` | `40.3%` | **`100.0%`** |
+| `workbuddy` | `16.4%` | **`61.7%`** |
+| `install` | `0.0%` | **`53.0%`** |
+
+### 基线能力：认知检索引擎 v2（`v1.0.0`）
+
+保守英文词干还原 + 26 组双向工程同义词簇（`exact=1.0`、`stem=0.70`、`synonym=0.55`），叠加 BM25F、压缩字符三元组、越南语 `Đ/đ` 折叠、CJK 单字/双字分词、ACT-R 衰减、A-MEM 因果图激活扩散（1 跳 `0.35`、2 跳 `0.12`，出边 `1.0x` / 入边 `0.7x`，封顶 `< 0.85 * seedScore`）、双时态冲突检测、上下文预算打包、非破坏性 `consolidate`，以及可选零依赖 3-Way RRF 稠密向量融合（`HARNESS2_EMBED_URL`、`HARNESS2_EMBED_MODEL`、`HARNESS2_EMBED_API_KEY`、`HARNESS2_EMBED_ALLOW_PRIVATE=1`，内置防 SSRF 客户端与 `int8` 量化 `.vectors.json` 缓存 `0o600`）。
 
 #### 检索评测（`TestRetrievalEval`，29 正例 / 4 负例）
 
@@ -61,26 +102,19 @@
 
 #### 延迟与内存基准（`windows/amd64`，i5-14600KF）
 
-| 记录规模 | `v0.4.0` | `v1.0.0` | 提升 |
+| 记录规模 | `v0.4.0` | `v1.0.0+` | 提升 |
 |---|---|---|---|
 | `100` 条 | `373.8 µs` / `23.3 KB` / `103 allocs` | **`187.7 µs` / `9.2 KB` / `69 allocs`** | **快 2.0x，内存降 2.5x** |
 | `1,000` 条 | `3.45 ms` / `162.6 KB` / `142 allocs` | **`1.43 ms` / `12.8 KB` / `89 allocs`** | **快 2.4x，内存降 12.7x** |
-| `10,000` 条（选择性查询，`TTL=0`） | — | **`374.0 µs` / `6.97 KB` / `54 allocs`** | — |
-
-### 多 IDE 审计器、SARIF 2.1.0、反思钩子与安全加固
-
-- **通用 Harness 审计器：** `harness2 audit [path] [--ide auto|all|antigravity|cursor|claude-code|windsurf|copilot] [--strict] [--fix] [--format json|text|sarif]` 覆盖全部 5 款 IDE，检查常驻 Token 预算（`H2-BUDGET-001`）、重复段落（`H2-DUP-001`）、冲突指令（`H2-CONFLICT-001`）、可疑 Hook 命令、非回环明文 `http://` MCP 地址、BOM、敏感凭据（含 AWS STS、JWT、URL 用户凭据）与 FIFO/符号链接防护，并支持 GitHub Code Scanning **SARIF 2.1.0** 输出。
-- **安全反思钩子：** `harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]` 生成静态、无 BOM、防注入的钩子与规则模板。
-- **高可靠插件监督器：** 崩溃自动重启（指数退避 + 稳定窗口防重启风暴）、`tools/list` TTL 缓存、单次调用 `--timeout` / `timeout_ms`、`plugin health`、6 类强类型 Hook 负载、环境变量凭据擦除与 MCP 侧 `Manifest.Config` 脱敏（`<redacted>`）。详见 [docs/PLUGINS.md](docs/PLUGINS.md)。
-- **安全审计与测试覆盖：** 完成红队审计（**0 CRITICAL**；全部 4 个 HIGH、14 个 MEDIUM 及关键 LOW 问题已修复并补充回归测试）。核心包覆盖率：`context` `92.5%`、`demo` `94.9%`、`recursion` `98.2%`、`proposer` `94.2%`、`preflight` `97.1%`。
+| `10,000` 条（选择性查询，`TTL=0`） | — | **`168.8 µs/op` / `6.8 KB` / `54 allocs`** | — |
 
 ---
 
 ## 为什么选择 Go 而不是 Rust？
 
-对于一个性能瓶颈在 I/O 与模型推理延迟上的轻量级 stdio/HTTP MCP 服务器和插件宿主而言，更快的构建效率、清晰的并发模型以及无痛的跨平台分发，比压榨最后一点 CPU 性能更重要。若用 Rust 构建此类工具，往往需要忍受漫长的 `cargo build` 与体积远超源码的 `target/` 目录。
+对于一个性能瓶颈在 I/O 与模型推理延迟上的轻量级 stdio/HTTP MCP 服务器、内嵌工作台和插件宿主而言，更快的构建效率、清晰的并发模型以及无痛的跨平台分发，比压榨最后一点 CPU 性能更重要。若用 Rust 构建此类工具，往往需要忍受漫长的 `cargo build` 与体积远超源码的 `target/` 目录。
 
-使用 **Go**，整个零依赖单二进制可在 **2 秒内**完成编译，原生交叉编译覆盖 Windows、macOS 与 Ubuntu，同时保持代码库精简易读。
+使用 **Go**（`go 1.24`，纯标准库，`CGO_ENABLED=0`），整个零依赖单二进制可在 **约 1 秒内**完成编译，原生交叉编译覆盖 Windows、macOS 与 Ubuntu，同时保持代码库精简易读。
 
 <p align="center">
   <img src="assets/platforms-go.jpg" alt="HarnessGo 原生支持 Windows、macOS 与 Ubuntu" width="100%">
@@ -117,7 +151,7 @@ irm https://raw.githubusercontent.com/HongSon04/HarnessGo/main/install.ps1 | iex
 需要 **Go 1.24+**（纯标准库，`CGO_ENABLED=0`，零外部依赖）。
 
 ```bash
-# 编译原生二进制
+# 编译原生二进制（约 1 秒）
 go build -o harness2 ./cmd/harness2
 go build -o harness2-jb-runner ./cmd/harness2-jb-runner
 go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount
@@ -126,6 +160,7 @@ go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount
 go vet ./...
 go test -count=1 ./...
 ./harness2 version
+./harness2 doctor
 ./harness2 plugin list
 ```
 
@@ -144,19 +179,23 @@ go test -count=1 ./...
 自动检测并将 `harness2 mcp` 安全写入 **9 款主流 IDE 与 AI 客户端**（**Antigravity / `agy`、Cursor、Windsurf、VS Code、Cline、Roo Code、Claude Desktop、Claude Code、Perch**），不会覆盖原有 MCP 服务器：
 
 ```bash
-./harness2 install             # 自动检测并配置全部已安装 IDE
-./harness2 install --list      # 查看检测到的 IDE 及配置文件路径
-./harness2 install --dry-run   # 预览更改而不写入
-./harness2 install --uninstall # 仅移除 harness2，不影响其他服务器
-./harness2 install vscode      # 或显式指定单个目标
+./harness2 install                                        # 自动检测并配置全部已安装 IDE
+./harness2 install --list                                 # 查看检测到的 IDE 及配置文件路径
+./harness2 install --dry-run                              # 预览更改而不写入
+./harness2 install --with-hooks                           # 同步生成实时反思钩子与规则
+./harness2 install --http http://127.0.0.1:8787 \
+  --token-env HARNESS2_MCP_TOKEN                          # 接入共享 HTTP 服务并引用令牌环境变量
+./harness2 install --uninstall                            # 仅移除 harness2，不影响其他服务器
+./harness2 install vscode                                 # 或显式指定单个目标
+./harness2 doctor --fix                                   # 检查经验库、9 款 IDE 配置、插件与 Embedding
 ```
 
 *(Windows PowerShell 请运行 `.\harness2.exe install`，重启 IDE 即可生效！)*
 
-### Streamable HTTP 模式（可选）
+### Streamable HTTP 模式 + Web 仪表盘
 
 ```bash
-# 仅监听本地回环地址（适合本机多客户端共享）
+# 仅监听本地回环地址（推荐本机多客户端共享，并在 /ui/ 提供 Web 仪表盘）
 ./harness2 mcp --http 127.0.0.1:8787
 
 # 远程绑定必须同时指定 --allow-remote 与令牌（请置于 TLS 反向代理之后）
@@ -164,7 +203,7 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
   ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
 ```
 
-提供 `/mcp`（`POST` / `GET` SSE / `DELETE`）与 `/healthz` 端点，启用 `Host`/`Origin`/`Content-Type` CSRF 校验、SHA-256 恒定时间 Bearer 鉴权、`MCP-Protocol-Version` 校验、`Mcp-Session-Id` 会话生命周期（上限 256，空闲 TTL 30 分钟）以及 4 MiB 请求体限制。
+提供 `/ui/`（5 标签页 Web 仪表盘）、`/api/*`（9 个 JSON 路由）、`/mcp`（`POST` / `GET` SSE / `DELETE`）与 `/healthz` 端点，启用 `Host`/`Origin`/`Content-Type` CSRF 校验、SHA-256 恒定时间 Bearer 鉴权、`MCP-Protocol-Version` 校验、`Mcp-Session-Id` 会话生命周期（上限 256，空闲 TTL 30 分钟）、实时 SSE 监听与请求体上限（`/mcp` 4 MiB、`/api/*` 1 MiB）。
 
 <details>
 <summary>手动 JSON / CLI 配置</summary>
@@ -194,31 +233,32 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 
 ---
 
-## 内置 MCP 工具（22 个 + 动态插件代理）
+## 内置 MCP 工具（24 个 + 动态插件代理）
 
-完整支持 MCP `2025-11-25` 原语：工具 `annotations`、`outputSchema` + `structuredContent`、`completion/complete`（自动补全 `domain` 与 `project`）、`logging/setLevel` + `notifications/message`、`notifications/progress`、`notifications/resources/list_changed`、`notifications/tools/list_changed`、`--read-only` 与 `--max-concurrency`。
+完整支持 MCP `2025-11-25` 原语：工具 `annotations`、`outputSchema` + `structuredContent`、`completion/complete`（自动补全 `domain` 与 `project`）、`logging/setLevel` + `notifications/message`、`notifications/progress`、`notifications/resources/list_changed`（亦由 SSE 监听器推送）、`notifications/tools/list_changed`、`--read-only` 与 `--max-concurrency`。
 
 - **Prompts：** `harness2_recall`、`harness2_distill`、`harness2_evolve`
 - **Resources：** `harness2://experience/index`、`harness2://experience/stats`、`harness2://experience/{domain}`、`harness2://plugins`
 
 | 类别 | 工具 |
 |---|---|
-| **经验记忆库（10）** | `harness2_exp_search`、`harness2_exp_get`、`harness2_exp_add`、`harness2_exp_list`、`harness2_exp_forget`、`harness2_exp_feedback`、`harness2_exp_merge`、`harness2_exp_consolidate`、`harness2_exp_capture_failure`、`harness2_exp_stats` |
+| **经验记忆库（12）** | `harness2_exp_search`、`harness2_exp_get`、`harness2_exp_add`、`harness2_exp_list`、`harness2_exp_forget`、`harness2_exp_feedback`、`harness2_exp_merge`、`harness2_exp_consolidate`、`harness2_exp_graph`、`harness2_exp_distill_git`、`harness2_exp_capture_failure`、`harness2_exp_stats` |
 | **Harness 审计（1）** | `harness2_audit_harness`（`json` 或 `sarif` 2.1.0） |
 | **插件宿主（4 + 动态）** | `harness2_plugin_list`、`harness2_plugin_call`、`harness2_plugin_doctor`、`harness2_plugin_reload`，以及动态 `plugin__<name>__<tool>` |
 | **基准测试与演示（7）** | `harness2_demo`、`harness2_tasks`、`harness2_version`、`harness2_check`、`harness2_run`、`harness2_judge`、`harness2_report` |
 
 ---
 
-## 16 个 CLI 子命令（单二进制集成）
+## 17 个 CLI 子命令（单二进制集成）
 
 | 命令 | 说明 |
 |---|---|
-| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` | 启动 stdio 或 Streamable HTTP MCP `2025-11-25` 服务器与插件宿主 |
-| `harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user\|project]` | 自动检测并接入 9 款 IDE 与 AI 客户端 |
-| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|stats\|export\|import>` | Cognitive Retrieval v2 经验库（`--project`、`--compact`、`--details`、`--budget-chars`、`--max-tokens`、`--supersedes`、`--auto-link`、`--include-superseded`、`--as-of`、`--spread-hops`、`consolidate --dry-run\|--apply`） |
+| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` | 启动 stdio 或 Streamable HTTP MCP `2025-11-25` 服务器（同时托管 `/ui/`、`/api/*` 与 SSE 监听器） |
+| `harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user\|project] [--http URL] [--token-env VARNAME] [--with-hooks]` | 自动检测并接入 `harness2 mcp`（stdio 或 HTTP）及可选钩子至 9 款 IDE 与 AI 客户端 |
+| `harness2 doctor [--fix] [--json] [--profile NAME]` | 检查二进制、经验库（过期锁回收、BOM 剥离、卫生扫描）、9 款 IDE 配置、插件与 Embedding |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|graph\|sync\|distill-git\|stats\|export\|import>` | Cognitive Retrieval v2 经验库、图谱导出（`json\|mermaid\|dot`）、CRDT/并集 `sync` 与脱敏 `distill-git` |
 | `harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json\|text\|sarif]` | 多 IDE Harness 审计器（Antigravity、Cursor、Claude Code、Windsurf、Copilot）+ SARIF 2.1.0 |
-| `harness2 hooks init <antigravity\|claude-code\|cursor> [--output DIR] [--dry-run] [--force]` | 生成静态、无 BOM、防注入的反思钩子与规则模板 |
+| `harness2 hooks <init\|run> ...` | 生成静态反思模板（`init <antigravity\|claude-code\|cursor> [--output DIR] [--dry-run] [--force]`）或运行实时 stdin 钩子处理器（`run [--ide ...] --event NAME [--budget-chars N] [--domain D] [--project P]`） |
 | `harness2 plugin [--profile NAME] <list\|info\|add\|remove\|doctor\|health\|profile\|call [--timeout DUR]>` | 管理受监督的内置与外部 MCP 插件、Profile 与 Bundle |
 | `harness2 demo [--output DIR] [--k N] [--mode both\|parallel\|sequential] [--profile NAME]` | 本地确定性递归演示 |
 | `harness2 setup <jb\|lab\|wb>` | 安装基准测试仓库与 Overlay |
@@ -246,7 +286,7 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 ## 原始来源、致谢与许可证
 
 - **原始研究与 Python 参考实现：** **Google LLC** — *Harness²: Recursive Agent Harnessing for an Open World* — [arXiv:2610.14224](https://arxiv.org/pdf/2610.14224) · [harness2.github.io](https://harness2.github.io)。
-- **本仓库说明：** 独立的**原生 Go 重写与扩展版**（`go.mod`，零外部依赖），新增了**通用 stdio/HTTP MCP 服务器**、**Cognitive Retrieval v2 经验库**、**多 IDE SARIF 审计器**、**安全反思钩子**与**受监督外部 MCP 微插件宿主**（旧版 Python 包已移除）。
+- **本仓库说明：** 独立的**原生 Go 重写与扩展版**（`go.mod`，零外部依赖），新增了**通用 stdio/HTTP MCP 服务器**、**内嵌 `/ui/` Web 仪表盘与 SSE 监听器**、**Cognitive Retrieval v2 经验库**（图谱导出、同步与 git 提炼）、**实时反思钩子**、**统一 `doctor` 诊断**、**多 IDE SARIF 审计器**与**受监督外部 MCP 微插件宿主**（旧版 Python 包已移除）。
 - **第三方声明：** 上游 Runner Overlay、补丁与许可证位于 [`third_party/`](third_party/README.md) 及 [`third_party/licenses/`](third_party/licenses/)（Harvey Labs、JobBench Eval、OpenCode、WorkBuddy-Bench）。
 - **开源许可证：** 采用 **[Apache License, Version 2.0](LICENSE)** 许可协议。
 

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"harness2/internal/exp"
 )
 
 func doMCPHTTP(t *testing.T, method, url string, body string, headers map[string]string) *http.Response {
@@ -85,7 +87,7 @@ func TestMCPHTTPSessionLifecycle(t *testing.T) {
 
 	hdrs := map[string]string{httpHeaderSession: sid}
 
-	// tools/list returns 22 built-in tools.
+	// tools/list returns 24 built-in tools.
 	listResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		hdrs,
@@ -95,8 +97,8 @@ func TestMCPHTTPSessionLifecycle(t *testing.T) {
 	}
 	listRPC := readJSONBody(t, listResp)
 	rawTools, _ := listRPC.Result["tools"].([]any)
-	if len(rawTools) != 22 {
-		t.Fatalf("expected 22 tools, got %d", len(rawTools))
+	if len(rawTools) != 24 {
+		t.Fatalf("expected 24 tools, got %d", len(rawTools))
 	}
 
 	// tools/call harness2_version.
@@ -693,5 +695,90 @@ func TestMCPHTTPInitializeRequiresID(t *testing.T) {
 	h.mu.Unlock()
 	if count != 0 {
 		t.Fatalf("expected 0 sessions created for invalid initialize calls, got %d", count)
+	}
+}
+
+func TestMCPHTTPExperienceWatcherBroadcastsSSE(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	h := newMCPHTTPHandler(reg, defaultMCPConfig(), io.Discard)
+	ts := httptest.NewServer(h.routes())
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	watchDone := startExperienceWatcher(watchCtx, expStore().Root, 25*time.Millisecond, func() {
+		h.broadcastNotification("notifications/resources/list_changed", nil)
+	})
+	defer func() {
+		cancelWatch()
+		<-watchDone
+		h.closeAllSessions()
+		ts.Close()
+	}()
+
+	initResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		nil,
+	)
+	sid := initResp.Header.Get(httpHeaderSession)
+	_ = initResp.Body.Close()
+	if sid == "" {
+		t.Fatalf("missing session ID")
+	}
+
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/mcp", nil)
+	if err != nil {
+		t.Fatalf("NewRequest GET SSE: %v", err)
+	}
+	sseReq.Header.Set(httpHeaderSession, sid)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		cancelSSE()
+		t.Fatalf("GET /mcp: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK {
+		_ = sseResp.Body.Close()
+		cancelSSE()
+		t.Fatalf("GET /mcp status=%d, want 200", sseResp.StatusCode)
+	}
+
+	eventCh := make(chan string, 8)
+	go func() {
+		defer close(eventCh)
+		sc := bufio.NewScanner(sseResp.Body)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.HasPrefix(line, "data: ") {
+				eventCh <- strings.TrimPrefix(line, "data: ")
+			}
+		}
+	}()
+
+	// Write directly to the experience store (simulating an external CLI/IDE write).
+	if _, err := expStore().Add(exp.ExperienceRecord{
+		Domain:     "watch-ext",
+		Cue:        "external write cue",
+		Lesson:     "external write lesson",
+		Evidence:   "ok",
+		Confidence: "high",
+	}); err != nil {
+		cancelSSE()
+		_ = sseResp.Body.Close()
+		t.Fatalf("external expStore.Add: %v", err)
+	}
+
+	select {
+	case ev := <-eventCh:
+		if !strings.Contains(ev, "notifications/resources/list_changed") {
+			t.Errorf("SSE received unexpected event: %s", ev)
+		}
+	case <-time.After(3 * time.Second):
+		cancelSSE()
+		_ = sseResp.Body.Close()
+		t.Fatalf("timed out waiting for watcher SSE broadcast")
+	}
+
+	cancelSSE()
+	_ = sseResp.Body.Close()
+	for range eventCh {
 	}
 }

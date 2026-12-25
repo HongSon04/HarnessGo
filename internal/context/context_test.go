@@ -512,8 +512,11 @@ func TestFnmatchAndMatchClass(t *testing.T) {
 		{"adc", "a[a-c]c", false},
 		{"adc", "a[!a-c]c", true},
 		{"adc", "a[^a-c]c", true},
-		// In fnmatchAt, an unclosed '[' does not fall through to literal match.
-		{"a[b", "a[b", false},
+		// Unclosed '[' matches literally, matching Python fnmatch.
+		{"a[b", "a[b", true},
+		{"a[", "a[", true},
+		{"axb", "a[b", false},
+		{"a[", "a[bc]", false},
 		{"xxxyyyzzz", "*y*z*", true},
 		{"abc", "abc***", true},
 		{"abcd", "a*d", true},

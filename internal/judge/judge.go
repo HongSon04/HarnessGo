@@ -8,6 +8,7 @@ package judge
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -123,23 +124,21 @@ func JudgeOne(adapter model.BenchmarkAdapter, taskID, mode string, k int, label,
 // JudgeSelections judges each selection's chosen run, given Selection.ToDict()
 // records.
 func JudgeSelections(adapter model.BenchmarkAdapter, selections []map[string]any, parallel int) []*Scored {
-	out := []*Scored{}
 	if len(selections) == 0 {
-		return out
+		return []*Scored{}
 	}
 	if parallel < 1 {
 		parallel = 8
 	}
-	var mu sync.Mutex
+	out := make([]*Scored, len(selections))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, parallel)
-	for _, sel := range selections {
+	for i, sel := range selections {
 		rd, _ := sel["chosen_run_dir"].(string)
 		okv, _ := sel["ok"].(bool)
 		label, _ := sel["chosen_label"].(string)
 		if !okv || label == "" || rd == "" {
-			mu.Lock()
-			out = append(out, &Scored{
+			out[i] = &Scored{
 				TaskID:       str(sel["task_id"]),
 				Mode:         ModeOf(sel),
 				K:            intVal(sel["k"]),
@@ -149,28 +148,25 @@ func JudgeSelections(adapter model.BenchmarkAdapter, selections []map[string]any
 				SelectedAt:   str(sel["selected_at"]),
 				Error:        "selection did not complete successfully",
 				Raw:          map[string]any{},
-			})
-			mu.Unlock()
+			}
 			continue
 		}
 		wg.Add(1)
-		go func(sel map[string]any, rd, label string) {
+		go func(i int, sel map[string]any, rd, label string) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			row := JudgeOne(adapter, str(sel["task_id"]), ModeOf(sel), intVal(sel["k"]), label, str(sel["chosen_run_id"]), rd, boolVal(sel["chosen_is_base"]), str(sel["selected_at"]))
-			mu.Lock()
-			out = append(out, row)
-			mu.Unlock()
-		}(sel, rd, label)
+			out[i] = JudgeOne(adapter, str(sel["task_id"]), ModeOf(sel), intVal(sel["k"]), label, str(sel["chosen_run_id"]), rd, boolVal(sel["chosen_is_base"]), str(sel["selected_at"]))
+		}(i, sel, rd, label)
 	}
 	wg.Wait()
 	return out
 }
 
-// Write writes the judged rows to a JSON file.
+// Write writes the judged rows to a JSON file atomically.
 func Write(rows []*Scored, path string) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	dicts := make([]map[string]any, 0, len(rows))
@@ -181,15 +177,37 @@ func Write(rows []*Scored, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "judge-*.tmp")
+	if err != nil {
 		return "", err
 	}
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return "", err
+	}
+	cleanup = false
 	return path, nil
 }
 
 func intPtr(v any) *int {
 	switch t := v.(type) {
 	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return nil
+		}
 		n := int(t)
 		return &n
 	case int:
@@ -203,7 +221,7 @@ func intPtr(v any) *int {
 			v := int(n)
 			return &v
 		}
-		if f, err := t.Float64(); err == nil {
+		if f, err := t.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			v := int(f)
 			return &v
 		}

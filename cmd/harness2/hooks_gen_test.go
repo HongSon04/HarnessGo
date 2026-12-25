@@ -6,10 +6,83 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"harness2/internal/tree"
 )
+
+func TestHooksGenToolNamesAndRunCommands(t *testing.T) {
+	cases := []struct {
+		ide      string
+		ruleFile string
+		hookFile string
+		events   []string
+	}{
+		{
+			ide:      "antigravity",
+			ruleFile: "rules/reflexion.md",
+			hookFile: "hooks/hooks.json",
+			events:   []string{"SessionStart", "PostToolUse", "Stop"},
+		},
+		{
+			ide:      "claude-code",
+			ruleFile: ".claude/rules/harness2-reflexion.md",
+			hookFile: ".claude/settings.json",
+			events:   []string{"PreToolUse", "PostToolUse", "Stop"},
+		},
+		{
+			ide:      "cursor",
+			ruleFile: ".cursor/rules/harness2-reflexion.mdc",
+			hookFile: ".cursor/hooks.json",
+			events:   []string{"beforeSubmitPrompt", "stop"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.ide, func(t *testing.T) {
+			out := t.TempDir()
+			code, _ := captureStdout(t, func() int {
+				return cmdHooks([]string{"init", tc.ide, "--output", out})
+			})
+			if code != 0 {
+				t.Fatalf("hooks init %s exit=%d", tc.ide, code)
+			}
+
+			ruleBytes, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(tc.ruleFile)))
+			if err != nil {
+				t.Fatalf("read rule %s: %v", tc.ruleFile, err)
+			}
+			ruleText := string(ruleBytes)
+			if strings.Contains(ruleText, "harness_exp_search") || strings.Contains(ruleText, "harness_exp_add") {
+				t.Fatalf("%s still contains wrong legacy MCP tool name:\n%s", tc.ruleFile, ruleText)
+			}
+			if !strings.Contains(ruleText, "harness2_exp_search") || !strings.Contains(ruleText, "harness2_exp_add") {
+				t.Fatalf("%s missing harness2_exp_search/harness2_exp_add:\n%s", tc.ruleFile, ruleText)
+			}
+
+			hookBytes, err := os.ReadFile(filepath.Join(out, filepath.FromSlash(tc.hookFile)))
+			if err != nil {
+				t.Fatalf("read hook %s: %v", tc.hookFile, err)
+			}
+			hookText := string(hookBytes)
+			for _, ev := range tc.events {
+				want := "harness2 hooks run --ide " + tc.ide + " --event " + ev
+				if !strings.Contains(hookText, want) {
+					t.Fatalf("%s missing command %q:\n%s", tc.hookFile, want, hookText)
+				}
+			}
+		})
+	}
+
+	// Verify cmdHooks dispatches `run` and always exits 0 even on invalid stdin.
+	code, _ := captureStdout(t, func() int {
+		return cmdHooks([]string{"run", "--help"})
+	})
+	if code != 0 {
+		t.Fatalf("hooks run --help exit=%d, want 0", code)
+	}
+}
 
 func TestHooksGenInitAllIDEs(t *testing.T) {
 	ides := []struct {

@@ -313,7 +313,10 @@ func RunSelection(taskID string, k int, mode string, candidates map[string]model
 	_ = os.RemoveAll(root)
 	_ = os.MkdirAll(root, 0o755)
 	_ = os.WriteFile(filepath.Join(root, "task.md"), []byte(adapter.TaskPrompt(taskID)), 0o644)
-	_, _ = context.CopySource(adapter, taskID, root)
+	if _, err := context.CopySource(adapter, taskID, root); err != nil {
+		sel.Error = err.Error()
+		return sel
+	}
 
 	candDir := filepath.Join(root, "candidates")
 	_ = os.MkdirAll(candDir, 0o755)
@@ -445,8 +448,11 @@ func TrivialSelection(taskID string, k int, mode string, candidates map[string]m
 // ReflectAdoption learns from harness edits, decisions, trajectories, and
 // deliverables after adoption.
 func ReflectAdoption(taskID string, sel *Selection, candidates map[string]model.RunView, adapter model.BenchmarkAdapter, prop model.Proposer, workDir string, decisions map[string]string) map[string]any {
+	if sel == nil || !sel.OK {
+		return map[string]any{}
+	}
 	chosen, ok := candidates[sel.ChosenLabel]
-	if !sel.OK || !ok {
+	if !ok {
 		return map[string]any{}
 	}
 	root := filepath.Join(workDir, "reflection", fmt.Sprintf("%s%d", sel.Mode, sel.K))
@@ -560,8 +566,15 @@ func distil(taskID string, sel *Selection, pool map[string]model.RunView, adapte
 	if edits != "" {
 		out["edits"] = edits
 	}
+	var rawParts []string
+	for _, k := range []string{"cue", "lesson", "evidence", "confidence", "edits"} {
+		if v, ok := out[k].(string); ok {
+			rawParts = append(rawParts, v)
+		}
+	}
 	doc, _ := json.Marshal(out)
-	if err := context.AssertTreeHasNoGraderVerdicts(model.Tree{"EXPERIENCE.md": string(doc)}); err != nil {
+	rawParts = append(rawParts, string(doc))
+	if err := context.AssertTreeHasNoGraderVerdicts(model.Tree{"EXPERIENCE.md": strings.Join(rawParts, "\n")}); err != nil {
 		return map[string]any{}
 	}
 	return out

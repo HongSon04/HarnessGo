@@ -748,6 +748,10 @@ func fnmatchAt(name, pat string) bool {
 						ni++
 						continue
 					}
+				} else if pat[pi] == name[ni] {
+					pi++
+					ni++
+					continue
 				}
 			default:
 				if pat[pi] == name[ni] {

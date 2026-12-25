@@ -172,8 +172,8 @@ func TestModeResultMethodsAndHelpers(t *testing.T) {
 		t.Fatal("expected OK=false with ExecutionFailed stage")
 	}
 	nilLedger := (&ModeResult{}).ToDict()
-	if ledVal, _ := nilLedger["ledger"].(map[string]any); ledVal != nil {
-		t.Fatalf("expected nil ledger map in ToDict, got %v", ledVal)
+	if nilLedger["ledger"] != nil {
+		t.Fatalf("expected untyped nil ledger in ToDict, got %#v", nilLedger["ledger"])
 	}
 
 	if got := truncateRunes("héllo", 0); got != "" {

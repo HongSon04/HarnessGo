@@ -197,39 +197,41 @@ func Render(summaries []*Summary, title, bench string) string {
 	}
 
 	at1 := map[string]*Summary{}
-	for _, s := range summaries {
+	for _, s := range sorted {
 		if s.K == 1 && s.Score != nil {
 			at1[s.Mode] = s
 		}
 	}
 	agg, okA := at1["agg"]
 	seq, okS := at1["seq"]
-	if okA && okS && agg.Score != nil && seq.Score != nil {
+	if okA && okS && agg.Score != nil && seq.Score != nil &&
+		!math.IsNaN(*agg.Score) && !math.IsNaN(*seq.Score) &&
+		!math.IsInf(*agg.Score, 0) && !math.IsInf(*seq.Score, 0) {
 		gap := math.Abs(*agg.Score - *seq.Score)
 		lines = append(lines, "",
 			"  NOTE  at k=1 the parallel and sequential modes are the same procedure (one INVARIANT draw, one DOMAIN draw, one composition).",
 			fmt.Sprintf("        The %.2f pt between them is therefore a NOISE FLOOR, not a result -- an effect at k>=2 has to clear it.", gap))
 	}
 
-	for _, s := range summaries {
+	for _, s := range sorted {
 		if s.N > 0 && float64(s.ChoseFinal) <= 0.25*float64(s.N) {
 			lines = append(lines, "",
 				fmt.Sprintf("  WARNING  %s: the mode's own final was chosen on only %d/%d tasks. These records include outputs outside the published pool of %d composed finals.", s.Name(), s.ChoseFinal, s.N, s.K))
 		}
 	}
-	for _, s := range summaries {
+	for _, s := range sorted {
 		if s.N > 0 && float64(s.KeptBase) >= 0.8*float64(s.N) {
 			lines = append(lines, "",
 				fmt.Sprintf("  WARNING  %s: selection chose a reference output on %d/%d tasks, outside the published pool of composed outputs.", s.Name(), s.KeptBase, s.N))
 		}
 	}
-	for _, s := range summaries {
+	for _, s := range sorted {
 		if s.FellBack > 0 {
 			lines = append(lines, "",
 				fmt.Sprintf("  WARNING  %s: %d stage(s) fell back to the inherited harness. Inspect the stage errors when interpreting these results.", s.Name(), s.FellBack))
 		}
 	}
-	for _, s := range summaries {
+	for _, s := range sorted {
 		if len(s.Metrics) > 1 {
 			lines = append(lines, "",
 				fmt.Sprintf("  WARNING  %s: graded rows carry MIXED scoring units (%s). The score averages weighted points with unweighted criteria counts (about 20 pt apart on JobBench); re-judge the fallback rows before comparing this line with any published number.", s.Name(), strings.Join(s.Metrics, ", ")))

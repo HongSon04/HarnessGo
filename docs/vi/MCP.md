@@ -2,15 +2,26 @@
   <strong>Tiếng Việt</strong> · <a href="../MCP.md">English</a> · <a href="../zh-CN/MCP.md">中文</a>
 </p>
 
-# Harness² MCP Server (Đa IDE — Stdio & Streamable HTTP)
+# Harness² MCP Server (Đa IDE — Stdio, Streamable HTTP & Web Dashboard)
 
-`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` là **MCP `2025-11-25` server** thuần Go không dependency (tự thương lượng `protocolVersion`: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`), hỗ trợ cả **stdio** (JSON-RPC 2.0 phân tách dòng) lẫn **Streamable HTTP** (`/mcp` + `/healthz`). Hoạt động với **mọi IDE và AI client hỗ trợ MCP**, không riêng gì Antigravity.
+`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` là **MCP `2025-11-25` server** thuần Go không dependency (tự thương lượng `protocolVersion`: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`), hỗ trợ cả **stdio** (JSON-RPC 2.0 phân tách dòng) lẫn **Streamable HTTP** (`/mcp`, `/healthz`, Web Dashboard nhúng `/ui/`, `/api/*` và SSE watcher thời gian thực). Hoạt động với **mọi IDE và AI client hỗ trợ MCP**, không riêng gì Antigravity.
 
 ---
 
 ## Cấu hình cho từng IDE / Client
 
-Thay `/duong-dan/toi/harness2` (trên Windows là `C:\\duong-dan\\toi\\harness2.exe`) và luôn đặt `HARNESS2_HOME` để plugin & Experience Library trỏ đúng chỗ bất kể thư mục làm việc. Bạn cũng có thể chạy `harness2 install` để tự cấu hình 9 IDE chỉ bằng 1 lệnh.
+Thay `/duong-dan/toi/harness2` (trên Windows là `C:\\duong-dan\\toi\\harness2.exe`) và luôn đặt `HARNESS2_HOME` để plugin & Experience Library trỏ đúng chỗ bất kể thư mục làm việc. Bạn cũng có thể chạy `harness2 install` để tự cấu hình 9 IDE chỉ bằng 1 lệnh (hỗ trợ `--http URL`, `--token-env VARNAME`, `--with-hooks`, `--profile NAME`, `--scope user|project`, `--dry-run`, `--uninstall`).
+
+```bash
+# Tự gắn stdio MCP kèm hook reflexion trực tiếp
+harness2 install --with-hooks
+
+# Hoặc trỏ các client về HTTP server dùng chung với Bearer token từ biến môi trường
+harness2 install --http http://127.0.0.1:8787 --token-env HARNESS2_MCP_TOKEN
+
+# Kiểm tra binary, kho kinh nghiệm, 9 config IDE, plugin và embedding
+harness2 doctor --fix
+```
 
 ### 1. Cursor (`~/.cursor/mcp.json` hoặc `.cursor/mcp.json`)
 
@@ -79,10 +90,10 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\duong-dan\toi\harness2\.harness2" -
 
 ---
 
-## Streamable HTTP Transport
+## Streamable HTTP Transport, Web Dashboard & SSE Watcher
 
 ```bash
-# Lắng nghe trên loopback (chế độ an toàn mặc định cho client cục bộ)
+# Lắng nghe trên loopback (chế độ an toàn mặc định + mở Web Dashboard tại /ui/)
 ./harness2 mcp --http 127.0.0.1:8787
 
 # Chế độ chỉ đọc & giới hạn đồng thời
@@ -93,18 +104,39 @@ HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
   ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
 ```
 
-- **Endpoint:** `/mcp` (`POST` JSON-RPC, `GET` luồng SSE, `DELETE` hủy phiên) và `/healthz`.
+- **Endpoint:**
+  - `/mcp` (`POST` JSON-RPC, `GET` luồng SSE, `DELETE` hủy phiên)
+  - `/healthz`
+  - `/ui/` (`/` và `/ui` chuyển hướng `302` sang `/ui/`): workbench nhúng không CDN (`//go:embed ui/*`, giao diện Sáng/Tối, modal Bearer token chỉ lưu `sessionStorage`).
+- **5 tab Web Dashboard:**
+  - **Search & Score Inspector:** phân rã trực quan `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` + ngăn chi tiết & gửi phản hồi (`/` để focus ô tìm kiếm).
+  - **Memory Graph:** đồ thị SVG tương tác (kéo, zoom, lọc; nét liền `link`, nét đứt `supersedes`, tối đa 500 nút).
+  - **Consolidate:** dry-run dọn dẹp kho & xác nhận apply nội tuyến (không xóa cứng).
+  - **IDE Audit:** đồng hồ token luôn nạp cho 5 IDE & bảng kết quả lọc theo mức độ trên workspace của server.
+  - **Plugins:** bảng giám sát sức khỏe runtime (giá trị `config` bị che `<redacted>`).
+- **9 JSON API route (`/api/*`):**
+  - `GET /api/overview` — phiên bản, chế độ, thống kê kho, số plugin khỏe, phiên SSE và trạng thái watcher
+  - `GET /api/search` — tìm kiếm lai kèm chi tiết điểm (tôn trọng `--read-only` khi ghi cache vector)
+  - `GET /api/record` — lấy chi tiết một bản ghi theo `id` (tùy chọn `domain`)
+  - `GET /api/graph` — đồ thị quan hệ tất định (giới hạn 500 nút)
+  - `GET /api/consolidate` — dry-run kiểm tra hygiene kho
+  - `POST /api/consolidate/apply` — thực thi hợp nhất (chặn khi `--read-only`; phát `notifications/resources/list_changed` nếu có thay đổi)
+  - `POST /api/feedback` — ghi nhận `helpful` / `stale` (chặn khi `--read-only`)
+  - `GET /api/audit` — kiểm toán đa IDE cố định theo workspace root của server (bỏ qua tham số `path` từ client)
+  - `GET /api/plugins` — danh sách manifest đã che `<redacted>` kèm sức khỏe giám sát
+- **SSE Watcher thời gian thực (`mcp_watcher.go`):** theo dõi dấu vân tay kho (`root` mtime, `INDEX.md`, các thư mục domain và `records.json`; mặc định `1s`) và phát `notifications/resources/list_changed` tới mọi phiên SSE đang mở khi có chỉnh sửa từ bên ngoài.
 - **Bảo vệ bảo mật:**
-  - Kiểm tra CSRF chặt chẽ qua `Host`, `Origin` và `Content-Type` trên loopback.
+  - Kiểm tra CSRF chặt chẽ qua `Host`, đơn trị `Origin` loopback và `Content-Type`.
+  - CSP nghiêm ngặt trên `/ui/` (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, thao tác DOM/SVG 100% chống XSS (không dùng `innerHTML`/`localStorage`).
   - Xác thực Bearer constant-time bằng SHA-256 (`--auth-token TOKEN` hoặc `HARNESS2_MCP_TOKEN`).
   - Xác thực header `MCP-Protocol-Version`.
   - Quản lý phiên `Mcp-Session-Id`: tối đa **256** phiên, hết hạn nhàn rỗi sau **30 phút**.
-  - Giới hạn kích thước request **4 MiB**.
+  - Giới hạn request body: **4 MiB** trên `/mcp`, **1 MiB** trên `/api/*`.
   - **Chặn mở remote:** từ chối bind địa chỉ ngoài loopback nếu thiếu `--allow-remote` hoặc token. Server chạy HTTP thuần — hãy **đặt sau reverse proxy kết thúc TLS** (Caddy, nginx…) trước khi expose ra mạng ngoài.
 
 ---
 
-## Danh sách 22 Tool tích hợp sẵn (+ Proxy plugin động)
+## Danh sách 24 Tool tích hợp sẵn (+ Proxy plugin động)
 
 ### Experience Library (Cognitive Retrieval v2)
 
@@ -120,6 +152,8 @@ Kết hợp **BM25F + trigram ký tự nén + stemmer tiếng Anh bảo thủ + 
 | `harness2_exp_feedback` | `id`, `outcome` (`helpful\|stale\|recalled`) | `domain`, `note` | Bản ghi đã cập nhật ACT-R (tự hạ confidence nếu `stale` lặp lại) |
 | `harness2_exp_merge` | `from_domain`, `to_domain` | — | `{from, to, moved, merged, skipped}` |
 | `harness2_exp_consolidate` | — | `apply` (mặc định `false` = dry-run), `project`, `domain`, `min_similarity` (`0.1..1.0`), `max_lesson_runes` (`100..8192`), `stale_threshold` (`1..100`) | Cụm trùng lặp (SimHash + Jaccard), project phân mảnh, bài học quá dài, ứng viên cũ, số lượng gộp/lưu trữ (không xóa cứng) |
+| `harness2_exp_graph` | — | `format` (`json\|mermaid\|dot`, mặc định `json`), `domain`, `project`, `include_superseded`, `max_nodes` (`1..1000`, mặc định `200`) | Công cụ chỉ đọc: `GraphData` (`nodes`, `edges`, `domains`, `total_records`) cho `json`, hoặc `{format, nodes, edges, diagram}` cho `mermaid`/`dot` |
+| `harness2_exp_distill_git` | — | `rev` (mặc định `HEAD`), `repo_dir` (kiểm tra theo thư mục gốc cho phép), `domain`, `project` | Công cụ chỉ đọc đã lọc secret: `GitDistillDraft` gồm `suggested_*`, `record` và `secrets_scrubbed` |
 | `harness2_exp_capture_failure` | `error_output` | `command`, `domain`, `project`, `budget_chars` (`256..200000`, mặc định `4000`) | Công cụ chỉ đọc: lọc secret/đường dẫn tạm/số dòng → `{extracted_query, matched_lessons, is_repeat_failure, suggested_cue, distill_hint}` |
 | `harness2_exp_stats` | — | — | Tổng số bản ghi, phân bố confidence, project, hits, helpful & stale |
 
@@ -152,8 +186,9 @@ Kết hợp **BM25F + trigram ký tự nén + stemmer tiếng Anh bảo thủ + 
 - **Resources (`resources/list`, `resources/read`):** `harness2://experience/index` (`text/markdown`), `harness2://experience/stats` (`application/json`), `harness2://plugins` (`application/json`, đã che `config`) và `harness2://experience/<domain>` động (template `harness2://experience/{domain}`).
 - **Gợi ý tự động (`completion/complete`):** Gợi ý theo tiền tố cho `domain` và `project` trên prompt và `harness2://experience/{domain}` (tối đa 100 giá trị kèm `hasMore`).
 - **Logging (`logging/setLevel`):** Các mức RFC 5424 (`debug` đến `emergency`) phát qua `notifications/message`.
-- **Notifications:** `notifications/progress`, `notifications/resources/list_changed`, `notifications/tools/list_changed` và `notifications/cancelled`.
-- **Cờ vận hành:** `--read-only` (chặn tool ghi và bỏ qua ghi cache vector), `--max-concurrency N` (`1..128`, mặc định `16`).
+- **Notifications:** `notifications/progress`, `notifications/resources/list_changed` (bao gồm thông báo từ SSE watcher thời gian thực), `notifications/tools/list_changed` và `notifications/cancelled`.
+- **Structured output & annotations:** Có đủ `annotations` trên cả 24 tool tích hợp sẵn; `outputSchema` và `structuredContent` song song với `content` từ `2025-06-18` trở lên.
+- **Cờ vận hành:** `--read-only` (chặn tool ghi, API ghi và bỏ qua ghi cache vector), `--max-concurrency N` (`1..128`, mặc định `16`).
 
 ---
 

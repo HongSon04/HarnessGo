@@ -2,15 +2,26 @@
   <a href="vi/MCP.md">Tiếng Việt</a> · <strong>English</strong> · <a href="zh-CN/MCP.md">中文</a>
 </p>
 
-# Harness² MCP Server (Universal — Stdio & Streamable HTTP)
+# Harness² MCP Server (Universal — Stdio, Streamable HTTP & Web Dashboard)
 
-`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` is a zero-dependency **MCP `2025-11-25`** server (`protocolVersion` negotiation: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) supporting **stdio** (newline-delimited JSON-RPC 2.0) and **Streamable HTTP** (`/mcp` + `/healthz`). It works with **every IDE and AI client that speaks MCP**, not just Antigravity.
+`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` is a zero-dependency **MCP `2025-11-25`** server (`protocolVersion` negotiation: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) supporting **stdio** (newline-delimited JSON-RPC 2.0) and **Streamable HTTP** (`/mcp`, `/healthz`, embedded Web Dashboard `/ui/`, `/api/*`, and real-time SSE watcher). It works with **every IDE and AI client that speaks MCP**, not just Antigravity.
 
 ---
 
 ## IDE & Client Setup
 
-Replace `/path/to/harness2` (or `C:\\path\\to\\harness2.exe` on Windows) and set `HARNESS2_HOME` so plugins and the Experience Library stay consistent regardless of the client's working directory. Or run `harness2 install` to auto-configure 9 detected IDEs in one step.
+Replace `/path/to/harness2` (or `C:\\path\\to\\harness2.exe` on Windows) and set `HARNESS2_HOME` so plugins and the Experience Library stay consistent regardless of the client's working directory. Or run `harness2 install` to auto-configure 9 detected IDEs in one step (supports `--http URL`, `--token-env VARNAME`, `--with-hooks`, `--profile NAME`, `--scope user|project`, `--dry-run`, and `--uninstall`).
+
+```bash
+# Auto-wire stdio MCP + live reflexion hooks
+harness2 install --with-hooks
+
+# Or wire clients to a shared local HTTP server with Bearer token from env
+harness2 install --http http://127.0.0.1:8787 --token-env HARNESS2_MCP_TOKEN
+
+# Verify binary, store health, 9 IDE configs, plugins, and embeddings
+harness2 doctor --fix
+```
 
 ### 1. Cursor (`~/.cursor/mcp.json` or `.cursor/mcp.json`)
 
@@ -99,10 +110,10 @@ Merge `docs/dsh-harness2.cordis.yml` into `~/.dsh/profiles/desktop/cordis.patch.
 
 ---
 
-## Streamable HTTP Transport
+## Streamable HTTP Transport, Web Dashboard & SSE Watcher
 
 ```bash
-# Loopback bind (default safe mode for local shared MCP clients)
+# Loopback bind (default safe mode for local shared MCP clients + /ui/ dashboard)
 ./harness2 mcp --http 127.0.0.1:8787
 
 # Optional read-only & concurrency tuning
@@ -113,18 +124,39 @@ HARNESS2_MCP_TOKEN="replace-with-strong-token" \
   ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
 ```
 
-- **Endpoints:** `/mcp` (`POST` JSON-RPC, `GET` SSE stream, `DELETE` session teardown) and `/healthz`.
+- **Endpoints:**
+  - `/mcp` (`POST` JSON-RPC, `GET` SSE stream, `DELETE` session teardown)
+  - `/healthz`
+  - `/ui/` (`/` and `/ui` return `302` redirects to `/ui/`): embedded zero-CDN workbench (`//go:embed ui/*`, Light/Dark theme, Bearer token modal in `sessionStorage` only).
+- **5 Dashboard Tabs:**
+  - **Search & Score Inspector:** visual `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` score breakdown + detail/feedback drawer (`/` focuses search).
+  - **Memory Graph:** interactive SVG with pan, zoom, and filters (solid `link`, dashed `supersedes`, capped at 500 nodes).
+  - **Consolidate:** hygiene dry-run & inline-confirm apply (never hard-deletes).
+  - **IDE Audit:** 5-IDE always-on token gauge & filterable findings table (strictly scoped to server workspace root).
+  - **Plugins:** runtime supervision health table (`config` values redacted as `<redacted>`).
+- **JSON API Routes (`/api/*`):**
+  - `GET /api/overview` — version, mode, store totals, plugin health counts, active SSE sessions, watcher status
+  - `GET /api/search` — hybrid search with score details (`SkipVectorWrite` respected in `--read-only`)
+  - `GET /api/record` — fetch single record by `id` (optional `domain`)
+  - `GET /api/graph` — deterministic relationship graph (capped at 500 nodes)
+  - `GET /api/consolidate` — consolidation hygiene dry-run
+  - `POST /api/consolidate/apply` — apply consolidation (blocked in `--read-only`; broadcasts `notifications/resources/list_changed` on change)
+  - `POST /api/feedback` — record `helpful` / `stale` feedback (blocked in `--read-only`)
+  - `GET /api/audit` — multi-IDE audit strictly scoped to server workspace root (ignores caller `path` params)
+  - `GET /api/plugins` — redacted manifests & runtime supervision health
+- **Real-Time SSE Watcher (`mcp_watcher.go`):** polls the experience store fingerprint (`root` mtime, `INDEX.md` mtime/size, sorted domain directories + `records.json` mtime/size; default `1s`) and broadcasts `notifications/resources/list_changed` to open SSE sessions when external edits occur.
 - **Security controls:**
-  - Strict `Host`, `Origin`, and `Content-Type` CSRF checks on loopback requests.
+  - Strict `Host`, single-value loopback `Origin`, and `Content-Type` CSRF checks.
+  - Strict CSP on `/ui/` (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, 100% XSS-safe DOM/SVG APIs (zero `innerHTML`/`localStorage`).
   - SHA-256 constant-time Bearer authentication (`--auth-token TOKEN` or `HARNESS2_MCP_TOKEN`).
   - `MCP-Protocol-Version` header validation against negotiated versions.
   - `Mcp-Session-Id` lifecycle: max **256** concurrent sessions, **30-minute** idle TTL.
-  - **4 MiB** request body cap (`413` on oversized payloads).
+  - Body caps: **4 MiB** on `/mcp`, **1 MiB** on `/api/*` (`413` on oversized payloads).
   - **Remote-bind guard:** refuses non-loopback addresses without `--allow-remote` and a non-empty auth token. The built-in listener serves plain HTTP, so **terminate TLS at a reverse proxy** (Caddy, nginx, etc.) before exposing it beyond loopback.
 
 ---
 
-## Tool Reference (22 Built-in + Dynamic Plugins)
+## Tool Reference (24 Built-in + Dynamic Plugins)
 
 ### Experience Library (Cognitive Retrieval v2)
 
@@ -140,6 +172,8 @@ Search combines **BM25F + packed character trigrams + conservative English stemm
 | `harness2_exp_feedback` | `id`, `outcome` (`helpful\|stale\|recalled`) | `domain`, `note` | Updated record with ACT-R counters (repeated `stale` auto-demotes confidence) |
 | `harness2_exp_merge` | `from_domain`, `to_domain` | — | `{from, to, moved, merged, skipped}` |
 | `harness2_exp_consolidate` | — | `apply` (default `false` = dry-run), `project`, `domain`, `min_similarity` (`0.1..1.0`), `max_lesson_runes` (`100..8192`), `stale_threshold` (`1..100`) | Duplicate clusters (SimHash + Jaccard), fragmented projects, oversized lessons, stale candidates, merge/archive counts (never hard-deletes) |
+| `harness2_exp_graph` | — | `format` (`json\|mermaid\|dot`, default `json`), `domain`, `project`, `include_superseded`, `max_nodes` (`1..1000`, default `200`) | Read-only `GraphData` (`nodes`, `edges`, `domains`, `total_records`) for `json`, or `{format, nodes, edges, diagram}` for `mermaid`/`dot` |
+| `harness2_exp_distill_git` | — | `rev` (default `HEAD`), `repo_dir` (validated against allowed roots), `domain`, `project` | Read-only secret-scrubbed `GitDistillDraft` incl. `suggested_*`, `record`, and `secrets_scrubbed` |
 | `harness2_exp_capture_failure` | `error_output` | `command`, `domain`, `project`, `budget_chars` (`256..200000`, default `4000`) | Read-only scrub of secrets/temp paths/line numbers → `{extracted_query, matched_lessons, is_repeat_failure, suggested_cue, distill_hint}` |
 | `harness2_exp_stats` | — | — | Store totals, confidence breakdown, projects, hits, helpful & stale counts |
 
@@ -179,9 +213,9 @@ Search combines **BM25F + packed character trigrams + conservative English stemm
 - **Resources (`resources/list`, `resources/read`):** `harness2://experience/index` (`text/markdown`), `harness2://experience/stats` (`application/json`), `harness2://plugins` (`application/json`, `config` redacted), and dynamic `harness2://experience/<domain>` (`text/markdown`, template `harness2://experience/{domain}`).
 - **Completions (`completion/complete`):** Prefix completions for `domain` and `project` on prompts and `harness2://experience/{domain}` (capped at 100 values with `hasMore`).
 - **Logging (`logging/setLevel`):** RFC 5424 levels (`debug` through `emergency`) emitting `notifications/message`.
-- **Notifications:** `notifications/progress`, `notifications/resources/list_changed`, `notifications/tools/list_changed`, and `notifications/cancelled`.
-- **Structured outputs & annotations:** Tool `annotations` on all 22 built-in tools; `outputSchema` and `structuredContent` alongside `content` for `2025-06-18`+.
-- **Operational flags:** `--read-only` (blocks mutating tools and skips vector-cache writes), `--max-concurrency N` (`1..128`, default `16`).
+- **Notifications:** `notifications/progress`, `notifications/resources/list_changed` (including real-time SSE watcher broadcasts), `notifications/tools/list_changed`, and `notifications/cancelled`.
+- **Structured outputs & annotations:** Tool `annotations` on all 24 built-in tools; `outputSchema` and `structuredContent` alongside `content` for `2025-06-18`+.
+- **Operational flags:** `--read-only` (blocks mutating tools, API writes, and vector-cache writes), `--max-concurrency N` (`1..128`, default `16`).
 
 ---
 
@@ -190,4 +224,4 @@ Search combines **BM25F + packed character trigrams + conservative English stemm
 - **Strict stdout purity (stdio):** `os.Stdout` is redirected to `os.Stderr` once for the entire process lifetime; only mutex-serialized NDJSON JSON-RPC frames ever touch stdout.
 - **Concurrent requests & cancellation:** `ping`, `tools/list`, `resources/list`, and `prompts/list` remain instant during active tool calls; `notifications/cancelled` cancels matching request contexts.
 - **JSON-RPC 2.0 error codes:** `-32700` (parse error, `id: null`), `-32600` (invalid envelope), `-32601` (unknown method), `-32602` (invalid params / unknown tool / wrong argument type — never silently defaults `max_tasks` or `k`). Notifications (`notifications/*` or omitted `id`) receive zero bytes.
-- **License & Source:** Apache-2.0, native Go port of Google LLC's **Harness²** ([arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)). See [PLUGINS.md](PLUGINS.md) for the supervised plugin host.
+- **License & Source:** Apache-2.0, native Go port of Google LLC's **Harness²** ([arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)). See [PLUGINS.md](PLUGINS.md) for the supervised plugin host and reflexion hooks.

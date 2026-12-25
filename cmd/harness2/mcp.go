@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"harness2/internal/config"
 	"harness2/internal/demo"
@@ -33,6 +36,9 @@ type mcpConfig struct {
 	profileName    string
 	maxConcurrency int
 	readOnly       bool
+	httpAddr       string
+	authToken      string
+	allowRemote    bool
 }
 
 func defaultMCPConfig() mcpConfig {
@@ -41,13 +47,38 @@ func defaultMCPConfig() mcpConfig {
 	}
 }
 
-// cmdMCP runs a stdio MCP server (JSON-RPC 2.0, newline-delimited) exposing the
-// operator surface and dynamically hosted external plugin tools.
+// cmdMCP runs a stdio or Streamable HTTP MCP server (JSON-RPC 2.0) exposing
+// the operator surface and dynamically hosted external plugin tools.
 func cmdMCP(args []string) int {
 	cfg, err := parseMCPConfig(args)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
+	}
+
+	if cfg.httpAddr != "" {
+		if err := validateMCPHTTPConfig(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		reg := plugin.NewRegistry()
+		defer reg.Close()
+		registerBuiltins(reg)
+
+		prof, err := plugin.LoadProfile(cfg.profileName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if _, err := reg.LoadProfileLazy(prof); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: loading profile %q plugins: %v\n", prof.Name, err)
+		}
+		plugin.SetDefaultBus(reg.Bus())
+		defer plugin.SetDefaultBus(nil)
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return serveMCPHTTP(ctx, reg, cfg, os.Stderr)
 	}
 
 	// Capture real stdout once and permanently redirect os.Stdout to os.Stderr
@@ -118,9 +149,38 @@ func parseMCPConfig(args []string) (mcpConfig, error) {
 			cfg.maxConcurrency = n
 		case arg == "--read-only":
 			cfg.readOnly = true
+		case arg == "--http":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return cfg, fmt.Errorf("--http requires a host:port address")
+			}
+			cfg.httpAddr = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--http="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--http="))
+			if val == "" {
+				return cfg, fmt.Errorf("--http requires a host:port address")
+			}
+			cfg.httpAddr = val
+		case arg == "--auth-token":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return cfg, fmt.Errorf("--auth-token requires a non-empty token")
+			}
+			cfg.authToken = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--auth-token="):
+			val := strings.TrimPrefix(arg, "--auth-token=")
+			if val == "" {
+				return cfg, fmt.Errorf("--auth-token requires a non-empty token")
+			}
+			cfg.authToken = val
+		case arg == "--allow-remote":
+			cfg.allowRemote = true
 		default:
-			return cfg, fmt.Errorf("unknown flag or argument %q (usage: harness2 mcp [--profile NAME] [--max-concurrency N] [--read-only])", arg)
+			return cfg, fmt.Errorf("unknown flag or argument %q (usage: harness2 mcp [--profile NAME] [--max-concurrency N] [--read-only] [--http ADDR] [--auth-token TOKEN] [--allow-remote])", arg)
 		}
+	}
+	if cfg.authToken == "" {
+		cfg.authToken = strings.TrimSpace(os.Getenv("HARNESS2_MCP_TOKEN"))
 	}
 	return cfg, nil
 }
@@ -151,28 +211,140 @@ type inflightEntry struct {
 	cancel context.CancelFunc
 }
 
-type mcpServer struct {
-	reg               *plugin.Registry
-	errOut            io.Writer
-	profileName       string
-	readOnly          bool
-	sem               chan struct{}
-	negotiatedVersion atomic.Value
+type responseSink interface {
+	sendResponse(resp *mcpResponse)
+	sendNotification(method string, params any)
+}
 
+type stdioResponseSink struct {
 	writeMu sync.Mutex
 	out     *bufio.Writer
+	errOut  io.Writer
+}
 
-	wg         sync.WaitGroup
+func (w *stdioResponseSink) writeJSONLine(v any, label string) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		fmt.Fprintf(w.errOut, "error: marshaling MCP %s: %v\n", label, err)
+		return
+	}
+	w.writeMu.Lock()
+	defer w.writeMu.Unlock()
+	if _, err := w.out.Write(data); err != nil {
+		fmt.Fprintf(w.errOut, "error: writing MCP %s: %v\n", label, err)
+		return
+	}
+	if err := w.out.WriteByte('\n'); err != nil {
+		fmt.Fprintf(w.errOut, "error: writing MCP newline: %v\n", err)
+		return
+	}
+	if err := w.out.Flush(); err != nil {
+		fmt.Fprintf(w.errOut, "error: flushing MCP %s: %v\n", label, err)
+	}
+}
+
+func (w *stdioResponseSink) sendResponse(resp *mcpResponse) {
+	if resp == nil {
+		return
+	}
+	w.writeJSONLine(resp, "response")
+}
+
+func (w *stdioResponseSink) sendNotification(method string, params any) {
+	if strings.TrimSpace(method) == "" {
+		return
+	}
+	w.writeJSONLine(&mcpNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	}, "notification")
+}
+
+type dispatchOutcome int
+
+const (
+	dispatchResponded dispatchOutcome = iota
+	dispatchNotification
+	dispatchParseError
+	dispatchInvalidReq
+)
+
+type mcpServer struct {
+	reg         *plugin.Registry
+	errOut      io.Writer
+	profileName string
+	readOnly    bool
+	sem         chan struct{}
+	wg          sync.WaitGroup
+}
+
+func newMCPServer(reg *plugin.Registry, errOut io.Writer, cfg mcpConfig) *mcpServer {
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	maxConc := cfg.maxConcurrency
+	if maxConc < minMCPMaxConcurrency || maxConc > maxMCPMaxConcurrencyLimit {
+		maxConc = defaultMCPMaxConcurrency
+	}
+	return &mcpServer{
+		reg:         reg,
+		errOut:      errOut,
+		profileName: cfg.profileName,
+		readOnly:    cfg.readOnly,
+		sem:         make(chan struct{}, maxConc),
+	}
+}
+
+type mcpSession struct {
+	srv               *mcpServer
+	defaultSink       responseSink
+	negotiatedVersion atomic.Value
+	minLogLevel       atomic.Int32
+
 	inflightMu sync.Mutex
 	nextGen    atomic.Uint64
 	inflight   map[string]inflightEntry
 }
 
-func (s *mcpServer) protocolVersion() string {
-	if v, ok := s.negotiatedVersion.Load().(string); ok && v != "" {
+func (s *mcpServer) newSession(defaultSink responseSink) *mcpSession {
+	sess := &mcpSession{
+		srv:         s,
+		defaultSink: defaultSink,
+		inflight:    map[string]inflightEntry{},
+	}
+	sess.negotiatedVersion.Store(defaultMCPVersion)
+	sess.minLogLevel.Store(mcpLogLevelDisabled)
+	return sess
+}
+
+func (sess *mcpSession) protocolVersion() string {
+	if v, ok := sess.negotiatedVersion.Load().(string); ok && v != "" {
 		return v
 	}
 	return defaultMCPVersion
+}
+
+func (sess *mcpSession) emitLog(sink responseSink, level string, data any) {
+	minLvl := sess.minLogLevel.Load()
+	if minLvl < 0 {
+		return
+	}
+	lvl, ok := mcpLogLevels[level]
+	if !ok || lvl < minLvl {
+		return
+	}
+	if sink == nil {
+		sink = sess.defaultSink
+	}
+	if sink == nil {
+		return
+	}
+	sink.sendNotification("notifications/message", map[string]any{
+		"level":  level,
+		"logger": "harness2",
+		"data":   data,
+	})
 }
 
 func supportsStructuredContent(ver string) bool {
@@ -199,20 +371,12 @@ func serveMCPWithConfig(in io.Reader, out io.Writer, errOut io.Writer, reg *plug
 	if errOut == nil {
 		errOut = io.Discard
 	}
-	maxConc := cfg.maxConcurrency
-	if maxConc < minMCPMaxConcurrency || maxConc > maxMCPMaxConcurrencyLimit {
-		maxConc = defaultMCPMaxConcurrency
+	srv := newMCPServer(reg, errOut, cfg)
+	sink := &stdioResponseSink{
+		out:    bufio.NewWriter(out),
+		errOut: errOut,
 	}
-	srv := &mcpServer{
-		reg:         reg,
-		errOut:      errOut,
-		profileName: cfg.profileName,
-		readOnly:    cfg.readOnly,
-		sem:         make(chan struct{}, maxConc),
-		out:         bufio.NewWriter(out),
-		inflight:    map[string]inflightEntry{},
-	}
-	srv.negotiatedVersion.Store(defaultMCPVersion)
+	sess := srv.newSession(sink)
 
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024)
@@ -223,7 +387,7 @@ func serveMCPWithConfig(in io.Reader, out io.Writer, errOut io.Writer, reg *plug
 		if len(line) == 0 {
 			continue
 		}
-		srv.handleLine(line)
+		sess.dispatchLine(context.Background(), line, sink)
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintf(srv.errOut, "error: reading MCP stdin: %v\n", err)
@@ -240,50 +404,11 @@ type mcpNotification struct {
 	Params  any    `json:"params,omitempty"`
 }
 
-func (s *mcpServer) writeJSONLine(v any, label string) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		fmt.Fprintf(s.errOut, "error: marshaling MCP %s: %v\n", label, err)
-		return
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if _, err := s.out.Write(data); err != nil {
-		fmt.Fprintf(s.errOut, "error: writing MCP %s: %v\n", label, err)
-		return
-	}
-	if err := s.out.WriteByte('\n'); err != nil {
-		fmt.Fprintf(s.errOut, "error: writing MCP newline: %v\n", err)
-		return
-	}
-	if err := s.out.Flush(); err != nil {
-		fmt.Fprintf(s.errOut, "error: flushing MCP %s: %v\n", label, err)
-	}
-}
-
-func (s *mcpServer) writeResponse(resp *mcpResponse) {
-	if resp == nil {
-		return
-	}
-	s.writeJSONLine(resp, "response")
-}
-
-func (s *mcpServer) writeNotification(method string, params any) {
-	if strings.TrimSpace(method) == "" {
-		return
-	}
-	s.writeJSONLine(&mcpNotification{
-		JSONRPC: "2.0",
-		Method:  method,
-		Params:  params,
-	}, "notification")
-}
-
-func (s *mcpServer) writeError(id json.RawMessage, code int, msg string) {
+func sendMCPError(sink responseSink, id json.RawMessage, code int, msg string) {
 	if len(bytes.TrimSpace(id)) == 0 {
 		id = json.RawMessage("null")
 	}
-	s.writeResponse(&mcpResponse{
+	sink.sendResponse(&mcpResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Error: map[string]any{
@@ -293,14 +418,18 @@ func (s *mcpServer) writeError(id json.RawMessage, code int, msg string) {
 	})
 }
 
-func (s *mcpServer) handleLine(line []byte) {
-	if !json.Valid(line) {
-		s.writeError(json.RawMessage("null"), -32700, "parse error: invalid JSON")
-		return
+func (sess *mcpSession) dispatchLine(parentCtx context.Context, line []byte, sink responseSink) dispatchOutcome {
+	line = bytes.TrimSpace(line)
+	if sink == nil {
+		sink = sess.defaultSink
 	}
-	if line[0] != '{' {
-		s.writeError(json.RawMessage("null"), -32600, "invalid request: expected JSON object")
-		return
+	if !json.Valid(line) {
+		sendMCPError(sink, json.RawMessage("null"), -32700, "parse error: invalid JSON")
+		return dispatchParseError
+	}
+	if len(line) == 0 || line[0] != '{' {
+		sendMCPError(sink, json.RawMessage("null"), -32600, "invalid request: expected JSON object")
+		return dispatchInvalidReq
 	}
 
 	var req struct {
@@ -310,86 +439,106 @@ func (s *mcpServer) handleLine(line []byte) {
 		Params  json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(line, &req); err != nil {
-		s.writeError(json.RawMessage("null"), -32600, "invalid request: "+err.Error())
-		return
+		sendMCPError(sink, json.RawMessage("null"), -32600, "invalid request: "+err.Error())
+		return dispatchInvalidReq
 	}
 
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
-		s.writeError(req.ID, -32600, "invalid request: jsonrpc must be \"2.0\" and method must be non-empty")
-		return
+		sendMCPError(sink, req.ID, -32600, "invalid request: jsonrpc must be \"2.0\" and method must be non-empty")
+		return dispatchInvalidReq
 	}
 
 	if isNotification(req.ID, req.Method) {
 		if req.Method == "notifications/cancelled" {
-			s.handleCancel(req.Params)
+			sess.handleCancel(req.Params)
 		}
-		return
+		return dispatchNotification
 	}
 
 	switch req.Method {
 	case "initialize":
 		ver := negotiateMCPVersion(req.Params)
-		s.negotiatedVersion.Store(ver)
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+		sess.negotiatedVersion.Store(ver)
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
 			"protocolVersion": ver,
 			"capabilities": map[string]any{
-				"tools":     map[string]any{"listChanged": true},
-				"prompts":   map[string]any{"listChanged": false},
-				"resources": map[string]any{"listChanged": false},
+				"tools":       map[string]any{"listChanged": true},
+				"prompts":     map[string]any{"listChanged": false},
+				"resources":   map[string]any{"listChanged": true},
+				"completions": map[string]any{},
+				"logging":     map[string]any{},
 			},
 			"serverInfo":   map[string]any{"name": "harness2", "version": version},
-			"instructions": "harness2: recursive agent harnessing (21 built-in tools, MCP 2025-11-25). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search with stem/synonym/graph spreading, compact: true, budget_chars, supersedes, auto_link, feedback/merge/consolidate): harness2_exp_search, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_consolidate, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
+			"instructions": "harness2: recursive agent harnessing (22 built-in tools, MCP 2025-11-25, Streamable HTTP). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search with stem/synonym/graph spreading, compact: true, budget_chars, supersedes, auto_link, feedback/merge/consolidate, failure capture): harness2_exp_search, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_consolidate, harness2_exp_capture_failure, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP primitives: completion/complete, logging/setLevel, notifications/progress, notifications/resources/list_changed, notifications/tools/list_changed. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
 		}})
 
 	case "tools/list":
-		s.writeResponse(&mcpResponse{
+		sink.sendResponse(&mcpResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.listAllTools()},
+			Result:  map[string]any{"tools": sess.srv.listAllTools()},
 		})
 
 	case "tools/call":
-		s.handleToolCall(req.ID, req.Params)
+		sess.handleToolCall(parentCtx, req.ID, req.Params, sink)
 
 	case "ping":
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 
 	case "resources/list":
 		res, errCode, errMsg := mcpResourcesList()
 		if errCode != 0 {
-			s.writeError(req.ID, errCode, errMsg)
-			return
+			sendMCPError(sink, req.ID, errCode, errMsg)
+			return dispatchResponded
 		}
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 
 	case "resources/templates/list":
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resourceTemplates": mcpResourceTemplatesList()}})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resourceTemplates": mcpResourceTemplatesList()}})
 
 	case "resources/read":
-		res, errCode, errMsg := mcpResourcesRead(s.reg, req.Params)
+		res, errCode, errMsg := mcpResourcesRead(sess.srv.reg, req.Params)
 		if errCode != 0 {
-			s.writeError(req.ID, errCode, errMsg)
-			return
+			sendMCPError(sink, req.ID, errCode, errMsg)
+			return dispatchResponded
 		}
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 
 	case "prompts/list":
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": mcpPromptsList()}})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": mcpPromptsList()}})
 
 	case "prompts/get":
 		res, errCode, errMsg := mcpPromptsGet(req.Params)
 		if errCode != 0 {
-			s.writeError(req.ID, errCode, errMsg)
-			return
+			sendMCPError(sink, req.ID, errCode, errMsg)
+			return dispatchResponded
 		}
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+
+	case "completion/complete":
+		res, errCode, errMsg := mcpCompletionComplete(req.Params)
+		if errCode != 0 {
+			sendMCPError(sink, req.ID, errCode, errMsg)
+			return dispatchResponded
+		}
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+
+	case "logging/setLevel":
+		lvl, errCode, errMsg := parseMCPLogLevel(req.Params)
+		if errCode != 0 {
+			sendMCPError(sink, req.ID, errCode, errMsg)
+			return dispatchResponded
+		}
+		sess.minLogLevel.Store(lvl)
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 
 	default:
-		s.writeError(req.ID, -32601, "method not found: "+req.Method)
+		sendMCPError(sink, req.ID, -32601, "method not found: "+req.Method)
 	}
+	return dispatchResponded
 }
 
-func (s *mcpServer) handleCancel(params json.RawMessage) {
+func (sess *mcpSession) handleCancel(params json.RawMessage) {
 	trimmed := bytes.TrimSpace(params)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return
@@ -404,53 +553,94 @@ func (s *mcpServer) handleCancel(params json.RawMessage) {
 	if !ok {
 		return
 	}
-	s.inflightMu.Lock()
-	entry, found := s.inflight[key]
-	s.inflightMu.Unlock()
+	sess.inflightMu.Lock()
+	entry, found := sess.inflight[key]
+	sess.inflightMu.Unlock()
 	if found && entry.cancel != nil {
 		entry.cancel()
 	}
 }
 
-func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
+func parseProgressToken(meta json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(meta)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	var m struct {
+		ProgressToken json.RawMessage `json:"progressToken"`
+	}
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return nil, false
+	}
+	tok := bytes.TrimSpace(m.ProgressToken)
+	if len(tok) == 0 || bytes.Equal(tok, []byte("null")) {
+		return nil, false
+	}
+	if tok[0] == '"' {
+		var s string
+		if err := json.Unmarshal(tok, &s); err == nil {
+			return append(json.RawMessage(nil), tok...), true
+		}
+		return nil, false
+	}
+	// Accept exact integer JSON tokens without losing formatting/precision.
+	raw := string(tok)
+	start := 0
+	if raw[0] == '-' {
+		if len(raw) == 1 {
+			return nil, false
+		}
+		start = 1
+	}
+	for i := start; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return nil, false
+		}
+	}
+	return append(json.RawMessage(nil), tok...), true
+}
+
+func (sess *mcpSession) handleToolCall(parentCtx context.Context, id json.RawMessage, params json.RawMessage, sink responseSink) {
+	s := sess.srv
 	trimmed := bytes.TrimSpace(params)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		s.writeError(id, -32602, "invalid params: expected object with name")
+		sendMCPError(sink, id, -32602, "invalid params: expected object with name")
 		return
 	}
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		Meta      json.RawMessage `json:"_meta"`
 	}
 	if err := json.Unmarshal(trimmed, &p); err != nil {
-		s.writeError(id, -32602, "invalid params: "+err.Error())
+		sendMCPError(sink, id, -32602, "invalid params: "+err.Error())
 		return
 	}
 	if strings.TrimSpace(p.Name) == "" {
-		s.writeError(id, -32602, "invalid params: missing tool name")
+		sendMCPError(sink, id, -32602, "invalid params: missing tool name")
 		return
 	}
 	callArgs := map[string]any{}
 	argBytes := bytes.TrimSpace(p.Arguments)
 	if len(argBytes) > 0 && !bytes.Equal(argBytes, []byte("null")) {
 		if argBytes[0] != '{' {
-			s.writeError(id, -32602, "invalid params: arguments must be an object")
+			sendMCPError(sink, id, -32602, "invalid params: arguments must be an object")
 			return
 		}
 		if err := json.Unmarshal(argBytes, &callArgs); err != nil {
-			s.writeError(id, -32602, "invalid params: malformed arguments: "+err.Error())
+			sendMCPError(sink, id, -32602, "invalid params: malformed arguments: "+err.Error())
 			return
 		}
 	}
 
 	if s.readOnly {
 		if isMutatingTool(p.Name) {
-			s.writeError(id, -32602, "tool disabled in --read-only mode")
+			sendMCPError(sink, id, -32602, "tool disabled in --read-only mode")
 			return
 		}
 		if p.Name == "harness2_exp_consolidate" {
 			if apply, err := mcpBool(callArgs, "apply"); err == nil && apply {
-				s.writeError(id, -32602, "tool disabled in --read-only mode")
+				sendMCPError(sink, id, -32602, "tool disabled in --read-only mode")
 				return
 			}
 		}
@@ -464,63 +654,96 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 	if strings.HasPrefix(p.Name, "plugin__") {
 		parts := strings.SplitN(p.Name, "__", 3)
 		if len(parts) != 3 || parts[1] == "" || parts[2] == "" {
-			s.writeError(id, -32602, "unknown tool: "+p.Name)
+			sendMCPError(sink, id, -32602, "unknown tool: "+p.Name)
 			return
 		}
 		if s.reg == nil {
-			s.writeError(id, -32602, "unknown tool: "+p.Name)
+			sendMCPError(sink, id, -32602, "unknown tool: "+p.Name)
 			return
 		}
 		m, ok := s.reg.Get(parts[1])
 		if !ok || m.Entry == "" {
-			s.writeError(id, -32602, "unknown tool: "+p.Name)
+			sendMCPError(sink, id, -32602, "unknown tool: "+p.Name)
 			return
 		}
 		isPluginTool = true
 		pluginName = parts[1]
 		pluginTool = parts[2]
 	} else if !isStaticTool(p.Name) && !isExtraTool(p.Name) {
-		s.writeError(id, -32602, "unknown tool: "+p.Name)
+		sendMCPError(sink, id, -32602, "unknown tool: "+p.Name)
 		return
 	}
 
 	select {
 	case s.sem <- struct{}{}:
 	default:
-		s.writeError(id, -32000, "server busy: max concurrency reached")
+		sendMCPError(sink, id, -32000, "server busy: max concurrency reached")
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
 	key, track := normalizeRequestID(id)
 	var gen uint64
 	if track {
-		gen = s.nextGen.Add(1)
-		s.inflightMu.Lock()
-		s.inflight[key] = inflightEntry{gen: gen, cancel: cancel}
-		s.inflightMu.Unlock()
+		gen = sess.nextGen.Add(1)
+		sess.inflightMu.Lock()
+		sess.inflight[key] = inflightEntry{gen: gen, cancel: cancel}
+		sess.inflightMu.Unlock()
 	}
 
-	protoVer := s.protocolVersion()
+	progressToken, hasProgress := parseProgressToken(p.Meta)
+	var reportProgress func(progress, total float64, message string)
+	if hasProgress {
+		reportProgress = func(progress, total float64, message string) {
+			params := map[string]any{
+				"progressToken": progressToken,
+				"progress":      progress,
+			}
+			if total > 0 {
+				params["total"] = total
+			}
+			if message != "" {
+				params["message"] = message
+			}
+			sink.sendNotification("notifications/progress", params)
+		}
+	}
+
+	protoVer := sess.protocolVersion()
 	extraEnv := mcpExtraEnv{
 		profileName: s.profileName,
 		notifyToolsChange: func() {
-			s.writeNotification("notifications/tools/list_changed", nil)
+			sink.sendNotification("notifications/tools/list_changed", nil)
+		},
+		notifyResourcesChange: func() {
+			sink.sendNotification("notifications/resources/list_changed", nil)
+		},
+		reportProgress: reportProgress,
+		emitLog: func(level string, data any) {
+			sess.emitLog(sink, level, data)
 		},
 	}
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer func() {
+			if f, ok := sink.(interface{ finish() }); ok {
+				f.finish()
+			}
+		}()
 		defer func() { <-s.sem }()
 		defer cancel()
 		if track {
 			defer func() {
-				s.inflightMu.Lock()
-				if cur, ok := s.inflight[key]; ok && cur.gen == gen {
-					delete(s.inflight, key)
+				sess.inflightMu.Lock()
+				if cur, ok := sess.inflight[key]; ok && cur.gen == gen {
+					delete(sess.inflight, key)
 				}
-				s.inflightMu.Unlock()
+				sess.inflightMu.Unlock()
 			}()
 		}
 
@@ -534,15 +757,17 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 			var handled bool
 			text, handled, err = mcpCallExtraSafe(ctx, s.reg, extraEnv, p.Name, callArgs)
 			if !handled {
-				text, err = callToolSafe(ctx, p.Name, callArgs)
+				text, err = callToolSafeWithProgress(ctx, p.Name, callArgs, reportProgress, extraEnv.emitLog)
 			}
 		}
 
 		if ctx.Err() != nil {
+			sess.emitLog(sink, "debug", fmt.Sprintf("tool %s cancelled", p.Name))
 			return
 		}
 		if err != nil {
-			s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+			sess.emitLog(sink, "error", fmt.Sprintf("tool %s failed: %v", p.Name, err))
+			sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
 				"content": []map[string]any{{"type": "text", "text": "error: " + err.Error()}},
 				"isError": true,
 			}})
@@ -556,8 +781,21 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 				result["structuredContent"] = obj
 			}
 		}
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: id, Result: result})
+		sink.sendResponse(&mcpResponse{JSONRPC: "2.0", ID: id, Result: result})
 	}()
+}
+
+func listDomainNames() ([]string, bool) {
+	domains, err := expStore().ListDomains()
+	if err != nil {
+		return nil, false
+	}
+	names := make([]string, 0, len(domains))
+	for _, d := range domains {
+		names = append(names, strings.ToLower(strings.TrimSpace(d.Domain)))
+	}
+	slices.Sort(names)
+	return names, true
 }
 
 func (s *mcpServer) listAllTools() []map[string]any {
@@ -664,12 +902,22 @@ type mcpResponse struct {
 // callToolSafe and mcpCallExtraSafe keep one failing tool from taking the
 // whole MCP session down.
 func callToolSafe(ctx context.Context, name string, args map[string]any) (text string, err error) {
+	return callToolSafeWithProgress(ctx, name, args, nil, nil)
+}
+
+func callToolSafeWithProgress(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	reportProgress func(progress, total float64, message string),
+	emitLog func(level string, data any),
+) (text string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("tool %s panicked: %v", name, r)
 		}
 	}()
-	return callTool(ctx, name, args)
+	return callToolWithProgress(ctx, name, args, reportProgress, emitLog)
 }
 
 func mcpCallExtraSafe(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, name string, args map[string]any) (text string, handled bool, err error) {
@@ -809,6 +1057,16 @@ func evalExistingSymlinks(p string) (string, error) {
 }
 
 func callTool(ctx context.Context, name string, args map[string]any) (string, error) {
+	return callToolWithProgress(ctx, name, args, nil, nil)
+}
+
+func callToolWithProgress(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	reportProgress func(progress, total float64, message string),
+	emitLog func(level string, data any),
+) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -854,12 +1112,21 @@ func callTool(ctx context.Context, name string, args map[string]any) (string, er
 		if err != nil {
 			return "", err
 		}
+		if reportProgress != nil {
+			reportProgress(0, 2, "starting local demo")
+		}
+		if emitLog != nil {
+			emitLog("info", fmt.Sprintf("starting local demo (k=%d, mode=%s)", k, mode))
+		}
 		adapter, err := demo.New(root)
 		if err != nil {
 			return "", err
 		}
 		prop := demo.NewProposer(adapter.Spec().Channels["proposer"])
 		libRoot := filepath.Join(root, "library", fmt.Sprintf("k%d", k))
+		if reportProgress != nil {
+			reportProgress(1, 2, "running accounting domain")
+		}
 		result := schedule.RunDomain("accounting", adapter.Tasks("all"), k, adapter, prop, adapter.Spec().RunsRoot, libRoot, modes, nil, "", nil, "finals")
 		result["execution_count"] = adapter.ExecutionCount
 		result["editor_calls"] = len(prop.Calls)
@@ -870,6 +1137,12 @@ func callTool(ctx context.Context, name string, args map[string]any) (string, er
 		report := filepath.Join(root, "demo.json")
 		if err := os.WriteFile(report, append(data, '\n'), 0o644); err != nil {
 			return "", fmt.Errorf("writing demo report %s: %w", report, err)
+		}
+		if reportProgress != nil {
+			reportProgress(2, 2, "demo complete")
+		}
+		if emitLog != nil {
+			emitLog("info", fmt.Sprintf("local demo complete (k=%d, mode=%s)", k, mode))
 		}
 		if failed, _ := result["failed"].(int); failed > 0 {
 			return "", fmt.Errorf("local demo: %d task(s) failed; see %s", failed, report)

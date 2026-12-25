@@ -7,9 +7,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"harness2/internal/benchmarks/jobbench"
 	"harness2/internal/benchmarks/lab"
@@ -199,8 +202,34 @@ func marshalMCPJSON(v any) (string, bool, error) {
 }
 
 type mcpExtraEnv struct {
-	profileName       string
-	notifyToolsChange func()
+	profileName           string
+	notifyToolsChange     func()
+	notifyResourcesChange func()
+	reportProgress        func(progress, total float64, message string)
+	emitLog               func(level string, data any)
+}
+
+func (e mcpExtraEnv) progress(progress, total float64, message string) {
+	if e.reportProgress != nil {
+		e.reportProgress(progress, total, message)
+	}
+}
+
+func (e mcpExtraEnv) log(level string, data any) {
+	if e.emitLog != nil {
+		e.emitLog(level, data)
+	}
+}
+
+func notifyIfDomainsChanged(before []string, beforeOK bool, env mcpExtraEnv) {
+	if !beforeOK || env.notifyResourcesChange == nil {
+		return
+	}
+	after, afterOK := listDomainNames()
+	if !afterOK || slices.Equal(before, after) {
+		return
+	}
+	env.notifyResourcesChange()
 }
 
 type mcpExpAddOutput struct {
@@ -208,6 +237,230 @@ type mcpExpAddOutput struct {
 	Upserted     bool               `json:"upserted"`
 	SimilarHints []exp.SimilarHint  `json:"similar_hints,omitempty"`
 	Conflicts    []exp.ConflictHint `json:"conflicts,omitempty"`
+}
+
+const (
+	captureFailureDefaultBudget = 4000
+	captureFailureMinBudget     = 256
+	captureFailureMaxBudget     = 200000
+	captureFailureMaxQueryLen   = 180
+	captureFailureMaxCueRunes   = 160
+	captureFailureRepeatScore   = 8.0
+	captureFailureOverlapScore  = 3.0
+)
+
+var (
+	failureSecretRes = []*regexp.Regexp{
+		regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`),
+		regexp.MustCompile(`sk-(?:proj|ant)-[A-Za-z0-9_-]{20,}`),
+		regexp.MustCompile(`sk_live_[A-Za-z0-9]{20,}`),
+		regexp.MustCompile(`sk-[A-Za-z0-9]{20,}`),
+		regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`),
+		regexp.MustCompile(`gh[opurs]_[A-Za-z0-9]{20,}`),
+		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
+		regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
+		regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`),
+		regexp.MustCompile(`glpat-[A-Za-z0-9_-]{20,}`),
+		regexp.MustCompile(`hf_[A-Za-z0-9]{20,}`),
+	}
+	failureBearerRe     = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/-]+=*`)
+	failureKVSecretRe   = regexp.MustCompile(`(?i)\b(api[_-]?key|token|secret|password|passwd|access[_-]?key)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{8,}["']?`)
+	failureWinTempRe    = regexp.MustCompile(`(?i)[a-z]:\\(?:users\\[^\\\s]+\\appdata\\local\\temp|windows\\temp)\\[^\s:"']+`)
+	failureUnixTempRe   = regexp.MustCompile(`(?:/private)?(?:/tmp|/var/folders|/var/tmp)/[^\s:"']+`)
+	failureFileLineRe   = regexp.MustCompile(`(\.(?:go|py|js|ts|tsx|jsx|rs|java|rb|c|cc|cpp|h|hpp|json|yaml|yml|toml|md)):\d+(?::\d+)?`)
+	failureLineNumRe    = regexp.MustCompile(`(?i)\bline\s+\d+(?:,?\s*(?:col|column)\s+\d+)?`)
+	failureHexAddrRe    = regexp.MustCompile(`\b0x[0-9a-fA-F]{6,}\b`)
+	failureWSRe         = regexp.MustCompile(`[ \t]+`)
+	failureTokenSplitRe = regexp.MustCompile(`[^A-Za-z0-9_./-]+`)
+	failureCodeTokenRe  = regexp.MustCompile(`^(?:E[A-Z]{3,}|ORA-\d+|CS\d{4}|TS\d{4}|SQLSTATE|[A-Z]{2,5}[-_]\d+|HTTP\d{3}|4\d{2}|5\d{2})$`)
+
+	failureSignalWords = map[string]bool{
+		"panic": true, "fatal": true, "error": true, "exception": true, "traceback": true,
+		"undefined": true, "cannot": true, "failed": true, "failure": true, "timeout": true,
+		"timed": true, "denied": true, "deadlock": true, "nil": true, "pointer": true,
+		"segmentation": true, "overflow": true, "bom": true, "permission": true,
+		"refused": true, "mismatch": true, "invalid": true, "missing": true, "locked": true,
+		"corrupted": true, "broken": true, "unmarshal": true, "syntax": true, "parse": true,
+		"status": true, "exit": true, "reset": true, "eof": true, "conflict": true,
+		"duplicate": true, "unauthorized": true, "forbidden": true, "notfound": true,
+		"frontmatter": true, "utf8": true, "utf-8": true, "stdout": true, "stderr": true,
+	}
+	failureStopwords = map[string]bool{
+		"the": true, "and": true, "for": true, "with": true, "from": true, "that": true,
+		"this": true, "when": true, "into": true, "not": true, "are": true, "was": true,
+		"were": true, "has": true, "have": true, "had": true, "can": true, "use": true,
+		"using": true, "how": true, "why": true, "what": true, "where": true, "which": true,
+		"but": true, "its": true, "our": true, "your": true, "their": true, "they": true,
+		"them": true, "then": true, "than": true, "there": true, "here": true, "about": true,
+		"also": true, "only": true, "just": true, "very": true, "some": true, "such": true,
+		"more": true, "most": true, "other": true, "over": true, "under": true, "again": true,
+		"run": true, "running": true, "line": true, "file": true, "tmp": true, "redacted": true,
+		"at": true, "in": true, "on": true, "to": true, "of": true, "by": true, "as": true,
+		"or": true, "it": true, "be": true, "an": true, "if": true, "no": true, "is": true,
+	}
+)
+
+func scrubFailureText(s string) string {
+	out := s
+	for _, re := range failureSecretRes {
+		out = re.ReplaceAllString(out, "[REDACTED]")
+	}
+	out = failureBearerRe.ReplaceAllString(out, "${1}[REDACTED]")
+	out = failureKVSecretRe.ReplaceAllString(out, "${1}=[REDACTED]")
+	out = failureWinTempRe.ReplaceAllString(out, "<tmp>")
+	out = failureUnixTempRe.ReplaceAllString(out, "<tmp>")
+	out = failureFileLineRe.ReplaceAllString(out, "$1")
+	out = failureLineNumRe.ReplaceAllString(out, "")
+	out = failureHexAddrRe.ReplaceAllString(out, "")
+	return out
+}
+
+func collapseSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = failureWSRe.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+func truncateFailureRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return strings.TrimSpace(string(r[:maxRunes]))
+}
+
+func extractFailureTokens(scrubbedCmd, scrubbedErr string) ([]string, string) {
+	combined := scrubbedCmd + "\n" + scrubbedErr
+	type scoredTok struct {
+		tok   string
+		score int
+		pos   int
+	}
+	seen := map[string]int{}
+	var toks []scoredTok
+
+	for pos, raw := range failureTokenSplitRe.Split(combined, -1) {
+		tok := strings.Trim(raw, "-./_")
+		if len(tok) < 2 {
+			continue
+		}
+		lower := strings.ToLower(tok)
+		if failureStopwords[lower] || lower == "tmp" || lower == "redacted" {
+			continue
+		}
+		allDigits := true
+		for i := 0; i < len(tok); i++ {
+			if tok[i] < '0' || tok[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			continue
+		}
+		score := 1
+		if failureCodeTokenRe.MatchString(tok) {
+			score = 5
+		} else if failureSignalWords[lower] {
+			score = 4
+		} else if strings.ContainsAny(tok, "_.") || (strings.ToLower(tok) != tok && strings.ToUpper(tok) != tok) {
+			score = 3
+		} else if len(tok) >= 5 {
+			score = 2
+		}
+		if idx, exists := seen[lower]; exists {
+			if score > toks[idx].score {
+				toks[idx].score = score
+			}
+			continue
+		}
+		seen[lower] = len(toks)
+		toks = append(toks, scoredTok{tok: lower, score: score, pos: pos})
+	}
+
+	slices.SortStableFunc(toks, func(a, b scoredTok) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return a.pos - b.pos
+	})
+
+	const maxTokens = 12
+	var selected []string
+	curLen := 0
+	for _, t := range toks {
+		if len(selected) >= maxTokens {
+			break
+		}
+		add := len(t.tok)
+		if len(selected) > 0 {
+			add++
+		}
+		if curLen+add > captureFailureMaxQueryLen {
+			continue
+		}
+		selected = append(selected, t.tok)
+		curLen += add
+	}
+	query := strings.Join(selected, " ")
+	if query == "" {
+		for _, line := range strings.Split(scrubbedErr, "\n") {
+			cl := collapseSingleLine(line)
+			if cl != "" {
+				query = truncateFailureRunes(cl, 120)
+				break
+			}
+		}
+	}
+	return selected, query
+}
+
+func buildSuggestedCue(scrubbedCmd, scrubbedErr string) string {
+	cmdLine := collapseSingleLine(scrubbedCmd)
+	errLine := ""
+	for _, line := range strings.Split(scrubbedErr, "\n") {
+		cl := collapseSingleLine(line)
+		if cl == "" {
+			continue
+		}
+		lower := strings.ToLower(cl)
+		if errLine == "" {
+			errLine = cl
+		}
+		if strings.Contains(lower, "error") || strings.Contains(lower, "panic") ||
+			strings.Contains(lower, "fatal") || strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "exception") {
+			errLine = cl
+			break
+		}
+	}
+	var cue string
+	switch {
+	case cmdLine != "" && errLine != "":
+		cue = cmdLine + ": " + errLine
+	case errLine != "":
+		cue = errLine
+	default:
+		cue = cmdLine
+	}
+	cue = strings.ReplaceAll(cue, "<tmp>", "tmp")
+	return truncateFailureRunes(collapseSingleLine(cue), captureFailureMaxCueRunes)
+}
+
+func countQueryOverlap(queryTokens []string, rec exp.ExperienceRecord) int {
+	if len(queryTokens) == 0 {
+		return 0
+	}
+	hay := strings.ToLower(rec.Cue + " " + rec.Lesson + " " + strings.Join(rec.Tags, " "))
+	hits := 0
+	for _, tok := range queryTokens {
+		if len(tok) >= 3 && strings.Contains(hay, tok) {
+			hits++
+		}
+	}
+	return hits
 }
 
 func isExtraTool(name string) bool {
@@ -228,6 +481,7 @@ func isExtraTool(name string) bool {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_capture_failure",
 		"harness2_exp_forget",
 		"harness2_audit_harness":
 		return true
@@ -319,11 +573,13 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		env.progress(0, 3, "scheduling task stream")
 		byDomain, err := schedule.TaskStream(adapter, split, nil, nil, nil, maxTasks)
 		if err != nil {
 			return "", true, err
 		}
 		if dryRun {
+			env.progress(3, 3, "dry run complete")
 			out, err := json.MarshalIndent(map[string]any{
 				"dry_run": true,
 				"stream":  byDomain,
@@ -364,10 +620,14 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		env.progress(1, 3, "running adaptation sweep")
+		env.log("info", fmt.Sprintf("starting sweep %s", ns))
 		rep, err := schedule.RunSweep(k, adapter, prop, runsRoot, libRoot, split, modes, nil, "", 1, nil, nil, "finals", maxTasks, nil)
 		if err != nil {
 			return "", true, err
 		}
+		env.progress(3, 3, "adaptation sweep complete")
+		env.log("info", fmt.Sprintf("completed sweep %s", ns))
 		out, err := json.MarshalIndent(rep, "", "  ")
 		if err != nil {
 			return "", true, err
@@ -410,10 +670,13 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			return "", true, err
 		}
 		nsDir := filepath.Join(runsRootFor(adapter), summaryNamespace(adapter, k, nil))
+		env.progress(0, 2, "collecting selections")
 		sels := collectSelections(nsDir, modes)
 		if len(sels) == 0 {
 			return "", true, fmt.Errorf("no selections under %s", nsDir)
 		}
+		env.progress(1, 2, fmt.Sprintf("judging %d selection(s)", len(sels)))
+		env.log("info", fmt.Sprintf("judging %d selection(s) in %s", len(sels), nsDir))
 		rows := judge.JudgeSelections(adapter, sels, 8)
 		outPath := filepath.Join(nsDir, "judged.json")
 		merged := mergeRows(loadRows(outPath), rows)
@@ -426,6 +689,8 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 				graded++
 			}
 		}
+		env.progress(2, 2, "judging complete")
+		env.log("info", fmt.Sprintf("judging complete: %d graded, %d ungraded", graded, len(merged)-graded))
 		out, err := json.MarshalIndent(map[string]any{
 			"rows": len(merged), "graded": graded, "ungraded": len(merged) - graded, "path": outPath,
 		}, "", "  ")
@@ -580,9 +845,19 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		if res.Added == nil {
+			res.Added = []string{}
+		}
+		if res.Removed == nil {
+			res.Removed = []string{}
+		}
+		if res.Kept == nil {
+			res.Kept = []string{}
+		}
 		if (len(res.Added) > 0 || len(res.Removed) > 0) && env.notifyToolsChange != nil {
 			env.notifyToolsChange()
 		}
+		env.log("info", fmt.Sprintf("plugin reload: added=%d removed=%d kept=%d", len(res.Added), len(res.Removed), len(res.Kept)))
 		return marshalMCPJSON(res)
 
 	case "harness2_exp_search":
@@ -746,6 +1021,7 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		beforeDomains, beforeOK := listDomainNames()
 		res, err := expStore().AddWithOptions(exp.ExperienceRecord{
 			ID:         id,
 			Domain:     domain,
@@ -765,6 +1041,7 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		notifyIfDomainsChanged(beforeDomains, beforeOK, env)
 		return marshalMCPJSON(mcpExpAddOutput{
 			ExperienceRecord: res.Record,
 			Upserted:         res.Upserted,
@@ -847,6 +1124,12 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		if stats.ByConfidence == nil {
+			stats.ByConfidence = map[string]int{}
+		}
+		if stats.Domains == nil {
+			stats.Domains = []exp.DomainSummary{}
+		}
 		return marshalMCPJSON(stats)
 
 	case "harness2_exp_feedback":
@@ -881,10 +1164,12 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		beforeDomains, beforeOK := listDomainNames()
 		rep, err := expStore().MergeDomain(fromDomain, toDomain)
 		if err != nil {
 			return "", true, err
 		}
+		notifyIfDomainsChanged(beforeDomains, beforeOK, env)
 		return marshalMCPJSON(rep)
 
 	case "harness2_exp_consolidate":
@@ -912,6 +1197,16 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		var (
+			beforeDomains []string
+			beforeOK      bool
+		)
+		if apply {
+			beforeDomains, beforeOK = listDomainNames()
+		}
+		env.progress(0, 2, "scanning experience store")
+		env.log("info", fmt.Sprintf("consolidate start (apply=%v, domain=%q)", apply, domain))
+		env.progress(1, 2, "analyzing duplicate and stale records")
 		rep, err := expStore().Consolidate(exp.ConsolidateOptions{
 			DryRun:         !apply,
 			Project:        project,
@@ -923,7 +1218,87 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		if apply {
+			notifyIfDomainsChanged(beforeDomains, beforeOK, env)
+		}
+		env.progress(2, 2, "consolidation complete")
+		env.log("info", fmt.Sprintf("consolidate complete: scanned=%d merged=%d archived=%d", rep.ScannedRecords, rep.MergedCount, rep.ArchivedCount))
 		return marshalMCPJSON(rep)
+
+	case "harness2_exp_capture_failure":
+		command, err := mcpStr(args, "command", "")
+		if err != nil {
+			return "", true, err
+		}
+		errorOutput, err := mcpStr(args, "error_output", "")
+		if err != nil {
+			return "", true, err
+		}
+		if strings.TrimSpace(errorOutput) == "" {
+			return "", true, fmt.Errorf("error_output is required")
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		budgetChars, err := mcpIntStrict(args, "budget_chars", captureFailureDefaultBudget, captureFailureMinBudget, captureFailureMaxBudget)
+		if err != nil {
+			return "", true, err
+		}
+		scrubbedCmd := scrubFailureText(command)
+		scrubbedErr := scrubFailureText(errorOutput)
+		queryTokens, extractedQuery := extractFailureTokens(scrubbedCmd, scrubbedErr)
+		suggestedCue := buildSuggestedCue(scrubbedCmd, scrubbedErr)
+
+		results, err := expStore().SearchWithOptions(exp.SearchOptions{
+			Query:       extractedQuery,
+			Domain:      domain,
+			Project:     project,
+			Compact:     true,
+			BudgetChars: budgetChars,
+			Limit:       5,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		compact := exp.ToCompact(results)
+		if compact == nil {
+			compact = []exp.CompactSearchResult{}
+		}
+		isRepeat := false
+		if len(results) > 0 {
+			top := results[0]
+			if top.Score >= captureFailureRepeatScore {
+				isRepeat = true
+			} else if top.Score >= captureFailureOverlapScore && countQueryOverlap(queryTokens, top.Record) >= 2 {
+				isRepeat = true
+			}
+		}
+		var distillHint string
+		if isRepeat {
+			top := results[0].Record
+			distillHint = fmt.Sprintf(
+				"Repeat failure matches %s/%s (%q). Call harness2_exp_get(domain=%q, id=%q) to inspect full evidence before retrying, and record harness2_exp_feedback when resolved.",
+				top.Domain, top.ID, top.Cue, top.Domain, top.ID,
+			)
+		} else {
+			distillHint = fmt.Sprintf(
+				"No high-confidence repeat failure matched. After verifying the root cause and fix, persist it via harness2_exp_add with cue=%q (never include secrets).",
+				suggestedCue,
+			)
+		}
+		env.log("info", fmt.Sprintf("capture_failure: query=%q matches=%d repeat=%v", extractedQuery, len(compact), isRepeat))
+		return marshalMCPJSON(map[string]any{
+			"extracted_query":   extractedQuery,
+			"matched_lessons":   compact,
+			"is_repeat_failure": isRepeat,
+			"suggested_cue":     suggestedCue,
+			"distill_hint":      distillHint,
+		})
 
 	case "harness2_exp_forget":
 		domain, err := mcpStr(args, "domain", "")
@@ -934,10 +1309,12 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		beforeDomains, beforeOK := listDomainNames()
 		removed, err := expStore().Forget(domain, id)
 		if err != nil {
 			return "", true, err
 		}
+		notifyIfDomainsChanged(beforeDomains, beforeOK, env)
 		return marshalMCPJSON(map[string]any{
 			"removed": removed,
 			"domain":  domain,
@@ -949,6 +1326,24 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		ideRaw, err := mcpStr(args, "ide", "auto")
+		if err != nil {
+			return "", true, err
+		}
+		format, err := mcpStr(args, "format", "json")
+		if err != nil {
+			return "", true, err
+		}
+		format = strings.ToLower(strings.TrimSpace(format))
+		if format != "json" && format != "sarif" {
+			return "", true, fmt.Errorf("format must be json or sarif, got %q", format)
+		}
+		var ides []string
+		for _, part := range strings.Split(ideRaw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				ides = append(ides, p)
+			}
+		}
 		var absPath string
 		if strings.TrimSpace(path) == "" {
 			absPath, err = defaultAuditPath()
@@ -958,7 +1353,15 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
-		return marshalMCPJSON(tree.AuditAntigravityHarness(absPath))
+		rep := tree.AuditHarness(absPath, tree.AuditOptions{IDEs: ides})
+		if format == "sarif" {
+			sarifBytes, err := tree.FormatSARIF(rep, version)
+			if err != nil {
+				return "", true, err
+			}
+			return string(sarifBytes), true, nil
+		}
+		return marshalMCPJSON(rep)
 	}
 	return "", false, nil
 }
@@ -1057,12 +1460,61 @@ func mcpToolsExtra() []map[string]any {
 			"description": "Inspect the active profile's plugin manifests and verify entry resolution without spawning subprocesses.",
 			"annotations": toolAnnotations("Doctor Plugins", true, false, true, false),
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"profile": map[string]any{"type": "string"},
+					"ok":      map[string]any{"type": "boolean"},
+					"entries": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name":   map[string]any{"type": "string"},
+								"kind":   map[string]any{"type": "string"},
+								"dir":    map[string]any{"type": "string"},
+								"entry":  map[string]any{"type": "string"},
+								"ok":     map[string]any{"type": "boolean"},
+								"issues": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							},
+						},
+					},
+					"health": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name":         map[string]any{"type": "string"},
+								"external":     map[string]any{"type": "boolean"},
+								"running":      map[string]any{"type": "boolean"},
+								"alive":        map[string]any{"type": "boolean"},
+								"restarts":     map[string]any{"type": "integer"},
+								"fail_count":   map[string]any{"type": "integer"},
+								"cached_tools": map[string]any{"type": "integer"},
+								"last_error":   map[string]any{"type": "string"},
+							},
+						},
+					},
+					"error": map[string]any{"type": "string"},
+				},
+				"required": []string{"profile", "ok", "entries"},
+			},
 		},
 		{
 			"name":        "harness2_plugin_reload",
 			"description": "Hot-reload external plugins for the active profile from disk and emit notifications/tools/list_changed when the tool set changes.",
 			"annotations": toolAnnotations("Reload Plugins", false, false, true, false),
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"added":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"removed": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"kept":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"errors":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []string{"added", "removed", "kept"},
+			},
 		},
 		{
 			"name":        "harness2_exp_search",
@@ -1085,6 +1537,18 @@ func mcpToolsExtra() []map[string]any {
 					"as_of":                 map[string]any{"type": "string", "description": "optional RFC3339 timestamp for bi-temporal visibility"},
 					"spread_hops":           map[string]any{"type": "integer", "minimum": -1, "maximum": 2, "description": "causal link spreading activation hops (-1 disables, 0 defaults to 1, 1 or 2)"},
 				},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"store_root": map[string]any{"type": "string"},
+					"compact":    map[string]any{"type": "boolean"},
+					"results": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "object", "additionalProperties": true},
+					},
+				},
+				"required": []string{"store_root", "results"},
 			},
 		},
 		{
@@ -1123,6 +1587,37 @@ func mcpToolsExtra() []map[string]any {
 				},
 				"required": []string{"domain", "cue", "lesson", "evidence"},
 			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":               map[string]any{"type": "string"},
+					"domain":           map[string]any{"type": "string"},
+					"project":          map[string]any{"type": "string"},
+					"task":             map[string]any{"type": "string"},
+					"cue":              map[string]any{"type": "string"},
+					"lesson":           map[string]any{"type": "string"},
+					"evidence":         map[string]any{"type": "string"},
+					"confidence":       map[string]any{"type": "string"},
+					"tags":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"links":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"edits":            map[string]any{"type": "string"},
+					"hits":             map[string]any{"type": "integer"},
+					"helpful_count":    map[string]any{"type": "integer"},
+					"stale_count":      map[string]any{"type": "integer"},
+					"last_recalled_at": map[string]any{"type": "string"},
+					"status":           map[string]any{"type": "string"},
+					"valid_from":       map[string]any{"type": "string"},
+					"valid_to":         map[string]any{"type": "string"},
+					"superseded_by":    map[string]any{"type": "string"},
+					"supersedes":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"created_at":       map[string]any{"type": "string"},
+					"updated_at":       map[string]any{"type": "string"},
+					"upserted":         map[string]any{"type": "boolean"},
+					"similar_hints":    map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+					"conflicts":        map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+				},
+				"required": []string{"id", "domain", "cue", "lesson", "evidence", "confidence", "created_at", "updated_at", "upserted"},
+			},
 		},
 		{
 			"name":        "harness2_exp_list",
@@ -1141,6 +1636,31 @@ func mcpToolsExtra() []map[string]any {
 			"description": "Return aggregate statistics across the Experience Library (domains, records, confidence counts, projects, and ACT-R telemetry).",
 			"annotations": toolAnnotations("Experience Library Stats", true, false, true, false),
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"domain_count":  map[string]any{"type": "integer"},
+					"total_records": map[string]any{"type": "integer"},
+					"by_confidence": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer"}},
+					"projects":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "integer"}},
+					"total_hits":    map[string]any{"type": "integer"},
+					"total_helpful": map[string]any{"type": "integer"},
+					"total_stale":   map[string]any{"type": "integer"},
+					"domains": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"domain":     map[string]any{"type": "string"},
+								"count":      map[string]any{"type": "integer"},
+								"updated_at": map[string]any{"type": "string"},
+								"top_cues":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							},
+						},
+					},
+				},
+				"required": []string{"domain_count", "total_records", "by_confidence", "total_hits", "total_helpful", "total_stale", "domains"},
+			},
 		},
 		{
 			"name":        "harness2_exp_feedback",
@@ -1185,6 +1705,51 @@ func mcpToolsExtra() []map[string]any {
 					"stale_threshold":  map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "minimum stale count to report (1..100)"},
 				},
 			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dry_run":             map[string]any{"type": "boolean"},
+					"scanned_records":     map[string]any{"type": "integer"},
+					"duplicate_clusters":  map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+					"fragmented_projects": map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+					"oversized_records":   map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+					"stale_candidates":    map[string]any{"type": "array", "items": map[string]any{"type": "object", "additionalProperties": true}},
+					"merged_count":        map[string]any{"type": "integer"},
+					"superseded_count":    map[string]any{"type": "integer"},
+					"archived_count":      map[string]any{"type": "integer"},
+				},
+				"required": []string{"dry_run", "scanned_records"},
+			},
+		},
+		{
+			"name":        "harness2_exp_capture_failure",
+			"description": "Read-only failure recall helper: scrubs secrets and ephemeral temp paths/line numbers from error output, extracts high-signal error tokens, checks the Experience Library for repeat failures, and returns a suggested cue and distill hint.",
+			"annotations": toolAnnotations("Capture Failure Recall", true, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command":      map[string]any{"type": "string", "description": "optional command that failed"},
+					"error_output": map[string]any{"type": "string", "description": "stderr/stdout error text to analyze (scrubbed before query and cue generation)"},
+					"domain":       map[string]any{"type": "string", "description": "optional domain filter"},
+					"project":      map[string]any{"type": "string", "description": "optional project filter"},
+					"budget_chars": map[string]any{"type": "integer", "minimum": 256, "maximum": 200000, "description": "hard character budget for matched lessons (default 4000)"},
+				},
+				"required": []string{"error_output"},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"extracted_query": map[string]any{"type": "string"},
+					"matched_lessons": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "object", "additionalProperties": true},
+					},
+					"is_repeat_failure": map[string]any{"type": "boolean"},
+					"suggested_cue":     map[string]any{"type": "string"},
+					"distill_hint":      map[string]any{"type": "string"},
+				},
+				"required": []string{"extracted_query", "matched_lessons", "is_repeat_failure", "suggested_cue", "distill_hint"},
+			},
 		},
 		{
 			"name":        "harness2_exp_forget",
@@ -1201,12 +1766,40 @@ func mcpToolsExtra() []map[string]any {
 		},
 		{
 			"name":        "harness2_audit_harness",
-			"description": "Audit an Antigravity plugin or workspace harness directory for manifest, MCP config, hook, skill, rule, BOM, and secret hygiene.",
+			"description": "Audit a multi-IDE plugin or workspace harness directory (Antigravity, Cursor, Claude Code, Windsurf, VS Code Copilot) for manifest, MCP config, hook, skill, rule, token budget, duplicate/conflicting directive, BOM, and secret hygiene. Supports json or sarif 2.1.0 output.",
 			"annotations": toolAnnotations("Audit Harness Directory", true, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "description": "optional directory path (defaults to workspace root or cwd)"},
+					"path":   map[string]any{"type": "string", "description": "optional directory path (defaults to workspace root or cwd)"},
+					"ide":    map[string]any{"type": "string", "description": "comma-separated target IDEs: auto, all, antigravity, cursor, claude-code, windsurf, copilot (default: auto)"},
+					"format": map[string]any{"type": "string", "enum": []string{"json", "sarif"}, "description": "output format: json (default) or sarif (SARIF 2.1.0)"},
+				},
+			},
+			"outputSchema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": true,
+				"properties": map[string]any{
+					"path":                       map[string]any{"type": "string"},
+					"ok":                         map[string]any{"type": "boolean"},
+					"errors":                     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"warnings":                   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"ides":                       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"estimated_always_on_tokens": map[string]any{"type": "integer"},
+					"findings":                   map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+					"stats": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"plugin_json":      map[string]any{"type": "boolean"},
+							"mcp_config":       map[string]any{"type": "boolean"},
+							"hooks_json":       map[string]any{"type": "boolean"},
+							"skill_count":      map[string]any{"type": "integer"},
+							"rule_count":       map[string]any{"type": "integer"},
+							"agent_count":      map[string]any{"type": "integer"},
+							"always_on_chars":  map[string]any{"type": "integer"},
+							"mcp_server_count": map[string]any{"type": "integer"},
+						},
+					},
 				},
 			},
 		},

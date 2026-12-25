@@ -962,11 +962,12 @@ func cmdAudit(args []string) int {
 		strict bool
 		fix    bool
 		format = "json"
+		ides   []string
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--help" || a == "-h" {
-			fmt.Fprintln(os.Stderr, "usage: harness2 audit [path] [--strict] [--fix] [--format json|text]")
+			fmt.Fprintln(os.Stderr, "usage: harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json|text|sarif]")
 			return 0
 		}
 		if a == "--strict" {
@@ -975,6 +976,19 @@ func cmdAudit(args []string) int {
 		}
 		if a == "--fix" {
 			fix = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--ide"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			for _, part := range strings.Split(val, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					ides = append(ides, p)
+				}
+			}
+			i = ni
 			continue
 		}
 		if val, ni, ok, err := nextFlagValue(args, i, "--format"); ok {
@@ -995,8 +1009,8 @@ func cmdAudit(args []string) int {
 		}
 		target = a
 	}
-	if format != "json" && format != "text" {
-		fmt.Fprintf(os.Stderr, "error: --format must be json or text, got %q\n", format)
+	if format != "json" && format != "text" && format != "sarif" {
+		fmt.Fprintf(os.Stderr, "error: --format must be json, text, or sarif, got %q\n", format)
 		return 1
 	}
 
@@ -1025,10 +1039,18 @@ func cmdAudit(args []string) int {
 		}
 	}
 
-	report := tree.AuditAntigravityHarness(absPath)
-	if format == "text" {
+	report := tree.AuditHarness(absPath, tree.AuditOptions{IDEs: ides})
+	switch format {
+	case "text":
 		printAuditText(report)
-	} else {
+	case "sarif":
+		data, sarifErr := tree.FormatSARIF(report, version)
+		if sarifErr != nil {
+			fmt.Fprintf(os.Stderr, "error: encoding SARIF: %v\n", sarifErr)
+			return 1
+		}
+		fmt.Print(string(data))
+	default:
 		if rc := printJSON(report); rc != 0 {
 			return rc
 		}
@@ -1044,8 +1066,15 @@ func printAuditText(r tree.AuditReport) {
 	if !r.OK {
 		status = "FAIL"
 	}
-	fmt.Printf("%s  %s  (skills=%d rules=%d agents=%d mcp_servers=%d)\n",
-		status, r.Path, r.Stats.SkillCount, r.Stats.RuleCount, r.Stats.AgentCount, r.Stats.MCPServerCount)
+	meta := fmt.Sprintf("skills=%d rules=%d agents=%d mcp_servers=%d",
+		r.Stats.SkillCount, r.Stats.RuleCount, r.Stats.AgentCount, r.Stats.MCPServerCount)
+	if len(r.IDEs) > 0 {
+		meta = "ides=" + strings.Join(r.IDEs, ",") + " " + meta
+	}
+	if r.EstimatedAlwaysOnTokens > 0 || r.Stats.AlwaysOnChars > 0 {
+		meta += fmt.Sprintf(" est_tokens=%d", r.EstimatedAlwaysOnTokens)
+	}
+	fmt.Printf("%s  %s  (%s)\n", status, r.Path, meta)
 	for _, e := range r.Errors {
 		fmt.Printf("  ERROR: %s\n", e)
 	}

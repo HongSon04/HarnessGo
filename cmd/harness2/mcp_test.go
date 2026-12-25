@@ -155,14 +155,8 @@ type testRPCResp struct {
 
 func runMCPLines(t *testing.T, reg *plugin.Registry, lines ...string) ([]testRPCResp, string, int) {
 	t.Helper()
-	var in bytes.Buffer
-	for _, l := range lines {
-		in.WriteString(l)
-		in.WriteByte('\n')
-	}
-	var out, errBuf bytes.Buffer
-	code := serveMCP(&in, &out, &errBuf, reg)
-	return parseAndVerifyStdout(t, out.String()), errBuf.String(), code
+	resps, _, stderr, code := runMCPLinesWithConfig(t, reg, defaultMCPConfig(), lines...)
+	return resps, stderr, code
 }
 
 func parseAndVerifyStdout(t *testing.T, stdout string) []testRPCResp {
@@ -768,6 +762,7 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_capture_failure",
 		"harness2_exp_forget",
 		"harness2_plugin_doctor",
 		"harness2_plugin_reload",
@@ -778,8 +773,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 			t.Errorf("tools/list missing %q", name)
 		}
 	}
-	if len(rawTools) != 21 {
-		t.Errorf("expected 21 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
+	if len(rawTools) != 22 {
+		t.Errorf("expected 22 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
 	}
 }
 
@@ -1207,12 +1202,18 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	if promptsCap == nil || promptsCap["listChanged"] != false {
 		t.Errorf("capabilities.prompts=%+v, want listChanged:false", promptsCap)
 	}
-	if resourcesCap == nil || resourcesCap["listChanged"] != false {
-		t.Errorf("capabilities.resources=%+v, want listChanged:false", resourcesCap)
+	if lc, _ := resourcesCap["listChanged"].(bool); !lc {
+		t.Errorf("capabilities.resources.listChanged=%v, want true", resourcesCap)
+	}
+	if _, ok := caps["completions"].(map[string]any); !ok {
+		t.Errorf("capabilities.completions missing: %+v", caps)
+	}
+	if _, ok := caps["logging"].(map[string]any); !ok {
+		t.Errorf("capabilities.logging missing: %+v", caps)
 	}
 	instr, _ := initRes["instructions"].(string)
 	for _, tok := range []string{
-		"21 built-in tools",
+		"22 built-in tools",
 		"BM25F",
 		"compact: true",
 		"budget_chars",
@@ -1223,10 +1224,15 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_capture_failure",
 		"harness2_plugin_doctor",
 		"harness2_plugin_reload",
 		"harness2_recall",
 		"harness2://experience/index",
+		"completion/complete",
+		"logging/setLevel",
+		"notifications/progress",
+		"Streamable HTTP",
 	} {
 		if !strings.Contains(instr, tok) {
 			t.Errorf("instructions missing %q: %q", tok, instr)
@@ -1234,8 +1240,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 
 	rawTools, _ := respByID(t, resps, "2").Result["tools"].([]any)
-	if len(rawTools) != 21 {
-		t.Fatalf("expected 21 built-in tools, got %d", len(rawTools))
+	if len(rawTools) != 22 {
+		t.Fatalf("expected 22 built-in tools, got %d", len(rawTools))
 	}
 	readOnlyByName := map[string]bool{}
 	for _, item := range rawTools {
@@ -1256,7 +1262,7 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		ro, _ := ann["readOnlyHint"].(bool)
 		readOnlyByName[name] = ro
 	}
-	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_get", "harness2_exp_stats", "harness2_plugin_doctor"} {
+	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_get", "harness2_exp_stats", "harness2_exp_capture_failure", "harness2_plugin_doctor"} {
 		if !readOnlyByName[roTool] {
 			t.Errorf("expected %q to have readOnlyHint=true", roTool)
 		}
@@ -1824,8 +1830,8 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 }
 
 func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
-	if version != "0.5.0" {
-		t.Fatalf("version = %q, want 0.5.0", version)
+	if version != "0.6.0" {
+		t.Fatalf("version = %q, want 0.6.0", version)
 	}
 	t.Setenv("HARNESS2_HOME", t.TempDir())
 	reg := newTestRegistry(t)
@@ -2235,6 +2241,421 @@ func TestCLIV05ExpAndPluginFlags(t *testing.T) {
 	} {
 		if rc := cmdPlugin(bad); rc == 0 {
 			t.Errorf("cmdPlugin(%v) expected non-zero exit", bad)
+		}
+	}
+}
+
+func TestMCPOutputSchemasOnCoreTools(t *testing.T) {
+	reg := newTestRegistry(t)
+	resps, _, code := runMCPLines(t, reg, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if code != 0 {
+		t.Fatalf("tools/list exit=%d", code)
+	}
+	rawTools, _ := respByID(t, resps, "1").Result["tools"].([]any)
+	byName := map[string]map[string]any{}
+	for _, item := range rawTools {
+		tm, _ := item.(map[string]any)
+		if name, ok := tm["name"].(string); ok {
+			byName[name] = tm
+		}
+	}
+	coreTools := []string{
+		"harness2_exp_search",
+		"harness2_exp_add",
+		"harness2_exp_stats",
+		"harness2_exp_consolidate",
+		"harness2_exp_capture_failure",
+		"harness2_audit_harness",
+		"harness2_plugin_doctor",
+		"harness2_plugin_reload",
+	}
+	for _, name := range coreTools {
+		tm, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing tool %q", name)
+		}
+		schema, ok := tm["outputSchema"].(map[string]any)
+		if !ok || schema == nil {
+			t.Fatalf("tool %q missing outputSchema", name)
+		}
+		if schema["type"] != "object" {
+			t.Errorf("tool %q outputSchema.type = %#v, want \"object\"", name, schema["type"])
+		}
+		props, ok := schema["properties"].(map[string]any)
+		if !ok || len(props) == 0 {
+			t.Errorf("tool %q outputSchema.properties empty or invalid: %#v", name, schema["properties"])
+		}
+		if reqs, ok := schema["required"].([]any); ok {
+			for _, r := range reqs {
+				rk, _ := r.(string)
+				if _, exists := props[rk]; !exists {
+					t.Errorf("tool %q outputSchema.required %q missing from properties", name, rk)
+				}
+			}
+		}
+	}
+}
+
+func TestMCPCompletionComplete(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+
+	// Seed domains and projects.
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"go-mcp","project":"AlphaApp","cue":"cue one","lesson":"lesson one","evidence":"ev one"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"go-http","project":"BetaApp","cue":"cue two","lesson":"lesson two","evidence":"ev two"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"plugins","project":"alpha-tools","cue":"cue three","lesson":"lesson three","evidence":"ev three"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("seed exit=%d", code)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if txt, isErr := toolResultText(t, respByID(t, resps, id)); isErr {
+			t.Fatalf("seed id=%s failed: %s", id, txt)
+		}
+	}
+
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"harness2_recall"},"argument":{"name":"domain","value":"GO"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"harness2_distill"},"argument":{"name":"project","value":"alpha"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"completion/complete","params":{"ref":{"type":"ref/resource","uri":"harness2://experience/{domain}"},"argument":{"name":"domain","value":"pl"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"harness2_evolve"},"argument":{"name":"project","value":"alpha"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"unknown_prompt"},"argument":{"name":"domain","value":""}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"completion/complete","params":{"ref":{"type":"ref/bogus","name":"x"},"argument":{"name":"domain","value":""}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"completion/complete","params":"bad"}`,
+		`{"jsonrpc":"2.0","id":8,"method":"completion/complete","params":{"ref":{"type":"ref/prompt"},"argument":{"name":"domain","value":""}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("completion exit=%d", code)
+	}
+
+	getValues := func(id string) ([]string, int, bool) {
+		t.Helper()
+		r := respByID(t, resps, id)
+		if r.Error != nil {
+			t.Fatalf("id=%s unexpected error: %+v", id, r.Error)
+		}
+		comp, _ := r.Result["completion"].(map[string]any)
+		rawVals, _ := comp["values"].([]any)
+		vals := make([]string, 0, len(rawVals))
+		for _, v := range rawVals {
+			if s, ok := v.(string); ok {
+				vals = append(vals, s)
+			}
+		}
+		total, _ := comp["total"].(float64)
+		hasMore, _ := comp["hasMore"].(bool)
+		return vals, int(total), hasMore
+	}
+
+	if vals, total, hasMore := getValues("1"); total != 2 || hasMore || len(vals) != 2 || vals[0] != "go-http" || vals[1] != "go-mcp" {
+		t.Errorf("prompt domain completion got vals=%v total=%d hasMore=%v", vals, total, hasMore)
+	}
+	if vals, total, hasMore := getValues("2"); total != 2 || hasMore || len(vals) != 2 || vals[0] != "AlphaApp" || vals[1] != "alpha-tools" {
+		t.Errorf("prompt project completion got vals=%v total=%d hasMore=%v", vals, total, hasMore)
+	}
+	if vals, total, hasMore := getValues("3"); total != 1 || hasMore || len(vals) != 1 || vals[0] != "plugins" {
+		t.Errorf("resource domain completion got vals=%v total=%d hasMore=%v", vals, total, hasMore)
+	}
+	if vals, total, _ := getValues("4"); total != 0 || len(vals) != 0 {
+		t.Errorf("evolve project completion expected empty, got %v", vals)
+	}
+	if vals, total, _ := getValues("5"); total != 0 || len(vals) != 0 {
+		t.Errorf("unknown prompt completion expected empty, got %v", vals)
+	}
+	for _, id := range []string{"6", "7", "8"} {
+		if r := respByID(t, resps, id); r.Error == nil || r.Error.Code != -32602 {
+			t.Errorf("id=%s expected -32602, got %+v", id, r)
+		}
+	}
+}
+
+func TestMCPLoggingSetLevelAndEmission(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+
+	// Before logging/setLevel: no notifications/message emitted.
+	_, notifs, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("baseline exit=%d", code)
+	}
+	for _, n := range notifs {
+		if n.Method == "notifications/message" {
+			t.Fatalf("unexpected unsolicited log notification before logging/setLevel: %+v", n)
+		}
+	}
+
+	// Invalid level returns -32602; setting "warning" suppresses "info"; setting "info" emits info messages.
+	resps, notifs, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"verbose"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"logging/setLevel","params":{"level":"info"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("setLevel exit=%d", code)
+	}
+	if r := respByID(t, resps, "1"); r.Error == nil || r.Error.Code != -32602 {
+		t.Errorf("invalid level expected -32602, got %+v", r)
+	}
+	if r := respByID(t, resps, "2"); r.Error == nil || r.Error.Code != -32602 {
+		t.Errorf("missing level expected -32602, got %+v", r)
+	}
+	if r := respByID(t, resps, "3"); r.Error != nil {
+		t.Fatalf("valid level failed: %+v", r.Error)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("unexpected notifs on setLevel: %+v", notifs)
+	}
+
+	// Use one live pipe session so logging/setLevel completes before tools/call starts.
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- serveMCPWithConfig(inR, outW, &errBuf, reg, cfg)
+		_ = outW.Close()
+	}()
+	sc := bufio.NewScanner(outR)
+	readLine := func() string {
+		t.Helper()
+		if !sc.Scan() {
+			t.Fatalf("unexpected EOF reading MCP output")
+		}
+		return sc.Text()
+	}
+
+	_, _ = fmt.Fprintln(inW, `{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"info"}}`)
+	_ = readLine() // setLevel ack
+	_, _ = fmt.Fprintln(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{}}}`)
+	_ = inW.Close()
+
+	var logMsgs []testRPCNotif
+	for sc.Scan() {
+		raw := strings.TrimSpace(sc.Text())
+		if raw == "" {
+			continue
+		}
+		var n testRPCNotif
+		if json.Unmarshal([]byte(raw), &n) == nil && n.Method == "notifications/message" {
+			logMsgs = append(logMsgs, n)
+		}
+	}
+	if rc := <-done; rc != 0 {
+		t.Fatalf("serveMCP exit=%d stderr=%s", rc, errBuf.String())
+	}
+	if len(logMsgs) == 0 {
+		t.Fatalf("expected notifications/message after logging/setLevel=info")
+	}
+	if logMsgs[0].Params["logger"] != "harness2" || logMsgs[0].Params["level"] != "info" {
+		t.Errorf("unexpected log notification payload: %+v", logMsgs[0])
+	}
+}
+
+func TestMCPProgressNotifications(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	outDir := filepath.Join(t.TempDir(), "demo-prog")
+	outJSON, _ := json.Marshal(outDir)
+
+	resps, notifs, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_demo","arguments":{"output":%s,"k":1,"mode":"parallel"},"_meta":{"progressToken":"demo-tok"}}}`, string(outJSON)),
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{},"_meta":{"progressToken":42}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d", code)
+	}
+	for _, id := range []string{"1", "2"} {
+		if txt, isErr := toolResultText(t, respByID(t, resps, id)); isErr {
+			t.Fatalf("tool id=%s failed: %s", id, txt)
+		}
+	}
+
+	var demoProgs, consProgs int
+	for _, n := range notifs {
+		if n.Method != "notifications/progress" {
+			continue
+		}
+		switch tok := n.Params["progressToken"].(type) {
+		case string:
+			if tok == "demo-tok" {
+				demoProgs++
+			}
+		case float64:
+			if tok == 42 {
+				consProgs++
+			}
+		}
+	}
+	if demoProgs < 2 {
+		t.Errorf("expected >=2 demo progress notifications for string token, got %d (%+v)", demoProgs, notifs)
+	}
+	if consProgs < 2 {
+		t.Errorf("expected >=2 consolidate progress notifications for int token 42, got %d (%+v)", consProgs, notifs)
+	}
+}
+
+func TestMCPResourcesListChangedNotifications(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+
+	// Add new domain -> emit notifications/resources/list_changed.
+	resps, notifs, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"ephemeral","cue":"temp cue","lesson":"temp lesson","evidence":"ok"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("add #1 exit=%d", code)
+	}
+	txt1, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("add #1 failed: %s", txt1)
+	}
+	var rec1 exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(txt1), &rec1); err != nil {
+		t.Fatalf("decode rec1: %v", err)
+	}
+	foundChanged := false
+	for _, n := range notifs {
+		if n.Method == "notifications/resources/list_changed" {
+			foundChanged = true
+		}
+	}
+	if !foundChanged {
+		t.Fatalf("expected notifications/resources/list_changed on new domain add, got %+v", notifs)
+	}
+
+	// Adding a second record in the same domain must NOT emit list_changed.
+	resps, notifs, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"ephemeral","cue":"temp cue 2","lesson":"temp lesson 2","evidence":"ok"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("add #2 exit=%d", code)
+	}
+	txt2, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("add #2 failed: %s", txt2)
+	}
+	var rec2 exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(txt2), &rec2); err != nil {
+		t.Fatalf("decode rec2: %v", err)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("expected 0 notifications adding to existing domain, got %+v", notifs)
+	}
+
+	// Forget rec1 (domain still has rec2) -> no notification.
+	_, notifs, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_forget","arguments":{"domain":"ephemeral","id":%q}}}`, rec1.ID),
+	)
+	if code != 0 || len(notifs) != 0 {
+		t.Fatalf("forget #1 code=%d expected 0 notifs, got %+v", code, notifs)
+	}
+
+	// Forget rec2 (removes last record / domain) -> emits notifications/resources/list_changed.
+	_, notifs, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_forget","arguments":{"domain":"ephemeral","id":%q}}}`, rec2.ID),
+	)
+	if code != 0 {
+		t.Fatalf("forget #2 exit=%d", code)
+	}
+	foundRemoved := false
+	for _, n := range notifs {
+		if n.Method == "notifications/resources/list_changed" {
+			foundRemoved = true
+		}
+	}
+	if !foundRemoved {
+		t.Fatalf("expected notifications/resources/list_changed on removing last record in domain, got %+v", notifs)
+	}
+}
+
+func TestMCPExpCaptureFailureScrubbingAndRecall(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+
+	// Seed a known lesson.
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"build","project":"harness2","cue":"go test EACCES permission denied locked binary","lesson":"Stop stale test binary process before rerunning go test","evidence":"verified locally","confidence":"high","tags":["windows","EACCES","go-test"]}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("seed exit=%d", code)
+	}
+	if txt, isErr := toolResultText(t, respByID(t, resps, "1")); isErr {
+		t.Fatalf("seed failed: %s", txt)
+	}
+
+	fakeStripe := "sk_live_" + strings.Repeat("9", 24)
+	fakeGH := "ghp_" + strings.Repeat("a", 24)
+	fakeAWS := "AKIA" + strings.Repeat("B", 16)
+	errLog := fmt.Sprintf(
+		"open C:\\Users\\dev\\AppData\\Local\\Temp\\run123\\out.exe: EACCES permission denied at main.go:42:9\nAuthorization: Bearer my-super-secret-jwt-value\ntoken=%s api_key=%s aws=%s\n/tmp/build-999/artifact.go:108",
+		fakeGH, fakeStripe, fakeAWS,
+	)
+	errLogJSON, _ := json.Marshal(errLog)
+
+	resps, _, code = runMCPLines(t, reg,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_capture_failure","arguments":{"command":"go test ./cmd/harness2","error_output":%s,"budget_chars":2000}}}`, string(errLogJSON)),
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_capture_failure","arguments":{"error_output":"totally unrelated xyzzyspoon error","budget_chars":256}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_capture_failure","arguments":{"error_output":""}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_capture_failure","arguments":{"error_output":"boom","budget_chars":100}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("capture_failure exit=%d", code)
+	}
+
+	r1 := respByID(t, resps, "1")
+	txt1, isErr := toolResultText(t, r1)
+	if isErr {
+		t.Fatalf("capture_failure #1 failed: %s", txt1)
+	}
+	for _, secret := range []string{fakeStripe, fakeGH, fakeAWS, "my-super-secret-jwt-value", "main.go:42", "run123", "build-999"} {
+		if strings.Contains(txt1, secret) {
+			t.Errorf("capture_failure output leaked secret/ephemeral noise %q: %s", secret, txt1)
+		}
+	}
+	var out1 struct {
+		ExtractedQuery  string                    `json:"extracted_query"`
+		MatchedLessons  []exp.CompactSearchResult `json:"matched_lessons"`
+		IsRepeatFailure bool                      `json:"is_repeat_failure"`
+		SuggestedCue    string                    `json:"suggested_cue"`
+		DistillHint     string                    `json:"distill_hint"`
+	}
+	if err := json.Unmarshal([]byte(txt1), &out1); err != nil {
+		t.Fatalf("decode out1: %v", err)
+	}
+	if out1.ExtractedQuery == "" || out1.SuggestedCue == "" || out1.DistillHint == "" {
+		t.Errorf("expected non-empty query/cue/hint: %+v", out1)
+	}
+	if !out1.IsRepeatFailure || len(out1.MatchedLessons) == 0 {
+		t.Errorf("expected repeat failure match, got %+v", out1)
+	}
+
+	// Verify budget packing on #2 and validation errors on #3/#4.
+	txt2, isErr := toolResultText(t, respByID(t, resps, "2"))
+	if isErr {
+		t.Fatalf("capture_failure #2 failed: %s", txt2)
+	}
+	var out2 struct {
+		MatchedLessons  []exp.CompactSearchResult `json:"matched_lessons"`
+		IsRepeatFailure bool                      `json:"is_repeat_failure"`
+	}
+	if err := json.Unmarshal([]byte(txt2), &out2); err != nil {
+		t.Fatalf("decode out2: %v", err)
+	}
+	if raw, _ := json.Marshal(out2.MatchedLessons); len(raw) > 256 {
+		t.Errorf("matched_lessons exceeded budget_chars=256: len=%d", len(raw))
+	}
+	if out2.IsRepeatFailure {
+		t.Errorf("expected unrelated error not flagged as repeat failure: %+v", out2)
+	}
+	for _, id := range []string{"3", "4"} {
+		if txt, isErr := toolResultText(t, respByID(t, resps, id)); !isErr {
+			t.Errorf("capture_failure id=%s expected isError=true, got ok: %s", id, txt)
 		}
 	}
 }

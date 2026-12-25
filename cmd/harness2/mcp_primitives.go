@@ -17,7 +17,164 @@ const (
 	resourceURIExpStats  = "harness2://experience/stats"
 	resourceURIPlugins   = "harness2://plugins"
 	resourcePrefixExpDom = "harness2://experience/"
+	resourceTmplExpDom   = "harness2://experience/{domain}"
+
+	mcpCompletionMaxValues = 100
+	mcpLogLevelDisabled    = int32(-1)
 )
+
+// mcpLogLevels maps RFC 5424 MCP log level names to ascending severity order.
+var mcpLogLevels = map[string]int32{
+	"debug":     0,
+	"info":      1,
+	"notice":    2,
+	"warning":   3,
+	"error":     4,
+	"critical":  5,
+	"alert":     6,
+	"emergency": 7,
+}
+
+func parseMCPLogLevel(params json.RawMessage) (int32, int, string) {
+	trimmed := bytes.TrimSpace(params)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return 0, -32602, "invalid params: expected object with level"
+	}
+	var p struct {
+		Level *string `json:"level"`
+	}
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return 0, -32602, "invalid params: " + err.Error()
+	}
+	if p.Level == nil {
+		return 0, -32602, "invalid params: missing level"
+	}
+	lvlName := strings.TrimSpace(*p.Level)
+	lvl, ok := mcpLogLevels[lvlName]
+	if !ok {
+		return 0, -32602, fmt.Sprintf("invalid params: unknown log level %q", *p.Level)
+	}
+	return lvl, 0, ""
+}
+
+func mcpCompletionComplete(params json.RawMessage) (map[string]any, int, string) {
+	trimmed := bytes.TrimSpace(params)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, -32602, "invalid params: expected object with ref and argument"
+	}
+	var p struct {
+		Ref *struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+			URI  string `json:"uri"`
+		} `json:"ref"`
+		Argument *struct {
+			Name  string  `json:"name"`
+			Value *string `json:"value"`
+		} `json:"argument"`
+	}
+	if err := json.Unmarshal(trimmed, &p); err != nil {
+		return nil, -32602, "invalid params: " + err.Error()
+	}
+	if p.Ref == nil || p.Argument == nil {
+		return nil, -32602, "invalid params: ref and argument are required"
+	}
+	refType := strings.TrimSpace(p.Ref.Type)
+	argName := strings.TrimSpace(p.Argument.Name)
+	if refType == "" || argName == "" || p.Argument.Value == nil {
+		return nil, -32602, "invalid params: ref.type, argument.name, and string argument.value are required"
+	}
+	prefix := strings.ToLower(strings.TrimSpace(*p.Argument.Value))
+
+	var candidates []string
+	switch refType {
+	case "ref/prompt":
+		promptName := strings.TrimSpace(p.Ref.Name)
+		if promptName == "" {
+			return nil, -32602, "invalid params: ref/prompt requires name"
+		}
+		switch promptName {
+		case "harness2_recall", "harness2_distill":
+			switch argName {
+			case "domain":
+				candidates = completionDomains()
+			case "project":
+				candidates = completionProjects()
+			}
+		case "harness2_evolve":
+			if argName == "domain" {
+				candidates = completionDomains()
+			}
+		}
+
+	case "ref/resource":
+		uri := strings.TrimSpace(p.Ref.URI)
+		if uri == "" {
+			return nil, -32602, "invalid params: ref/resource requires uri"
+		}
+		if uri == resourceTmplExpDom && argName == "domain" {
+			candidates = completionDomains()
+		}
+
+	default:
+		return nil, -32602, fmt.Sprintf("invalid params: unknown ref.type %q", p.Ref.Type)
+	}
+
+	seen := make(map[string]struct{}, len(candidates))
+	matches := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(c), prefix) {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		matches = append(matches, c)
+	}
+	sort.Strings(matches)
+	total := len(matches)
+	hasMore := false
+	if len(matches) > mcpCompletionMaxValues {
+		matches = matches[:mcpCompletionMaxValues]
+		hasMore = true
+	}
+	return map[string]any{
+		"completion": map[string]any{
+			"values":  matches,
+			"total":   total,
+			"hasMore": hasMore,
+		},
+	}, 0, ""
+}
+
+func completionDomains() []string {
+	domains, err := expStore().ListDomains()
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(domains))
+	for _, d := range domains {
+		out = append(out, d.Domain)
+	}
+	return out
+}
+
+func completionProjects() []string {
+	stats, err := expStore().Stats()
+	if err != nil || len(stats.Projects) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(stats.Projects))
+	for proj := range stats.Projects {
+		out = append(out, proj)
+	}
+	return out
+}
 
 // toolAnnotations constructs standard MCP ToolAnnotations metadata.
 func toolAnnotations(title string, readOnly, destructive, idempotent, openWorld bool) map[string]any {

@@ -27,13 +27,16 @@ type AuditStats struct {
 	MCPServerCount int  `json:"mcp_server_count"`
 }
 
-// AuditReport holds the result of auditing an Antigravity harness directory.
+// AuditReport holds the result of auditing a harness directory.
 type AuditReport struct {
-	Path     string     `json:"path"`
-	OK       bool       `json:"ok"`
-	Errors   []string   `json:"errors"`
-	Warnings []string   `json:"warnings"`
-	Stats    AuditStats `json:"stats"`
+	Path                    string         `json:"path"`
+	OK                      bool           `json:"ok"`
+	IDEs                    []string       `json:"ides,omitempty"`
+	Errors                  []string       `json:"errors"`
+	Warnings                []string       `json:"warnings"`
+	Findings                []AuditFinding `json:"findings,omitempty"`
+	Stats                   AuditStats     `json:"stats"`
+	EstimatedAlwaysOnTokens int            `json:"estimated_always_on_tokens,omitempty"`
 }
 
 var (
@@ -110,6 +113,24 @@ func AuditAntigravityHarness(dir string) AuditReport {
 
 func readAuditFile(dir, rel string, report *AuditReport) (string, bool, error) {
 	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if lst, lerr := os.Lstat(full); lerr == nil && lst.Mode()&os.ModeSymlink != 0 {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return "", true, fmt.Errorf("cannot resolve harness directory: %w", err)
+		}
+		realDir, err := filepath.EvalSymlinks(absDir)
+		if err != nil {
+			return "", true, fmt.Errorf("cannot resolve harness directory symlinks: %w", err)
+		}
+		realFull, err := filepath.EvalSymlinks(full)
+		if err != nil {
+			return "", true, fmt.Errorf("symlink escapes harness directory or cannot be resolved: %w", err)
+		}
+		relCheck, err := filepath.Rel(realDir, realFull)
+		if err != nil || relCheck == ".." || filepath.IsAbs(relCheck) || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+			return "", true, fmt.Errorf("symlink escapes harness directory")
+		}
+	}
 	st, err := os.Stat(full)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -523,6 +544,14 @@ func auditSkills(dir string, report *AuditReport) {
 	seenNames := map[string]string{}
 
 	for _, root := range roots {
+		ok, err := safeDirWithin(dir, root)
+		if err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("%s: %v", root, err))
+			continue
+		}
+		if !ok {
+			continue
+		}
 		entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(root)))
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -535,11 +564,21 @@ func auditSkills(dir string, report *AuditReport) {
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 		for _, entry := range entries {
-			if !entry.IsDir() {
+			folderName := entry.Name()
+			subRoot := root + "/" + folderName
+			if entry.Type()&os.ModeSymlink != 0 {
+				subOK, subErr := safeDirWithin(dir, subRoot)
+				if subErr != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("%s: %v", subRoot, subErr))
+					continue
+				}
+				if !subOK {
+					continue
+				}
+			} else if !entry.IsDir() {
 				continue
 			}
-			folderName := entry.Name()
-			rel := root + "/" + folderName + "/SKILL.md"
+			rel := subRoot + "/SKILL.md"
 			content, exists, err := readAuditFile(dir, rel, report)
 			if err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("%s: %v", rel, err))
@@ -599,11 +638,16 @@ func auditAgents(dir string, report *AuditReport) {
 }
 
 func auditRules(dir string, report *AuditReport) {
+	auditRulesCollect(dir, report, true)
+}
+
+func auditRulesCollect(dir string, report *AuditReport, checkBudget bool) []ruleDoc {
 	var ruleFiles []string
 	ruleFiles = append(ruleFiles, "AGENTS.md", "GEMINI.md")
 	ruleFiles = append(ruleFiles, listMarkdownFiles(dir, "rules", report)...)
 	ruleFiles = append(ruleFiles, listMarkdownFiles(dir, ".agents/rules", report)...)
 
+	var docs []ruleDoc
 	for _, rel := range ruleFiles {
 		content, exists, err := readAuditFile(dir, rel, report)
 		if err != nil {
@@ -628,18 +672,33 @@ func auditRules(dir string, report *AuditReport) {
 		if alwaysOn {
 			report.Stats.AlwaysOnChars += utf8.RuneCountInString(content)
 		}
+		docs = append(docs, ruleDoc{
+			IDE:      "antigravity",
+			Rel:      rel,
+			Content:  content,
+			AlwaysOn: alwaysOn,
+		})
 
 		if report.Stats.PluginJSON && rel == "rules/AGENTS.md" && hasFM {
 			report.Warnings = append(report.Warnings, fmt.Sprintf("%s: plugin rules/AGENTS.md should be plain markdown with no YAML frontmatter", rel))
 		}
 	}
 
-	if report.Stats.AlwaysOnChars > maxAlwaysOnChars {
+	if checkBudget && report.Stats.AlwaysOnChars > maxAlwaysOnChars {
 		report.Warnings = append(report.Warnings, fmt.Sprintf("always-on rules total %d characters (exceeds recommended limit of %d)", report.Stats.AlwaysOnChars, maxAlwaysOnChars))
 	}
+	return docs
 }
 
 func listMarkdownFiles(dir, root string, report *AuditReport) []string {
+	ok, err := safeDirWithin(dir, root)
+	if err != nil {
+		report.Errors = append(report.Errors, fmt.Sprintf("%s: %v", root, err))
+		return nil
+	}
+	if !ok {
+		return nil
+	}
 	entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(root)))
 	if err != nil {
 		if !os.IsNotExist(err) {

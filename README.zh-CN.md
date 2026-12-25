@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>递归式 Agent Harness 优化 · 通用 MCP <code>2025-11-25</code> 服务器与 Web 仪表盘 · 原生 Go（零外部依赖）</strong><br>
-  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.1.0</code> 以约 15 MB 纯标准库单二进制（0 外部依赖、<code>go 1.24</code>、<code>CGO_ENABLED=0</code>）集成代码锚定 Cognitive Retrieval v2 记忆库、原生 TLS、后台 <code>daemon</code>、内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、实时反思钩子、6 项 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
+  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.2.0</code> 以约 15 MB 纯标准库单二进制（0 外部依赖、<code>go 1.24</code>、<code>CGO_ENABLED=0</code>）集成代码锚定 Cognitive Retrieval v2 记忆库、原生 TLS、后台 <code>daemon</code>、支持完整 CRUD 的内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、实时反思钩子、6 项 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
 </p>
 
 <p align="center">
@@ -37,7 +37,33 @@
 
 ---
 
-## `v2.1.0` 核心升级
+## `v2.2.0` 核心升级
+
+### `/ui/` 完整 CRUD、升级、自动关联与代码漂移检测
+
+内嵌 Web 仪表盘（`harness2 mcp --http 127.0.0.1:8787`，零 CDN、零 `innerHTML`/`localStorage`/`eval`）现提供 **16 个受保护的 `/api/*` 路由** —— 新增 **7 个接口**，全部受 `Host` / 单值回环 `Origin` / 恒定时间 Bearer 鉴权保护（`--read-only` → `403`、非 JSON → `415`、1 MiB 请求体上限 → `413`，并在变更时通过 SSE 广播 `notifications/resources/list_changed`）：
+
+- **`POST /api/record/save`** — 创建、更新或替代（supersede）经验记录，支持 `files`、`symbols`、`supersedes` 与 `auto_link`；返回 `{record, upserted, similar_hints, conflicts}`（校验或密钥错误返回 `400`，绝不回显密钥内容）。
+- **`POST /api/record/delete`** — 按 `{domain, id}` 删除记录（缺参 `400`，未找到 `404`，成功返回 `200 {deleted: true, domain, id}`）。
+- **`GET /api/upgrade` 与 `POST /api/upgrade/apply`** — 无损旧库升级预览（dry-run）与应用（`include_consolidate`、`min_similarity` `0.05..1.0`、`domain`、`project`）。
+- **`GET /api/autolink` 与 `POST /api/autolink/apply`** — 相似关联预览与应用（`min_similarity` `0.05..1.0`、`max_links_per_record` `1..20`、`same_domain_only`、`domain`、`project`）。
+- **`GET /api/drift`** — 代码漂移检测，严格限定于服务端工作区/`cwd`（忽略调用方传入的 `repo` 查询参数）。
+
+**界面更新（依然零 `innerHTML`/`localStorage`/`eval`）：**
+
+- **`+ New Lesson` 弹窗**（`role="dialog"`，按 `Esc` 关闭；`--read-only` 下禁用），涵盖 `domain`/`project`/`cue`/`lesson`/`evidence`/`edits`/`confidence`、逗号分隔的 `tags`/`files`/`symbols`/`links`/`supersedes`、`auto_link` 勾选及 `similar_hints`/`conflicts` 提示。
+- **详情抽屉（Detail Drawer）** — 展示 `files`/`symbols` 代码锚点标签与 `valid_from`/`valid_to`，新增 `Edit`、`Supersede`（自动预填 `supersedes`）及两步内联确认 `Delete`（`Confirm Delete` / `Cancel`），`--read-only` 下统一禁用。
+- **Consolidate 标签页** — 保留经验库归并，新增 **Legacy Store Upgrade & Auto-Link**（预览、拟增边表格、内联确认应用按钮）与 **Code Drift Detector**（`anchored_records`、`drifted_count` 及 `missing_file`/`missing_symbol` 列表）。
+
+### CI `-race` 竞态加固
+
+- **修复 `MCPClient.Close()` / `cmd.Wait()` 竞态（`internal/plugin/plugin.go`）：** 新增 `reaped atomic.Bool`；当 `CloseReaderTimeout` 先于 `readLoop` 结束时改由后台 reaper 协程等待后回收进程，严格遵守 `os/exec.Cmd.StdoutPipe` 约定。
+- **插件测试同步加固（`internal/plugin/plugin_test.go`）：** 读取 `l.client` 时统一加锁 `startMu`，并将无同步的 `cmd.ProcessState` 轮询替换为 `reaped.Load()`。
+- **MCP 并发日志安全（`cmd/harness2/mcp.go`）：** 使用互斥锁保护的 `syncWriter` 包装 `errOut`，防止并发工具协程写入 stderr 或测试缓冲时触发数据竞态。
+
+---
+
+## `v2.1.0` 能力回顾
 
 ### 向后兼容与一条命令升级旧版经验库（`v0.1.0`–`v2.0.0`）
 
@@ -97,7 +123,7 @@ HarnessGo 坚持纯标准库（`CGO_ENABLED=0`、0 外部依赖），仅维护�
   3. **Consolidate** — 卫生状况干跑检测与行内确认应用（绝不硬删除；`--read-only` 下禁用写入）。
   4. **IDE Audit** — 面向服务端工作区根目录的 5 IDE 常驻 Token 仪表盘与可筛选审计发现。
   5. **Plugins** — 运行时监督健康状态与脱敏 `<redacted>` 配置。
-- **9 个 JSON API 路由：** `/api/overview`、`/api/search`、`/api/record`、`/api/graph`、`/api/consolidate`、`/api/consolidate/apply`、`/api/feedback`、`/api/audit`、`/api/plugins`。
+- **9 个基础 JSON API 路由（`v2.2.0` 已扩展至 16 个）：** `/api/overview`、`/api/search`、`/api/record`、`/api/graph`、`/api/consolidate`、`/api/consolidate/apply`、`/api/feedback`、`/api/audit`、`/api/plugins`。
 - **实时 SSE 监听器（`mcp_watcher.go`）：** 轮询经验库目录指纹（默认 `1s`），在外部修改经验库时向所有打开的 SSE 会话广播 `notifications/resources/list_changed`。
 
 ### 经验库增强工具
@@ -256,7 +282,7 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
 ./harness2 daemon stop
 ```
 
-提供 `/ui/`（5 标签页 Web 仪表盘）、`/api/*`（9 个 JSON 路由）、`/mcp`（`POST` / `GET` SSE / `DELETE`）与 `/healthz` 端点，启用 `Host`/`Origin`/`Content-Type` CSRF 校验、SHA-256 恒定时间 Bearer 鉴权、`MCP-Protocol-Version` 校验、`Mcp-Session-Id` 会话生命周期（上限 256，空闲 TTL 30 分钟）、实时 SSE 监听与请求体上限（`/mcp` 4 MiB、`/api/*` 1 MiB）。
+提供 `/ui/`（支持完整 CRUD 的 5 标签页 Web 仪表盘）、`/api/*`（16 个 JSON 路由）、`/mcp`（`POST` / `GET` SSE / `DELETE`）与 `/healthz` 端点，启用 `Host`/`Origin`/`Content-Type` CSRF 校验、SHA-256 恒定时间 Bearer 鉴权、`MCP-Protocol-Version` 校验、`Mcp-Session-Id` 会话生命周期（上限 256，空闲 TTL 30 分钟）、实时 SSE 监听与请求体上限（`/mcp` 4 MiB、`/api/*` 1 MiB）。
 
 <details>
 <summary>手动 JSON / CLI 配置</summary>

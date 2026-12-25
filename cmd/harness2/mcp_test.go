@@ -1846,8 +1846,8 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 }
 
 func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
-	if version != "2.1.0" {
-		t.Fatalf("version = %q, want 2.1.0", version)
+	if version != "2.2.0" {
+		t.Fatalf("version = %q, want 2.2.0", version)
 	}
 	t.Setenv("HARNESS2_HOME", t.TempDir())
 	reg := newTestRegistry(t)

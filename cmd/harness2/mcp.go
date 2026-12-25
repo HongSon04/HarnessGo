@@ -344,9 +344,24 @@ type mcpServer struct {
 	compCache   completionCache
 }
 
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
 func newMCPServer(reg *plugin.Registry, errOut io.Writer, cfg mcpConfig) *mcpServer {
 	if errOut == nil {
 		errOut = io.Discard
+	} else if errOut != io.Discard {
+		if _, ok := errOut.(*syncWriter); !ok {
+			errOut = &syncWriter{w: errOut}
+		}
 	}
 	maxConc := cfg.maxConcurrency
 	if maxConc < minMCPMaxConcurrency || maxConc > maxMCPMaxConcurrencyLimit {
@@ -439,7 +454,7 @@ func serveMCPWithConfig(in io.Reader, out io.Writer, errOut io.Writer, reg *plug
 	srv := newMCPServer(reg, errOut, cfg)
 	sink := &stdioResponseSink{
 		out:    bufio.NewWriter(out),
-		errOut: errOut,
+		errOut: srv.errOut,
 	}
 	sess := srv.newSession(sink)
 

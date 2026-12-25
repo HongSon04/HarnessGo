@@ -135,26 +135,32 @@ HARNESS2_MCP_TOKEN="replace-with-strong-token" \
   - `/mcp` (`POST` JSON-RPC, `GET` SSE stream, `DELETE` session teardown)
   - `/healthz`
   - `/ui/` (`/` and `/ui` return `302` redirects to `/ui/`): embedded zero-CDN workbench (`//go:embed ui/*`, Light/Dark theme, Bearer token modal in `sessionStorage` only).
-- **5 Dashboard Tabs:**
-  - **Search & Score Inspector:** visual `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` score breakdown + detail/feedback drawer (`/` focuses search).
+- **5 Dashboard Tabs (`v2.2.0` Full CRUD, Upgrade, Auto-Link & Code Drift):**
+  - **Search & Score Inspector:** visual `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` score breakdown (`/` focuses search), `+ New Lesson` modal (`role="dialog"`, `Esc` closes, with `files`/`symbols`/`auto_link` and `similar_hints`/`conflicts`), plus a Detail Drawer showing `files`/`symbols` chips, `valid_from`/`valid_to`, feedback buttons, `Edit`, `Supersede` (prefills `supersedes`), and 2-step inline `Delete` (`Confirm Delete` / `Cancel`). All mutating controls are disabled in `--read-only`.
   - **Memory Graph:** interactive SVG with pan, zoom, and filters (solid `link`, dashed `supersedes`, capped at 500 nodes).
-  - **Consolidate:** hygiene dry-run & inline-confirm apply (never hard-deletes).
+  - **Consolidate:** hygiene dry-run & inline-confirm apply (never hard-deletes), **Legacy Store Upgrade & Auto-Link** dry-run preview/proposed edges table & inline-confirmed Apply buttons, plus **Code Drift Detector** (`anchored_records`, `drifted_count`, `missing_file`/`missing_symbol` list).
   - **IDE Audit:** 5-IDE always-on token gauge & filterable findings table (strictly scoped to server workspace root).
   - **Plugins:** runtime supervision health table (`config` values redacted as `<redacted>`).
-- **JSON API Routes (`/api/*`):**
-  - `GET /api/overview` — version, mode, store totals, plugin health counts, active SSE sessions, watcher status
+- **16 Guarded JSON API Routes (`/api/*`):**
+  - `GET /api/overview` — version (`2.2.0`), mode, store totals, plugin health counts, active SSE sessions, watcher status
   - `GET /api/search` — hybrid search with score details (`SkipVectorWrite` respected in `--read-only`)
   - `GET /api/record` — fetch single record by `id` (optional `domain`)
+  - `POST /api/record/save` — create, upsert, or supersede with `files`, `symbols`, `supersedes`, `auto_link`; returns `{record, upserted, similar_hints, conflicts}` (`400` on validation/secret errors without echoing secrets; broadcasts `notifications/resources/list_changed`)
+  - `POST /api/record/delete` — delete `{domain, id}` (`400` if blank, `404` if missing, `200 {deleted: true, domain, id}`; broadcasts `notifications/resources/list_changed`)
   - `GET /api/graph` — deterministic relationship graph (capped at 500 nodes)
   - `GET /api/consolidate` — consolidation hygiene dry-run
   - `POST /api/consolidate/apply` — apply consolidation (blocked in `--read-only`; broadcasts `notifications/resources/list_changed` on change)
+  - `GET /api/upgrade` & `POST /api/upgrade/apply` — legacy store upgrade dry-run/apply (`include_consolidate`, `min_similarity` `0.05..1.0`, `domain`, `project`; apply broadcasts `notifications/resources/list_changed` when `DomainsRewritten > 0 || LinksAdded > 0`)
+  - `GET /api/autolink` & `POST /api/autolink/apply` — related-link preview/apply (`min_similarity` `0.05..1.0`, `max_links_per_record` `1..20`, `same_domain_only`, `domain`, `project`; apply broadcasts `notifications/resources/list_changed` when `EdgesAdded > 0`)
+  - `GET /api/drift` — code drift check strictly scoped to server workspace/`cwd` (ignores caller `repo` query param)
   - `POST /api/feedback` — record `helpful` / `stale` feedback (blocked in `--read-only`)
   - `GET /api/audit` — multi-IDE audit strictly scoped to server workspace root (ignores caller `path` params)
   - `GET /api/plugins` — redacted manifests & runtime supervision health
 - **Real-Time SSE Watcher (`mcp_watcher.go`):** polls the experience store fingerprint (`root` mtime, `INDEX.md` mtime/size, sorted domain directories + `records.json` mtime/size; default `1s`) and broadcasts `notifications/resources/list_changed` to open SSE sessions when external edits occur.
 - **Security controls:**
   - Strict `Host`, single-value loopback `Origin`, and `Content-Type` CSRF checks.
-  - Strict CSP on `/ui/` (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, 100% XSS-safe DOM/SVG APIs (zero `innerHTML`/`localStorage`).
+  - Strict CSP on `/ui/` (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, 100% XSS-safe DOM/SVG APIs (zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`localStorage`/`eval`/`new Function`).
+  - POST mutation guard: `--read-only` returns `403`, non-JSON `Content-Type` returns `415`, and payloads over 1 MiB return `413`.
   - SHA-256 constant-time Bearer authentication (`--auth-token TOKEN` or `HARNESS2_MCP_TOKEN`).
   - `MCP-Protocol-Version` header validation against negotiated versions.
   - `Mcp-Session-Id` lifecycle: max **256** concurrent sessions, **30-minute** idle TTL.
@@ -234,7 +240,7 @@ All older `v0.1.0`–`v2.0.0` `records.json` files load seamlessly without migra
 
 ## Protocol Guarantees
 
-- **Strict stdout purity (stdio):** `os.Stdout` is redirected to `os.Stderr` once for the entire process lifetime; only mutex-serialized NDJSON JSON-RPC frames ever touch stdout.
+- **Strict stdout purity (stdio):** `os.Stdout` is redirected to `os.Stderr` once for the entire process lifetime; only mutex-serialized NDJSON JSON-RPC frames ever touch stdout. Since `v2.2.0`, MCP `errOut` is wrapped with a mutex-protected `syncWriter` so concurrent tool goroutines never race on logging.
 - **Concurrent requests & cancellation:** `ping`, `tools/list`, `resources/list`, and `prompts/list` remain instant during active tool calls; `notifications/cancelled` cancels matching request contexts.
 - **JSON-RPC 2.0 error codes:** `-32700` (parse error, `id: null`), `-32600` (invalid envelope), `-32601` (unknown method), `-32602` (invalid params / unknown tool / wrong argument type — never silently defaults `max_tasks` or `k`). Notifications (`notifications/*` or omitted `id`) receive zero bytes.
 - **License & Source:** Apache-2.0, native Go port of Google LLC's **Harness²** ([arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)). See [PLUGINS.md](PLUGINS.md) for the supervised plugin host and reflexion hooks.

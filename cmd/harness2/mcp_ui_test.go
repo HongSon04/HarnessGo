@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -141,6 +143,11 @@ func TestMCPUIStaticAssetsSecurityAndXSSGuard(t *testing.T) {
 			for _, forbidden := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "localStorage"} {
 				if strings.Contains(js, forbidden) {
 					t.Errorf("app.js contains forbidden API %q", forbidden)
+				}
+			}
+			for _, pat := range []string{`\beval\s*\(`, `\bnew\s+Function\s*\(`} {
+				if regexp.MustCompile(pat).MatchString(js) {
+					t.Errorf("app.js matches forbidden code-execution pattern %q", pat)
 				}
 			}
 			if !strings.Contains(js, "sessionStorage") {
@@ -421,6 +428,355 @@ func TestMCPUIAPIEndpointsAndSecurityGuards(t *testing.T) {
 	_ = roApply.Body.Close()
 	if roApply.StatusCode != http.StatusForbidden {
 		t.Errorf("read-only POST /api/consolidate/apply status=%d, want 403", roApply.StatusCode)
+	}
+}
+
+func TestMCPUICRUDUpgradeAutoLinkAndDrift(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HARNESS2_HOME", home)
+
+	reg := newTestRegistry(t)
+	token := "tok_" + strings.Repeat("b", 24)
+	cfg := defaultMCPConfig()
+	cfg.authToken = token
+	h := newMCPHTTPHandler(reg, cfg, io.Discard)
+	ts := httptest.NewServer(h.routes())
+	defer func() {
+		h.closeAllSessions()
+		ts.Close()
+	}()
+	auth := map[string]string{"Authorization": "Bearer " + token}
+	jsonAuth := map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+	}
+
+	// Security guards on POST /api/record/save.
+	unauthSave := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", `{}`, map[string]string{"Content-Type": "application/json"})
+	_ = unauthSave.Body.Close()
+	if unauthSave.StatusCode != http.StatusUnauthorized || unauthSave.Header.Get("WWW-Authenticate") != "Bearer" {
+		t.Fatalf("unauth save status=%d www-auth=%q, want 401 Bearer", unauthSave.StatusCode, unauthSave.Header.Get("WWW-Authenticate"))
+	}
+	badOriginSave := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", `{}`, map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+		"Origin":        "https://attacker.example",
+	})
+	_ = badOriginSave.Body.Close()
+	if badOriginSave.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad Origin save status=%d, want 403", badOriginSave.StatusCode)
+	}
+	badCTSave := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", `{}`, map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "text/plain",
+	})
+	_ = badCTSave.Body.Close()
+	if badCTSave.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("non-JSON save status=%d, want 415", badCTSave.StatusCode)
+	}
+
+	// Create record via POST /api/record/save.
+	createPayload := `{
+		"domain": "ui-crud",
+		"project": "harness2",
+		"cue": "Go HTTP handler rejects non-loopback Origin header",
+		"lesson": "Validate single Origin value against loopback allowlist in guardAPI before processing mutations.",
+		"evidence": "Verified with httptest request returning 403.",
+		"confidence": "high",
+		"tags": ["http", "security", "origin"],
+		"files": ["cmd/harness2/mcp_ui.go"],
+		"symbols": ["guardAPI"],
+		"auto_link": false
+	}`
+	createResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", createPayload, jsonAuth)
+	var created struct {
+		Record       exp.ExperienceRecord `json:"record"`
+		Upserted     bool                 `json:"upserted"`
+		SimilarHints []exp.SimilarHint    `json:"similar_hints"`
+		Conflicts    []exp.ConflictHint   `json:"conflicts"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		_ = createResp.Body.Close()
+		t.Fatalf("decode create response: %v", err)
+	}
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusOK || created.Upserted || created.Record.ID == "" {
+		t.Fatalf("create failed status=%d body=%+v", createResp.StatusCode, created)
+	}
+	if created.SimilarHints == nil || created.Conflicts == nil {
+		t.Fatalf("expected non-nil similar_hints and conflicts arrays")
+	}
+
+	// Upsert record by explicit id.
+	upsertPayload, _ := json.Marshal(map[string]any{
+		"id":         created.Record.ID,
+		"domain":     created.Record.Domain,
+		"project":    created.Record.Project,
+		"cue":        created.Record.Cue,
+		"lesson":     "Validate single Origin header against loopback allowlist and reject duplicate Origin headers.",
+		"evidence":   "Verified with unit tests covering single and multi-value Origin.",
+		"confidence": "high",
+		"tags":       []string{"http", "security", "origin"},
+		"files":      []string{"cmd/harness2/mcp_ui.go"},
+		"symbols":    []string{"guardAPI", "checkHostAndOrigin"},
+	})
+	upsertResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", string(upsertPayload), jsonAuth)
+	var upserted struct {
+		Record   exp.ExperienceRecord `json:"record"`
+		Upserted bool                 `json:"upserted"`
+	}
+	_ = json.NewDecoder(upsertResp.Body).Decode(&upserted)
+	_ = upsertResp.Body.Close()
+	if upsertResp.StatusCode != http.StatusOK || !upserted.Upserted || upserted.Record.ID != created.Record.ID {
+		t.Fatalf("upsert failed status=%d body=%+v", upsertResp.StatusCode, upserted)
+	}
+
+	// Supersede original record via new record referencing domain/id.
+	oldRef := created.Record.Domain + "/" + created.Record.ID
+	supPayload, _ := json.Marshal(map[string]any{
+		"domain":     "ui-crud",
+		"project":    "harness2",
+		"cue":        "Use strict single-value Origin and Host checks across API routes",
+		"lesson":     "Route every UI mutation endpoint through guardAPI and readAPIJSONBody for Origin, Host, Bearer, and Content-Type checks.",
+		"evidence":   "Verified across all UI CRUD endpoints.",
+		"confidence": "high",
+		"tags":       []string{"http", "security", "origin"},
+		"files":      []string{"cmd/harness2/mcp_ui.go"},
+		"symbols":    []string{"guardAPI", "readAPIJSONBody"},
+		"supersedes": []string{oldRef},
+		"auto_link":  true,
+	})
+	supResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", string(supPayload), jsonAuth)
+	var supBody struct {
+		Record   exp.ExperienceRecord `json:"record"`
+		Upserted bool                 `json:"upserted"`
+	}
+	_ = json.NewDecoder(supResp.Body).Decode(&supBody)
+	_ = supResp.Body.Close()
+	if supResp.StatusCode != http.StatusOK || supBody.Upserted || supBody.Record.ID == created.Record.ID {
+		t.Fatalf("supersede save failed status=%d body=%+v", supResp.StatusCode, supBody)
+	}
+	oldAfter, foundOld, err := expStore().Get(created.Record.Domain, created.Record.ID)
+	if err != nil || !foundOld || oldAfter.Status != "superseded" || oldAfter.SupersededBy != supBody.Record.Domain+"/"+supBody.Record.ID {
+		t.Fatalf("expected old record superseded by %s/%s, got found=%v rec=%+v err=%v", supBody.Record.Domain, supBody.Record.ID, foundOld, oldAfter, err)
+	}
+
+	// Secret rejection returns 400 and never echoes secret value.
+	fakeSecret := "sk_live_" + strings.Repeat("Z", 24)
+	secretPayload, _ := json.Marshal(map[string]any{
+		"domain":   "ui-crud",
+		"cue":      "Secret leak regression check",
+		"lesson":   "Token value " + fakeSecret,
+		"evidence": "Synthetic test payload.",
+	})
+	secretResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/save", string(secretPayload), jsonAuth)
+	secretRaw, _ := io.ReadAll(secretResp.Body)
+	_ = secretResp.Body.Close()
+	if secretResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("secret save status=%d, want 400 body=%s", secretResp.StatusCode, string(secretRaw))
+	}
+	if strings.Contains(string(secretRaw), fakeSecret) {
+		t.Fatalf("secret rejection error echoed raw secret value!")
+	}
+
+	// POST /api/record/delete validation, 404, and successful delete.
+	blankDel := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/delete", `{"domain":"ui-crud","id":""}`, jsonAuth)
+	_ = blankDel.Body.Close()
+	if blankDel.StatusCode != http.StatusBadRequest {
+		t.Errorf("blank delete status=%d, want 400", blankDel.StatusCode)
+	}
+	missDel := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/delete", `{"domain":"ui-crud","id":"no-such-id"}`, jsonAuth)
+	_ = missDel.Body.Close()
+	if missDel.StatusCode != http.StatusNotFound {
+		t.Errorf("missing delete status=%d, want 404", missDel.StatusCode)
+	}
+	tempSave, err := expStore().Add(exp.ExperienceRecord{
+		Domain:   "ui-crud",
+		Cue:      "Temporary record for delete endpoint test",
+		Lesson:   "Should be deleted via POST /api/record/delete.",
+		Evidence: "Test fixture.",
+	})
+	if err != nil {
+		t.Fatalf("seed temp delete record: %v", err)
+	}
+	delPayload, _ := json.Marshal(map[string]any{"domain": tempSave.Domain, "id": tempSave.ID})
+	delResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/record/delete", string(delPayload), jsonAuth)
+	var delBody map[string]any
+	_ = json.NewDecoder(delResp.Body).Decode(&delBody)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK || delBody["deleted"] != true || delBody["id"] != tempSave.ID {
+		t.Fatalf("delete failed status=%d body=%+v", delResp.StatusCode, delBody)
+	}
+	if _, stillThere, _ := expStore().Get(tempSave.Domain, tempSave.ID); stillThere {
+		t.Fatalf("expected deleted record %s/%s to be removed", tempSave.Domain, tempSave.ID)
+	}
+
+	// Seed legacy BOM-prefixed record without valid_from or anchors + related record for AutoLink/Upgrade/Drift.
+	legacyDir := filepath.Join(expStore().Root, "ui-legacy")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	legacyRecords := []exp.ExperienceRecord{
+		{
+			ID:         "legacy-one",
+			Domain:     "ui-legacy",
+			Project:    "harness2",
+			Cue:        "Fix guardAPI origin validation in cmd/harness2/mcp_ui.go",
+			Lesson:     "Always call guardAPI and readAPIJSONBody for JSON mutations in cmd/harness2/mcp_ui.go.",
+			Evidence:   "Observed in legacy test fixture.",
+			Confidence: "high",
+			Tags:       []string{"http", "security", "origin"},
+			CreatedAt:  "2025-01-01T00:00:00Z",
+			UpdatedAt:  "2025-01-01T00:00:00Z",
+		},
+		{
+			ID:         "legacy-missing",
+			Domain:     "ui-legacy",
+			Project:    "harness2",
+			Cue:        "Missing anchor fixture check",
+			Lesson:     "Reference a nonexistent file to trigger DetectDrift missing_file.",
+			Evidence:   "Synthetic drift test fixture.",
+			Confidence: "medium",
+			Tags:       []string{"drift"},
+			Files:      []string{"does/not/exist-drift-fixture.go"},
+			CreatedAt:  "2025-01-02T00:00:00Z",
+			UpdatedAt:  "2025-01-02T00:00:00Z",
+		},
+	}
+	rawLegacy, _ := json.MarshalIndent(legacyRecords, "", "  ")
+	bomLegacy := append([]byte{0xEF, 0xBB, 0xBF}, rawLegacy...)
+	if err := os.WriteFile(filepath.Join(legacyDir, "records.json"), bomLegacy, 0o644); err != nil {
+		t.Fatalf("write legacy BOM records.json: %v", err)
+	}
+
+	// GET /api/upgrade (dry-run) and validation.
+	badUpg := doUIRequest(t, http.MethodGet, ts.URL+"/api/upgrade?min_similarity=0.01", "", auth)
+	_ = badUpg.Body.Close()
+	if badUpg.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad upgrade min_similarity status=%d, want 400", badUpg.StatusCode)
+	}
+	upgDryResp := doUIRequest(t, http.MethodGet, ts.URL+"/api/upgrade?include_consolidate=true", "", auth)
+	var upgDry exp.UpgradeReport
+	if err := json.NewDecoder(upgDryResp.Body).Decode(&upgDry); err != nil {
+		_ = upgDryResp.Body.Close()
+		t.Fatalf("decode upgrade dry-run: %v", err)
+	}
+	_ = upgDryResp.Body.Close()
+	if upgDryResp.StatusCode != http.StatusOK || !upgDry.DryRun || upgDry.BOMsStripped == 0 || upgDry.ValidFromBackfilled == 0 || upgDry.AnchorsBackfilled == 0 || upgDry.Consolidate == nil {
+		t.Fatalf("unexpected upgrade dry-run status=%d body=%+v", upgDryResp.StatusCode, upgDry)
+	}
+
+	// POST /api/upgrade/apply modernizes BOM-prefixed store cleanly before autolink runs.
+	upgApplyResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/upgrade/apply", `{"include_consolidate":false,"min_similarity":0.99}`, jsonAuth)
+	var upgApply exp.UpgradeReport
+	_ = json.NewDecoder(upgApplyResp.Body).Decode(&upgApply)
+	_ = upgApplyResp.Body.Close()
+	if upgApplyResp.StatusCode != http.StatusOK || upgApply.DryRun || upgApply.BOMsStripped == 0 || upgApply.ValidFromBackfilled == 0 || upgApply.AnchorsBackfilled == 0 {
+		t.Fatalf("unexpected upgrade apply status=%d body=%+v", upgApplyResp.StatusCode, upgApply)
+	}
+	upgAgainResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/upgrade/apply", `{"include_consolidate":false,"min_similarity":0.99}`, jsonAuth)
+	var upgAgain exp.UpgradeReport
+	_ = json.NewDecoder(upgAgainResp.Body).Decode(&upgAgain)
+	_ = upgAgainResp.Body.Close()
+	if upgAgainResp.StatusCode != http.StatusOK || upgAgain.BOMsStripped != 0 || upgAgain.ValidFromBackfilled != 0 || upgAgain.AnchorsBackfilled != 0 || upgAgain.DomainsRewritten != 0 {
+		t.Fatalf("expected idempotent upgrade second run, got status=%d body=%+v", upgAgainResp.StatusCode, upgAgain)
+	}
+
+	// GET /api/autolink (dry-run) and validation.
+	badAL := doUIRequest(t, http.MethodGet, ts.URL+"/api/autolink?max_links_per_record=99", "", auth)
+	_ = badAL.Body.Close()
+	if badAL.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad autolink max_links_per_record status=%d, want 400", badAL.StatusCode)
+	}
+	alDryResp := doUIRequest(t, http.MethodGet, ts.URL+"/api/autolink?min_similarity=0.10", "", auth)
+	var alDry exp.AutoLinkReport
+	if err := json.NewDecoder(alDryResp.Body).Decode(&alDry); err != nil {
+		_ = alDryResp.Body.Close()
+		t.Fatalf("decode autolink dry-run: %v", err)
+	}
+	_ = alDryResp.Body.Close()
+	if alDryResp.StatusCode != http.StatusOK || !alDry.DryRun || alDry.ProposedEdges == nil || alDry.EdgesAdded == 0 {
+		t.Fatalf("unexpected autolink dry-run status=%d body=%+v", alDryResp.StatusCode, alDry)
+	}
+
+	// POST /api/autolink/apply persists links idempotently.
+	alApplyResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/autolink/apply", `{"min_similarity":0.10}`, jsonAuth)
+	var alApply exp.AutoLinkReport
+	_ = json.NewDecoder(alApplyResp.Body).Decode(&alApply)
+	_ = alApplyResp.Body.Close()
+	if alApplyResp.StatusCode != http.StatusOK || alApply.DryRun || alApply.EdgesAdded == 0 {
+		t.Fatalf("unexpected autolink apply status=%d body=%+v", alApplyResp.StatusCode, alApply)
+	}
+	alAgainResp := doUIRequest(t, http.MethodPost, ts.URL+"/api/autolink/apply", `{"min_similarity":0.10}`, jsonAuth)
+	var alAgain exp.AutoLinkReport
+	_ = json.NewDecoder(alAgainResp.Body).Decode(&alAgain)
+	_ = alAgainResp.Body.Close()
+	if alAgainResp.StatusCode != http.StatusOK || alAgain.EdgesAdded != 0 {
+		t.Fatalf("expected idempotent autolink second run edges_added=0, got status=%d body=%+v", alAgainResp.StatusCode, alAgain)
+	}
+
+	// GET /api/drift ignores caller-supplied repo param and reports missing_file against defaultAuditPath().
+	altRepo := t.TempDir()
+	altFile := filepath.Join(altRepo, "does", "not", "exist-drift-fixture.go")
+	if err := os.MkdirAll(filepath.Dir(altFile), 0o755); err != nil {
+		t.Fatalf("mkdir altRepo: %v", err)
+	}
+	if err := os.WriteFile(altFile, []byte("package fake\n"), 0o644); err != nil {
+		t.Fatalf("write altFile: %v", err)
+	}
+	wantRoot, err := defaultAuditPath()
+	if err != nil {
+		t.Fatalf("defaultAuditPath: %v", err)
+	}
+	wantRealRoot, err := filepath.EvalSymlinks(wantRoot)
+	if err != nil {
+		wantRealRoot = wantRoot
+	}
+	driftResp := doUIRequest(t, http.MethodGet, ts.URL+"/api/drift?repo="+url.QueryEscape(altRepo), "", auth)
+	var driftBody exp.DriftReport
+	if err := json.NewDecoder(driftResp.Body).Decode(&driftBody); err != nil {
+		_ = driftResp.Body.Close()
+		t.Fatalf("decode drift: %v", err)
+	}
+	_ = driftResp.Body.Close()
+	if driftResp.StatusCode != http.StatusOK || driftBody.RepoRoot != wantRealRoot {
+		t.Fatalf("GET /api/drift status=%d repo_root=%q, want %q", driftResp.StatusCode, driftBody.RepoRoot, wantRealRoot)
+	}
+	if driftBody.DriftedCount == 0 || driftBody.AnchoredRecords == 0 {
+		t.Fatalf("expected missing_file drift item, got %+v", driftBody)
+	}
+	var sawMissing bool
+	for _, it := range driftBody.Items {
+		if it.Kind == "missing_file" && it.Target == "does/not/exist-drift-fixture.go" {
+			sawMissing = true
+		}
+	}
+	if !sawMissing {
+		t.Fatalf("expected missing_file item for does/not/exist-drift-fixture.go, got %+v", driftBody.Items)
+	}
+
+	// Read-only server blocks all new mutations with 403 while allowing GET previews/drift.
+	roCfg := defaultMCPConfig()
+	roCfg.readOnly = true
+	roHandler := newMCPHTTPHandler(reg, roCfg, io.Discard)
+	roTS := httptest.NewServer(roHandler.routes())
+	defer func() {
+		roHandler.closeAllSessions()
+		roTS.Close()
+	}()
+	for _, path := range []string{"/api/record/save", "/api/record/delete", "/api/upgrade/apply", "/api/autolink/apply"} {
+		r := doUIRequest(t, http.MethodPost, roTS.URL+path, `{}`, map[string]string{"Content-Type": "application/json"})
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Errorf("read-only POST %s status=%d, want 403", path, r.StatusCode)
+		}
+	}
+	for _, path := range []string{"/api/upgrade", "/api/autolink", "/api/drift"} {
+		r := doUIRequest(t, http.MethodGet, roTS.URL+path, "", nil)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Errorf("read-only GET %s status=%d, want 200", path, r.StatusCode)
+		}
 	}
 }
 

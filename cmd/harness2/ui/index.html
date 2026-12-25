@@ -28,6 +28,7 @@
     </div>
 
     <div class="topbar-actions">
+      <button type="button" id="btn-new-lesson" class="btn btn-primary">+ New Lesson</button>
       <button type="button" id="btn-token" class="btn btn-quiet">Token</button>
       <button type="button" id="btn-theme" class="btn btn-quiet" aria-pressed="false" aria-label="Toggle dark theme">Dark mode</button>
     </div>
@@ -221,6 +222,78 @@
       </div>
 
       <div id="cons-content" aria-busy="false"></div>
+
+      <section id="upgrade-section" class="section-divider" aria-labelledby="upgrade-heading">
+        <div class="panel-head">
+          <div>
+            <h3 id="upgrade-heading" class="section-title">Legacy Store Upgrade &amp; Auto-Link</h3>
+            <p class="panel-sub">Strip BOMs, backfill valid_from and code anchors, and propose or persist bidirectional links using the domain and project filters above.</p>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="field field-narrow">
+            <label for="upgrade-min-sim">Min similarity</label>
+            <input type="number" id="upgrade-min-sim" class="input mono-num" min="0.05" max="1" step="0.01" placeholder="Default">
+          </div>
+          <div class="field field-narrow">
+            <label for="autolink-max-links">Max links / rec</label>
+            <input type="number" id="autolink-max-links" class="input mono-num" min="1" max="20" step="1" placeholder="Default">
+          </div>
+          <label class="checkbox-field" for="upgrade-include-cons">
+            <input type="checkbox" id="upgrade-include-cons">
+            <span>Include consolidate</span>
+          </label>
+          <label class="checkbox-field" for="autolink-same-domain">
+            <input type="checkbox" id="autolink-same-domain">
+            <span>Same domain only</span>
+          </label>
+          <div class="toolbar-buttons">
+            <button type="button" id="btn-upgrade-preview" class="btn btn-primary">Preview Upgrade</button>
+            <button type="button" id="btn-upgrade-apply" class="btn btn-danger">Apply Upgrade</button>
+            <button type="button" id="btn-autolink-preview" class="btn">Preview Auto-Link</button>
+            <button type="button" id="btn-autolink-apply" class="btn btn-danger">Apply Auto-Link</button>
+          </div>
+        </div>
+
+        <p id="upgrade-ro-note" class="inline-note" hidden>Server is running in read-only mode. Upgrade and Auto-Link previews are available, while Apply actions are disabled.</p>
+
+        <div id="upgrade-confirm" class="confirm-strip" role="region" aria-label="Confirm store upgrade" hidden>
+          <p>Apply Upgrade strips UTF-8 BOMs, backfills missing valid_from timestamps and code anchors, adds proposed links, and rewrites EXPERIENCE.md/INDEX.md non-destructively.</p>
+          <div class="confirm-actions">
+            <button type="button" id="btn-upgrade-confirm" class="btn btn-danger">Confirm Apply Upgrade</button>
+            <button type="button" id="btn-upgrade-cancel" class="btn">Cancel</button>
+          </div>
+        </div>
+
+        <div id="autolink-confirm" class="confirm-strip" role="region" aria-label="Confirm auto-link" hidden>
+          <p>Apply Auto-Link persists proposed bidirectional related links between active records idempotently.</p>
+          <div class="confirm-actions">
+            <button type="button" id="btn-autolink-confirm" class="btn btn-danger">Confirm Apply Auto-Link</button>
+            <button type="button" id="btn-autolink-cancel" class="btn">Cancel</button>
+          </div>
+        </div>
+
+        <div id="upgrade-content" aria-busy="false"></div>
+      </section>
+
+      <section id="drift-section" class="section-divider" aria-labelledby="drift-heading">
+        <div class="panel-head">
+          <div>
+            <h3 id="drift-heading" class="section-title">Code Drift Detector</h3>
+            <p class="panel-sub">Verify file and symbol code anchors against the server workspace root for active records matching the domain and project filters above.</p>
+          </div>
+          <span id="drift-repo-root" class="mono-text muted-text"></span>
+        </div>
+
+        <div class="toolbar">
+          <div class="toolbar-buttons toolbar-buttons-left">
+            <button type="button" id="btn-drift-scan" class="btn btn-primary">Scan Code Drift</button>
+          </div>
+        </div>
+
+        <div id="drift-content" aria-busy="false"></div>
+      </section>
     </section>
 
     <!-- IDE Audit Panel -->
@@ -293,6 +366,104 @@
       <button type="button" id="btn-drawer-close" class="btn btn-quiet" aria-label="Close detail drawer">Close</button>
     </div>
     <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Lesson Editor Drawer -->
+  <div id="editor-backdrop" class="backdrop backdrop-editor" hidden></div>
+  <aside id="editor-drawer" class="drawer drawer-editor" role="dialog" aria-modal="true" aria-labelledby="editor-title" hidden>
+    <div class="drawer-head">
+      <div class="drawer-head-text">
+        <span id="editor-ref" class="mono-text muted-text">Create record</span>
+        <h2 id="editor-title">New Lesson</h2>
+      </div>
+      <button type="button" id="btn-editor-close" class="btn btn-quiet" aria-label="Close lesson editor">Close</button>
+    </div>
+    <form id="editor-form" class="drawer-body editor-form" novalidate>
+      <input type="hidden" id="editor-id" value="">
+      <p id="editor-context-note" class="inline-note" hidden></p>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="editor-domain">Domain (required)</label>
+          <input type="text" id="editor-domain" class="input" list="editor-domain-list" autocomplete="off" required placeholder="e.g. windows-cli">
+          <datalist id="editor-domain-list"></datalist>
+        </div>
+        <div class="field">
+          <label for="editor-project">Project</label>
+          <input type="text" id="editor-project" class="input" autocomplete="off" placeholder="Optional project name">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="editor-cue">Cue (required)</label>
+        <input type="text" id="editor-cue" class="input" autocomplete="off" required placeholder="Triggering situation, symptom, or error pattern">
+      </div>
+
+      <div class="field">
+        <label for="editor-lesson">Lesson (required)</label>
+        <textarea id="editor-lesson" class="input textarea" rows="4" required placeholder="Verified action, rule, or fix to apply next time"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="editor-evidence">Evidence (required)</label>
+        <textarea id="editor-evidence" class="input textarea" rows="3" required placeholder="Command, test output, or observation backing this lesson"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="editor-edits">Edits</label>
+        <textarea id="editor-edits" class="input textarea" rows="2" placeholder="Optional file edits summary or diff notes"></textarea>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="editor-confidence">Confidence</label>
+          <select id="editor-confidence" class="select">
+            <option value="high">high</option>
+            <option value="medium" selected>medium</option>
+            <option value="low">low</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="editor-tags">Tags (comma-separated)</label>
+          <input type="text" id="editor-tags" class="input" autocomplete="off" placeholder="windows, powershell, cli">
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="editor-files">Files (comma-separated)</label>
+          <input type="text" id="editor-files" class="input mono-text" autocomplete="off" placeholder="cmd/harness2/mcp_ui.go">
+        </div>
+        <div class="field">
+          <label for="editor-symbols">Symbols (comma-separated)</label>
+          <input type="text" id="editor-symbols" class="input mono-text" autocomplete="off" placeholder="Store.AddWithOptions">
+        </div>
+      </div>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="editor-links">Links (comma-separated)</label>
+          <input type="text" id="editor-links" class="input mono-text" autocomplete="off" placeholder="domain/id, domain/other-id">
+        </div>
+        <div class="field">
+          <label for="editor-supersedes">Supersedes (comma-separated)</label>
+          <input type="text" id="editor-supersedes" class="input mono-text" autocomplete="off" placeholder="domain/old-id">
+        </div>
+      </div>
+
+      <label class="checkbox-field" for="editor-autolink">
+        <input type="checkbox" id="editor-autolink">
+        <span>Auto-link related active lessons on save</span>
+      </label>
+
+      <p id="editor-error" class="form-error" role="alert" hidden></p>
+      <div id="editor-result" class="editor-result" role="status" aria-live="polite" hidden></div>
+
+      <div class="modal-actions editor-actions">
+        <button type="submit" id="btn-editor-save" class="btn btn-primary">Save Lesson</button>
+        <button type="button" id="btn-editor-cancel" class="btn">Cancel</button>
+      </div>
+    </form>
   </aside>
 
   <!-- Bearer Token Modal -->

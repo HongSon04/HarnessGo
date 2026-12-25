@@ -938,6 +938,23 @@ kbd {
   color: var(--ink);
 }
 
+.section-divider {
+  margin-top: 2rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.section-title {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.toolbar-buttons-left {
+  margin-left: 0;
+}
+
 .sub-section {
   margin-top: 1.25rem;
 }
@@ -1165,6 +1182,110 @@ kbd {
   gap: 0.5rem;
 }
 
+.inline-confirm {
+  margin-top: 0.65rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--err-fg);
+  border-radius: var(--r-ctrl);
+  background: var(--err-bg);
+  font-size: 0.86rem;
+}
+
+.inline-confirm p {
+  margin: 0 0 0.55rem;
+  color: var(--ink);
+}
+
+.backdrop-editor {
+  z-index: 102;
+}
+
+.drawer-editor {
+  width: min(640px, 100vw);
+  z-index: 105;
+}
+
+.editor-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.7rem 0.85rem;
+}
+
+.editor-form .field {
+  min-width: 0;
+}
+
+.textarea {
+  resize: vertical;
+  min-height: 4.5rem;
+  line-height: 1.45;
+}
+
+.editor-result {
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--ok-border);
+  border-radius: var(--r-ctrl);
+  background: var(--ok-bg);
+  color: var(--ink);
+  font-size: 0.88rem;
+}
+
+.editor-result[data-tone="warn"] {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+}
+
+.editor-result-title {
+  display: block;
+  font-weight: 650;
+  color: var(--ok-fg);
+}
+
+.editor-result[data-tone="warn"] .editor-result-title {
+  color: var(--warn-fg);
+}
+
+.editor-result-list {
+  margin-top: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.editor-result-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+}
+
+.editor-actions {
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.code-chip {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  padding: 0.14rem 0.44rem;
+  border-radius: var(--r-ctrl);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.temporal-line {
+  margin: 0.25rem 0 0;
+  font-size: 0.78rem;
+}
+
 .feedback-status {
   min-height: 1.2rem;
   margin: 0.5rem 0 0;
@@ -1258,5 +1379,9 @@ kbd {
 
   .field-narrow {
     width: auto;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
   }
 }

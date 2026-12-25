@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Recursive Agent Harnessing · Universal MCP <code>2025-11-25</code> Server &amp; Web Dashboard · Native Go (Zero External Dependencies)</strong><br>
-  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping <code>v2.1.0</code> as a single ~15 MB pure-stdlib binary (0 external Go dependencies, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) with code-anchored Cognitive Retrieval v2 memory, native TLS, a background <code>daemon</code>, an embedded <code>/ui/</code> workbench, real-time SSE watcher, live reflexion hooks, 6-check <code>doctor</code>, multi-IDE SARIF auditor, and a supervised MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
+  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping <code>v2.2.0</code> as a single ~15 MB pure-stdlib binary (0 external Go dependencies, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) with code-anchored Cognitive Retrieval v2 memory, native TLS, a background <code>daemon</code>, a full-CRUD embedded <code>/ui/</code> workbench, real-time SSE watcher, live reflexion hooks, 6-check <code>doctor</code>, multi-IDE SARIF auditor, and a supervised MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
 </p>
 
 <p align="center">
@@ -37,7 +37,33 @@ A **harness** is everything around an AI model that makes it an effective agent:
 
 ---
 
-## What's New in `v2.1.0`
+## What's New in `v2.2.0`
+
+### Full CRUD, Upgrade, Auto-Link & Code Drift in `/ui/`
+
+The embedded Web Dashboard (`harness2 mcp --http 127.0.0.1:8787`, zero CDN, zero `innerHTML`/`localStorage`/`eval`) now exposes **16 guarded `/api/*` routes** — adding **7 new endpoints** behind `Host` / single-value loopback `Origin` / constant-time Bearer auth (`--read-only` → `403`, JSON `415`, 1 MiB body cap → `413`, SSE `notifications/resources/list_changed` broadcast on mutations):
+
+- **`POST /api/record/save`** — create, upsert, or supersede records with `files`, `symbols`, `supersedes`, and `auto_link`; returns `{record, upserted, similar_hints, conflicts}` (`400` on validation or secret errors without echoing secrets).
+- **`POST /api/record/delete`** — deletes by `{domain, id}` (`400` if blank, `404` if missing, `200 {deleted: true, domain, id}`).
+- **`GET /api/upgrade` & `POST /api/upgrade/apply`** — non-destructive legacy store upgrade dry-run/apply (`include_consolidate`, `min_similarity` `0.05..1.0`, `domain`, `project`).
+- **`GET /api/autolink` & `POST /api/autolink/apply`** — related-link preview/apply (`min_similarity` `0.05..1.0`, `max_links_per_record` `1..20`, `same_domain_only`, `domain`, `project`).
+- **`GET /api/drift`** — code drift check strictly scoped to server workspace/`cwd` (ignores caller `repo` query param).
+
+**UI enhancements (still zero `innerHTML`/`localStorage`/`eval`):**
+
+- **`+ New Lesson` modal** (`role="dialog"`, `Esc` closes; disabled in `--read-only`) with `domain`/`project`/`cue`/`lesson`/`evidence`/`edits`/`confidence`, comma-separated `tags`/`files`/`symbols`/`links`/`supersedes`, `auto_link` toggle, and clickable `similar_hints`/`conflicts` feedback.
+- **Detail Drawer** — shows `files`/`symbols` code-anchor chips alongside `valid_from`/`valid_to`, plus `Edit`, `Supersede` (prefills `supersedes`), and 2-step inline `Delete` (`Confirm Delete` / `Cancel`), all disabled in `--read-only`.
+- **Consolidate tab** — keeps Store Consolidation and adds **Legacy Store Upgrade & Auto-Link** (dry-run preview, proposed edges table, inline-confirmed Apply buttons) plus **Code Drift Detector** (`anchored_records`, `drifted_count`, `missing_file`/`missing_symbol` list).
+
+### CI `-race` Hardening
+
+- **`MCPClient.Close()` / `cmd.Wait()` race fix (`internal/plugin/plugin.go`):** added `reaped atomic.Bool` and deferred reaping to a background goroutine when `CloseReaderTimeout` expires before `readLoop` finishes, keeping `os/exec.Cmd.StdoutPipe` contract-safe.
+- **Plugin test synchronization (`internal/plugin/plugin_test.go`):** guarded `l.client` reads under `startMu` and replaced unsynchronized `cmd.ProcessState` polling with `reaped.Load()`.
+- **Thread-safe MCP logging (`cmd/harness2/mcp.go`):** wrapped MCP `errOut` with a mutex-protected `syncWriter` so concurrent tool goroutines never race on stderr/test buffers.
+
+---
+
+## Highlights from `v2.1.0`
 
 ### Backward Compatibility & One-Command Legacy Store Upgrade (`v0.1.0`–`v2.0.0`)
 
@@ -97,7 +123,7 @@ Served directly by `harness2 mcp --http 127.0.0.1:8787` with **zero CDN assets**
   3. **Consolidate** — hygiene dry-run & inline-confirm apply (never hard-deletes; disabled in `--read-only`).
   4. **IDE Audit** — 5-IDE always-on token gauge & filterable findings scoped to the server workspace root.
   5. **Plugins** — runtime supervision health & redacted `config` values.
-- **9 JSON API Routes:** `/api/overview`, `/api/search`, `/api/record`, `/api/graph`, `/api/consolidate`, `/api/consolidate/apply`, `/api/feedback`, `/api/audit`, `/api/plugins`.
+- **9 Base JSON API Routes (expanded to 16 in `v2.2.0`):** `/api/overview`, `/api/search`, `/api/record`, `/api/graph`, `/api/consolidate`, `/api/consolidate/apply`, `/api/feedback`, `/api/audit`, `/api/plugins`.
 - **Real-Time SSE Watcher (`mcp_watcher.go`):** polls the experience store fingerprint (default `1s`) and broadcasts `notifications/resources/list_changed` to open SSE sessions when external edits occur.
 
 ### Experience Power Tools
@@ -256,7 +282,7 @@ HARNESS2_MCP_TOKEN="replace-with-strong-token" \
 ./harness2 daemon stop
 ```
 
-Exposes `/ui/` (5-tab Web Dashboard), `/api/*` (9 JSON routes), `/mcp` (`POST` / `GET` SSE / `DELETE`), and `/healthz` with CSRF (`Host`/`Origin`/`Content-Type`), constant-time Bearer auth, `MCP-Protocol-Version` checks, `Mcp-Session-Id` lifecycle (256 sessions, 30m idle TTL), real-time SSE store watcher, and body caps (4 MiB `/mcp`, 1 MiB `/api/*`).
+Exposes `/ui/` (5-tab full-CRUD Web Dashboard), `/api/*` (16 JSON routes), `/mcp` (`POST` / `GET` SSE / `DELETE`), and `/healthz` with CSRF (`Host`/`Origin`/`Content-Type`), constant-time Bearer auth, `MCP-Protocol-Version` checks, `Mcp-Session-Id` lifecycle (256 sessions, 30m idle TTL), real-time SSE store watcher, and body caps (4 MiB `/mcp`, 1 MiB `/api/*`).
 
 <details>
 <summary>Manual JSON / CLI setup</summary>

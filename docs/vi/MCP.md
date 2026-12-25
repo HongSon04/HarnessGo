@@ -115,26 +115,32 @@ HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
   - `/mcp` (`POST` JSON-RPC, `GET` luồng SSE, `DELETE` hủy phiên)
   - `/healthz`
   - `/ui/` (`/` và `/ui` chuyển hướng `302` sang `/ui/`): workbench nhúng không CDN (`//go:embed ui/*`, giao diện Sáng/Tối, modal Bearer token chỉ lưu `sessionStorage`).
-- **5 tab Web Dashboard:**
-  - **Search & Score Inspector:** phân rã trực quan `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` + ngăn chi tiết & gửi phản hồi (`/` để focus ô tìm kiếm).
+- **5 tab Web Dashboard (`v2.2.0` CRUD đầy đủ, Upgrade, Auto-Link & Code Drift):**
+  - **Search & Score Inspector:** phân rã trực quan `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` (`/` để focus ô tìm kiếm), modal `+ New Lesson` (`role="dialog"`, bấm `Esc` để đóng, hỗ trợ `files`/`symbols`/`auto_link` và `similar_hints`/`conflicts`), cùng ngăn chi tiết hiển thị chip `files`/`symbols`, `valid_from`/`valid_to`, phản hồi và nút `Edit`, `Supersede` (tự điền `supersedes`), `Delete` xác nhận 2 bước nội tuyến (`Confirm Delete` / `Cancel`). Tất cả nút ghi tự khóa ở `--read-only`.
   - **Memory Graph:** đồ thị SVG tương tác (kéo, zoom, lọc; nét liền `link`, nét đứt `supersedes`, tối đa 500 nút).
-  - **Consolidate:** dry-run dọn dẹp kho & xác nhận apply nội tuyến (không xóa cứng).
+  - **Consolidate:** dry-run dọn dẹp kho & xác nhận apply nội tuyến (không xóa cứng), **Legacy Store Upgrade & Auto-Link** (xem trước, bảng cạnh đề xuất & nút Apply xác nhận nội tuyến) cùng **Code Drift Detector** (`anchored_records`, `drifted_count`, danh sách `missing_file`/`missing_symbol`).
   - **IDE Audit:** đồng hồ token luôn nạp cho 5 IDE & bảng kết quả lọc theo mức độ trên workspace của server.
   - **Plugins:** bảng giám sát sức khỏe runtime (giá trị `config` bị che `<redacted>`).
-- **9 JSON API route (`/api/*`):**
-  - `GET /api/overview` — phiên bản, chế độ, thống kê kho, số plugin khỏe, phiên SSE và trạng thái watcher
+- **16 JSON API route có bảo vệ (`/api/*`):**
+  - `GET /api/overview` — phiên bản (`2.2.0`), chế độ, thống kê kho, số plugin khỏe, phiên SSE và trạng thái watcher
   - `GET /api/search` — tìm kiếm lai kèm chi tiết điểm (tôn trọng `--read-only` khi ghi cache vector)
   - `GET /api/record` — lấy chi tiết một bản ghi theo `id` (tùy chọn `domain`)
+  - `POST /api/record/save` — tạo mới, upsert hoặc supersede kèm `files`, `symbols`, `supersedes`, `auto_link`; trả về `{record, upserted, similar_hints, conflicts}` (`400` khi lỗi dữ liệu/secret, không lặp lại secret; phát `notifications/resources/list_changed`)
+  - `POST /api/record/delete` — xóa `{domain, id}` (`400` khi thiếu, `404` nếu không tìm thấy, `200 {deleted: true, domain, id}`; phát `notifications/resources/list_changed`)
   - `GET /api/graph` — đồ thị quan hệ tất định (giới hạn 500 nút)
   - `GET /api/consolidate` — dry-run kiểm tra hygiene kho
   - `POST /api/consolidate/apply` — thực thi hợp nhất (chặn khi `--read-only`; phát `notifications/resources/list_changed` nếu có thay đổi)
+  - `GET /api/upgrade` & `POST /api/upgrade/apply` — xem trước và áp dụng nâng cấp kho cũ (`include_consolidate`, `min_similarity` `0.05..1.0`, `domain`, `project`; phát `notifications/resources/list_changed` khi `DomainsRewritten > 0 || LinksAdded > 0`)
+  - `GET /api/autolink` & `POST /api/autolink/apply` — xem trước và tạo liên kết tương đồng (`min_similarity` `0.05..1.0`, `max_links_per_record` `1..20`, `same_domain_only`, `domain`, `project`; phát `notifications/resources/list_changed` khi `EdgesAdded > 0`)
+  - `GET /api/drift` — kiểm tra trôi lệch mã nguồn giới hạn chặt trong workspace/`cwd` của server (bỏ qua tham số `repo` từ client)
   - `POST /api/feedback` — ghi nhận `helpful` / `stale` (chặn khi `--read-only`)
   - `GET /api/audit` — kiểm toán đa IDE cố định theo workspace root của server (bỏ qua tham số `path` từ client)
   - `GET /api/plugins` — danh sách manifest đã che `<redacted>` kèm sức khỏe giám sát
 - **SSE Watcher thời gian thực (`mcp_watcher.go`):** theo dõi dấu vân tay kho (`root` mtime, `INDEX.md`, các thư mục domain và `records.json`; mặc định `1s`) và phát `notifications/resources/list_changed` tới mọi phiên SSE đang mở khi có chỉnh sửa từ bên ngoài.
 - **Bảo vệ bảo mật:**
   - Kiểm tra CSRF chặt chẽ qua `Host`, đơn trị `Origin` loopback và `Content-Type`.
-  - CSP nghiêm ngặt trên `/ui/` (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, thao tác DOM/SVG 100% chống XSS (không dùng `innerHTML`/`localStorage`).
+  - CSP nghiêm ngặt trên `/ui/` (`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, thao tác DOM/SVG 100% chống XSS (không dùng `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`localStorage`/`eval`/`new Function`).
+  - Bảo vệ POST ghi dữ liệu: `--read-only` trả `403`, `Content-Type` không phải JSON trả `415`, payload vượt 1 MiB trả `413`.
   - Xác thực Bearer constant-time bằng SHA-256 (`--auth-token TOKEN` hoặc `HARNESS2_MCP_TOKEN`).
   - Xác thực header `MCP-Protocol-Version`.
   - Quản lý phiên `Mcp-Session-Id`: tối đa **256** phiên, hết hạn nhàn rỗi sau **30 phút**.
@@ -207,7 +213,7 @@ Mọi file `records.json` cũ (`v0.1.0`–`v2.0.0`) đều nạp mượt mà kh�
 
 ## Đảm bảo kỹ thuật
 
-- **Stdout sạch tuyệt đối (stdio):** `os.Stdout` được chuyển hướng sang `os.Stderr` đúng 1 lần khi khởi động; chỉ JSON-RPC NDJSON qua mutex được ghi ra stdout.
+- **Stdout sạch tuyệt đối (stdio):** `os.Stdout` được chuyển hướng sang `os.Stderr` đúng 1 lần khi khởi động; chỉ JSON-RPC NDJSON qua mutex được ghi ra stdout. Từ `v2.2.0`, `errOut` của MCP được bọc bởi `syncWriter` có mutex để các goroutine tool đồng thời không gây race khi ghi log.
 - **Không treo khi chạy lâu:** `ping`, `tools/list`, `resources/list`, `prompts/list` phản hồi tức thì; hỗ trợ `notifications/cancelled`.
 - **Chuẩn JSON-RPC 2.0:** `-32700` (lỗi parse JSON, `id: null`), `-32600` (sai envelope), `-32601` (không rõ method), `-32602` (sai tham số/tool — không bao giờ âm thầm fallback `k` hay `max_tasks`). Notification không nhận byte nào ra stdout.
 - **Giấy phép & Nguồn gốc:** Apache-2.0, bản port Go thuần từ **Harness²** của Google LLC ([arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)). Xem thêm [../PLUGINS.md](../PLUGINS.md).

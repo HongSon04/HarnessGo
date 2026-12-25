@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Tối ưu hóa Harness Đệ quy · MCP <code>2025-11-25</code> &amp; Web Dashboard Đa IDE · Go Thuần (0 Dependency)</strong><br>
-  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), phát hành <code>v2.1.0</code> trong một binary thuần stdlib duy nhất (~15 MB, 0 dependency ngoài, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) gồm bộ nhớ Cognitive Retrieval v2 neo mã nguồn, TLS gốc, <code>daemon</code> chạy nền, Web Dashboard nhúng tại <code>/ui/</code>, SSE watcher thời gian thực, hook reflexion trực tiếp, lệnh <code>doctor</code> 6 hạng mục, kiểm toán đa IDE xuất SARIF và host plugin MCP có giám sát cho <strong>9 IDE &amp; AI client</strong>.
+  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), phát hành <code>v2.2.0</code> trong một binary thuần stdlib duy nhất (~15 MB, 0 dependency ngoài, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) gồm bộ nhớ Cognitive Retrieval v2 neo mã nguồn, TLS gốc, <code>daemon</code> chạy nền, Web Dashboard nhúng hỗ trợ CRUD đầy đủ tại <code>/ui/</code>, SSE watcher thời gian thực, hook reflexion trực tiếp, lệnh <code>doctor</code> 6 hạng mục, kiểm toán đa IDE xuất SARIF và host plugin MCP có giám sát cho <strong>9 IDE &amp; AI client</strong>.
 </p>
 
 <p align="center">
@@ -37,7 +37,33 @@
 
 ---
 
-## Điểm mới ở `v2.1.0`
+## Điểm mới ở `v2.2.0`
+
+### CRUD đầy đủ, Nâng cấp kho, Auto-Link & Code Drift ngay trên `/ui/`
+
+Web Dashboard nhúng (`harness2 mcp --http 127.0.0.1:8787`, không CDN, không `innerHTML`/`localStorage`/`eval`) nay cung cấp **16 route `/api/*` có bảo vệ** — bổ sung **7 endpoint mới** đứng sau kiểm tra `Host` / `Origin` loopback đơn trị / xác thực Bearer constant-time (`--read-only` → `403`, JSON `415`, giới hạn body 1 MiB → `413`, phát SSE `notifications/resources/list_changed` khi có thay đổi):
+
+- **`POST /api/record/save`** — tạo mới, upsert hoặc thay thế (supersede) bản ghi kèm `files`, `symbols`, `supersedes` và `auto_link`; trả về `{record, upserted, similar_hints, conflicts}` (`400` khi sai dữ liệu hoặc chứa secret, không lặp lại secret trong thông báo lỗi).
+- **`POST /api/record/delete`** — xóa bản ghi theo `{domain, id}` (`400` nếu thiếu tham số, `404` nếu không tồn tại, `200 {deleted: true, domain, id}`).
+- **`GET /api/upgrade` & `POST /api/upgrade/apply`** — xem trước (dry-run) và áp dụng nâng cấp kho cũ không mất dữ liệu (`include_consolidate`, `min_similarity` `0.05..1.0`, `domain`, `project`).
+- **`GET /api/autolink` & `POST /api/autolink/apply`** — xem trước và tạo liên kết tương đồng (`min_similarity` `0.05..1.0`, `max_links_per_record` `1..20`, `same_domain_only`, `domain`, `project`).
+- **`GET /api/drift`** — phát hiện trôi lệch mã nguồn giới hạn chặt trong workspace/`cwd` của server (bỏ qua tham số `repo` do client truyền lên).
+
+**Nâng cấp giao diện (vẫn 0 `innerHTML`/`localStorage`/`eval`):**
+
+- **Modal `+ New Lesson`** (`role="dialog"`, bấm `Esc` để đóng; tự khóa ở `--read-only`) hỗ trợ đầy đủ `domain`/`project`/`cue`/`lesson`/`evidence`/`edits`/`confidence`, danh sách cách nhau dấu phẩy `tags`/`files`/`symbols`/`links`/`supersedes`, tùy chọn `auto_link` và hiển thị `similar_hints`/`conflicts`.
+- **Ngăn chi tiết (Detail Drawer)** — hiển thị chip neo mã nguồn `files`/`symbols` cùng `valid_from`/`valid_to`, kèm nút `Edit`, `Supersede` (tự điền `supersedes`) và `Delete` xác nhận 2 bước nội tuyến (`Confirm Delete` / `Cancel`), tất cả đều khóa ở `--read-only`.
+- **Tab Consolidate** — giữ nguyên dọn dẹp kho và bổ sung **Legacy Store Upgrade & Auto-Link** (xem trước dry-run, bảng cạnh đề xuất, nút Apply xác nhận nội tuyến) cùng **Code Drift Detector** (`anchored_records`, `drifted_count`, danh sách `missing_file`/`missing_symbol`).
+
+### Gia cố `-race` cho CI
+
+- **Sửa race giữa `MCPClient.Close()` và `cmd.Wait()` (`internal/plugin/plugin.go`):** bổ sung `reaped atomic.Bool` và đẩy việc chờ thu hồi tiến trình sang goroutine riêng khi `CloseReaderTimeout` hết hạn trước lúc `readLoop` kết thúc, tuân thủ nghiêm hợp đồng `os/exec.Cmd.StdoutPipe`.
+- **Đồng bộ hóa test plugin (`internal/plugin/plugin_test.go`):** bảo vệ mọi thao tác đọc `l.client` dưới `startMu` và thay việc đọc `cmd.ProcessState` không đồng bộ bằng `reaped.Load()`.
+- **Ghi log MCP an toàn đa luồng (`cmd/harness2/mcp.go`):** bọc `errOut` bằng `syncWriter` có mutex để nhiều goroutine tool cùng ghi cảnh báo không gây data race.
+
+---
+
+## Nền tảng từ `v2.1.0`
 
 ### Tương thích ngược & Nâng cấp kho cũ chỉ bằng 1 lệnh (`v0.1.0`–`v2.0.0`)
 
@@ -97,7 +123,7 @@ Chạy trực tiếp cùng `harness2 mcp --http 127.0.0.1:8787`, **không dùng 
   3. **Consolidate** — chạy dry-run kiểm tra sức khỏe kho và xác nhận nội tuyến trước khi apply (không xóa cứng; khóa trong `--read-only`).
   4. **IDE Audit** — đồng hồ ước lượng token luôn nạp cho 5 IDE & bảng lỗi lọc theo mức độ trên thư mục workspace của server.
   5. **Plugins** — trạng thái giám sát runtime và cấu hình đã che `<redacted>`.
-- **9 JSON API route:** `/api/overview`, `/api/search`, `/api/record`, `/api/graph`, `/api/consolidate`, `/api/consolidate/apply`, `/api/feedback`, `/api/audit`, `/api/plugins`.
+- **9 JSON API route nền (mở rộng lên 16 ở `v2.2.0`):** `/api/overview`, `/api/search`, `/api/record`, `/api/graph`, `/api/consolidate`, `/api/consolidate/apply`, `/api/feedback`, `/api/audit`, `/api/plugins`.
 - **SSE Watcher thời gian thực (`mcp_watcher.go`):** theo dõi dấu vân tay thư mục kinh nghiệm (mặc định `1s`) và phát `notifications/resources/list_changed` tới mọi phiên SSE đang mở khi kho bị chỉnh sửa từ bên ngoài.
 
 ### Công cụ mở rộng Experience
@@ -256,7 +282,7 @@ HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
 ./harness2 daemon stop
 ```
 
-Cung cấp `/ui/` (Web Dashboard 5 tab), `/api/*` (9 JSON route), `/mcp` (`POST` / `GET` SSE / `DELETE`) và `/healthz` với kiểm tra CSRF (`Host`/`Origin`/`Content-Type`), xác thực Bearer constant-time bằng SHA-256, kiểm tra `MCP-Protocol-Version`, quản lý phiên `Mcp-Session-Id` (tối đa 256 phiên, hết hạn nhàn rỗi 30 phút), SSE watcher thời gian thực và giới hạn body (4 MiB `/mcp`, 1 MiB `/api/*`).
+Cung cấp `/ui/` (Web Dashboard 5 tab hỗ trợ CRUD đầy đủ), `/api/*` (16 JSON route), `/mcp` (`POST` / `GET` SSE / `DELETE`) và `/healthz` với kiểm tra CSRF (`Host`/`Origin`/`Content-Type`), xác thực Bearer constant-time bằng SHA-256, kiểm tra `MCP-Protocol-Version`, quản lý phiên `Mcp-Session-Id` (tối đa 256 phiên, hết hạn nhàn rỗi 30 phút), SSE watcher thời gian thực và giới hạn body (4 MiB `/mcp`, 1 MiB `/api/*`).
 
 <details>
 <summary>Cấu hình JSON / CLI thủ công</summary>

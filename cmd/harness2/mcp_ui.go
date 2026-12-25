@@ -151,9 +151,16 @@ func (h *mcpHTTPHandler) registerUIRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/overview", h.guardAPI(http.MethodGet, h.handleAPIOverview))
 	mux.HandleFunc("/api/search", h.guardAPI(http.MethodGet, h.handleAPISearch))
 	mux.HandleFunc("/api/record", h.guardAPI(http.MethodGet, h.handleAPIRecord))
+	mux.HandleFunc("/api/record/save", h.guardAPI(http.MethodPost, h.handleAPIRecordSave))
+	mux.HandleFunc("/api/record/delete", h.guardAPI(http.MethodPost, h.handleAPIRecordDelete))
 	mux.HandleFunc("/api/graph", h.guardAPI(http.MethodGet, h.handleAPIGraph))
 	mux.HandleFunc("/api/consolidate", h.guardAPI(http.MethodGet, h.handleAPIConsolidateDryRun))
 	mux.HandleFunc("/api/consolidate/apply", h.guardAPI(http.MethodPost, h.handleAPIConsolidateApply))
+	mux.HandleFunc("/api/upgrade", h.guardAPI(http.MethodGet, h.handleAPIUpgradeDryRun))
+	mux.HandleFunc("/api/upgrade/apply", h.guardAPI(http.MethodPost, h.handleAPIUpgradeApply))
+	mux.HandleFunc("/api/autolink", h.guardAPI(http.MethodGet, h.handleAPIAutoLinkDryRun))
+	mux.HandleFunc("/api/autolink/apply", h.guardAPI(http.MethodPost, h.handleAPIAutoLinkApply))
+	mux.HandleFunc("/api/drift", h.guardAPI(http.MethodGet, h.handleAPIDrift))
 	mux.HandleFunc("/api/feedback", h.guardAPI(http.MethodPost, h.handleAPIFeedback))
 	mux.HandleFunc("/api/audit", h.guardAPI(http.MethodGet, h.handleAPIAudit))
 	mux.HandleFunc("/api/plugins", h.guardAPI(http.MethodGet, h.handleAPIPlugins))
@@ -371,6 +378,98 @@ func (h *mcpHTTPHandler) handleAPIRecord(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeAPIJSON(w, http.StatusOK, rec)
+}
+
+func (h *mcpHTTPHandler) handleAPIRecordSave(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID         string   `json:"id"`
+		Domain     string   `json:"domain"`
+		Project    string   `json:"project"`
+		Task       string   `json:"task"`
+		Cue        string   `json:"cue"`
+		Lesson     string   `json:"lesson"`
+		Evidence   string   `json:"evidence"`
+		Edits      string   `json:"edits"`
+		Confidence string   `json:"confidence"`
+		Tags       []string `json:"tags"`
+		Links      []string `json:"links"`
+		Files      []string `json:"files"`
+		Symbols    []string `json:"symbols"`
+		Supersedes []string `json:"supersedes"`
+		AutoLink   bool     `json:"auto_link"`
+	}
+	if !h.readAPIJSONBody(w, r, &body) {
+		return
+	}
+	rec := exp.ExperienceRecord{
+		ID:         body.ID,
+		Domain:     body.Domain,
+		Project:    body.Project,
+		Task:       body.Task,
+		Cue:        body.Cue,
+		Lesson:     body.Lesson,
+		Evidence:   body.Evidence,
+		Edits:      body.Edits,
+		Confidence: body.Confidence,
+		Tags:       body.Tags,
+		Links:      body.Links,
+		Files:      body.Files,
+		Symbols:    body.Symbols,
+	}
+	res, err := expStore().AddWithOptions(rec, exp.AddRecordOptions{
+		AutoLink:   body.AutoLink,
+		Supersedes: body.Supersedes,
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	similar := res.Similar
+	if similar == nil {
+		similar = []exp.SimilarHint{}
+	}
+	conflicts := res.Conflicts
+	if conflicts == nil {
+		conflicts = []exp.ConflictHint{}
+	}
+	h.broadcastNotification("notifications/resources/list_changed", nil)
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"record":        res.Record,
+		"upserted":      res.Upserted,
+		"similar_hints": similar,
+		"conflicts":     conflicts,
+	})
+}
+
+func (h *mcpHTTPHandler) handleAPIRecordDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Domain string `json:"domain"`
+		ID     string `json:"id"`
+	}
+	if !h.readAPIJSONBody(w, r, &body) {
+		return
+	}
+	domain := strings.TrimSpace(body.Domain)
+	id := strings.TrimSpace(body.ID)
+	if domain == "" || id == "" {
+		writeAPIError(w, http.StatusBadRequest, "domain and id are required")
+		return
+	}
+	deleted, err := expStore().Forget(domain, id)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !deleted {
+		writeAPIError(w, http.StatusNotFound, "record not found")
+		return
+	}
+	h.broadcastNotification("notifications/resources/list_changed", nil)
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"domain":  domain,
+		"id":      id,
+	})
 }
 
 type graphNode struct {
@@ -691,6 +790,226 @@ func (h *mcpHTTPHandler) handleAPIConsolidateApply(w http.ResponseWriter, r *htt
 	domainsChanged := beforeOK && afterOK && !slices.Equal(beforeDomains, afterDomains)
 	if domainsChanged || rep.MergedCount > 0 || rep.SupersededCount > 0 || rep.ArchivedCount > 0 {
 		h.broadcastNotification("notifications/resources/list_changed", nil)
+	}
+	writeAPIJSON(w, http.StatusOK, rep)
+}
+
+func validateSimilarityThreshold(v float64, minVal float64) string {
+	if v == 0 {
+		return ""
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < minVal || v > 1.0 {
+		return "min_similarity must be between " + strconv.FormatFloat(minVal, 'f', -1, 64) + " and 1.0"
+	}
+	return ""
+}
+
+func validateOptionalFilterDomain(domain string) (string, string) {
+	trimmed := strings.TrimSpace(domain)
+	if trimmed == "" {
+		return "", ""
+	}
+	if _, err := validateResourceDomain(trimmed); err != nil {
+		return "", "invalid domain: " + err.Error()
+	}
+	return trimmed, ""
+}
+
+func normalizeAutoLinkReport(rep *exp.AutoLinkReport) {
+	if rep != nil && rep.ProposedEdges == nil {
+		rep.ProposedEdges = []exp.AutoLinkEdge{}
+	}
+}
+
+func (h *mcpHTTPHandler) handleAPIUpgradeDryRun(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	includeCons, ok := parseQueryBool(q.Get("include_consolidate"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "include_consolidate must be a boolean")
+		return
+	}
+	var minSim float64
+	if raw := strings.TrimSpace(q.Get("min_similarity")); raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid min_similarity")
+			return
+		}
+		minSim = v
+	}
+	if errMsg := validateSimilarityThreshold(minSim, 0.05); errMsg != "" {
+		writeAPIError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	domain, domErr := validateOptionalFilterDomain(q.Get("domain"))
+	if domErr != "" {
+		writeAPIError(w, http.StatusBadRequest, domErr)
+		return
+	}
+	rep, err := expStore().Upgrade(exp.UpgradeOptions{
+		DryRun:                true,
+		IncludeConsolidate:    includeCons,
+		AutoLinkMinSimilarity: minSim,
+		Domain:                domain,
+		Project:               strings.TrimSpace(q.Get("project")),
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	normalizeAutoLinkReport(rep.AutoLink)
+	writeAPIJSON(w, http.StatusOK, rep)
+}
+
+func (h *mcpHTTPHandler) handleAPIUpgradeApply(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IncludeConsolidate bool    `json:"include_consolidate"`
+		MinSimilarity      float64 `json:"min_similarity"`
+		Domain             string  `json:"domain"`
+		Project            string  `json:"project"`
+	}
+	if !h.readAPIJSONBody(w, r, &body) {
+		return
+	}
+	if errMsg := validateSimilarityThreshold(body.MinSimilarity, 0.05); errMsg != "" {
+		writeAPIError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	domain, domErr := validateOptionalFilterDomain(body.Domain)
+	if domErr != "" {
+		writeAPIError(w, http.StatusBadRequest, domErr)
+		return
+	}
+	rep, err := expStore().Upgrade(exp.UpgradeOptions{
+		DryRun:                false,
+		IncludeConsolidate:    body.IncludeConsolidate,
+		AutoLinkMinSimilarity: body.MinSimilarity,
+		Domain:                domain,
+		Project:               strings.TrimSpace(body.Project),
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	normalizeAutoLinkReport(rep.AutoLink)
+	if rep.DomainsRewritten > 0 || rep.LinksAdded > 0 {
+		h.broadcastNotification("notifications/resources/list_changed", nil)
+	}
+	writeAPIJSON(w, http.StatusOK, rep)
+}
+
+func (h *mcpHTTPHandler) handleAPIAutoLinkDryRun(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var minSim float64
+	if raw := strings.TrimSpace(q.Get("min_similarity")); raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid min_similarity")
+			return
+		}
+		minSim = v
+	}
+	if errMsg := validateSimilarityThreshold(minSim, 0.05); errMsg != "" {
+		writeAPIError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	maxLinks, ok := parseQueryInt(q.Get("max_links_per_record"), 0, 0, 20)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "max_links_per_record must be an integer between 1 and 20")
+		return
+	}
+	sameDomainOnly, ok := parseQueryBool(q.Get("same_domain_only"))
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "same_domain_only must be a boolean")
+		return
+	}
+	domain, domErr := validateOptionalFilterDomain(q.Get("domain"))
+	if domErr != "" {
+		writeAPIError(w, http.StatusBadRequest, domErr)
+		return
+	}
+	rep, err := expStore().AutoLink(exp.AutoLinkOptions{
+		DryRun:            true,
+		MinSimilarity:     minSim,
+		MaxLinksPerRecord: maxLinks,
+		SameDomainOnly:    sameDomainOnly,
+		Domain:            domain,
+		Project:           strings.TrimSpace(q.Get("project")),
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	normalizeAutoLinkReport(&rep)
+	writeAPIJSON(w, http.StatusOK, rep)
+}
+
+func (h *mcpHTTPHandler) handleAPIAutoLinkApply(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MinSimilarity     float64 `json:"min_similarity"`
+		MaxLinksPerRecord int     `json:"max_links_per_record"`
+		SameDomainOnly    bool    `json:"same_domain_only"`
+		Domain            string  `json:"domain"`
+		Project           string  `json:"project"`
+	}
+	if !h.readAPIJSONBody(w, r, &body) {
+		return
+	}
+	if errMsg := validateSimilarityThreshold(body.MinSimilarity, 0.05); errMsg != "" {
+		writeAPIError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	if body.MaxLinksPerRecord != 0 && (body.MaxLinksPerRecord < 1 || body.MaxLinksPerRecord > 20) {
+		writeAPIError(w, http.StatusBadRequest, "max_links_per_record must be an integer between 1 and 20")
+		return
+	}
+	domain, domErr := validateOptionalFilterDomain(body.Domain)
+	if domErr != "" {
+		writeAPIError(w, http.StatusBadRequest, domErr)
+		return
+	}
+	rep, err := expStore().AutoLink(exp.AutoLinkOptions{
+		DryRun:            false,
+		MinSimilarity:     body.MinSimilarity,
+		MaxLinksPerRecord: body.MaxLinksPerRecord,
+		SameDomainOnly:    body.SameDomainOnly,
+		Domain:            domain,
+		Project:           strings.TrimSpace(body.Project),
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	normalizeAutoLinkReport(&rep)
+	if rep.EdgesAdded > 0 {
+		h.broadcastNotification("notifications/resources/list_changed", nil)
+	}
+	writeAPIJSON(w, http.StatusOK, rep)
+}
+
+func (h *mcpHTTPHandler) handleAPIDrift(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	domain, domErr := validateOptionalFilterDomain(q.Get("domain"))
+	if domErr != "" {
+		writeAPIError(w, http.StatusBadRequest, domErr)
+		return
+	}
+	// Strictly scope to defaultAuditPath(); ignore any caller-supplied repo param.
+	repoRoot, err := defaultAuditPath()
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rep, err := expStore().DetectDrift(repoRoot, exp.DriftOptions{
+		Domain:  domain,
+		Project: strings.TrimSpace(q.Get("project")),
+	})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rep.Items == nil {
+		rep.Items = []exp.DriftItem{}
 	}
 	writeAPIJSON(w, http.StatusOK, rep)
 }

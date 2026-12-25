@@ -33,11 +33,15 @@
     graphEdgeEls: [],
     consolidateReport: null,
     consolidateLoaded: false,
+    upgradeLoaded: false,
+    driftLoaded: false,
     auditReport: null,
     auditLoaded: false,
     pluginsData: null,
     pluginsLoaded: false,
     drawerRecord: null,
+    editorMode: 'create',
+    editorReturnFocus: null,
     lastFocusEl: null,
     pendingRetry: null
   };
@@ -307,10 +311,65 @@
     populateSelect(byId('graph-project'), projects, 'All projects');
     populateSelect(byId('cons-domain'), domains, 'All domains');
 
+    var domainList = byId('editor-domain-list');
+    if (domainList) {
+      clearNode(domainList);
+      for (var di = 0; di < domains.length; di++) {
+        var dlOpt = document.createElement('option');
+        dlOpt.value = domains[di];
+        domainList.appendChild(dlOpt);
+      }
+    }
+
     var applyBtn = byId('btn-cons-apply');
     var roNote = byId('cons-ro-note');
     applyBtn.disabled = state.readOnly;
     roNote.hidden = !state.readOnly;
+
+    var newBtn = byId('btn-new-lesson');
+    if (newBtn) {
+      newBtn.disabled = state.readOnly;
+      newBtn.title = state.readOnly ? 'Disabled in read-only mode' : '';
+    }
+    var upgApplyBtn = byId('btn-upgrade-apply');
+    if (upgApplyBtn) {
+      upgApplyBtn.disabled = state.readOnly;
+    }
+    var alApplyBtn = byId('btn-autolink-apply');
+    if (alApplyBtn) {
+      alApplyBtn.disabled = state.readOnly;
+    }
+    var upgRoNote = byId('upgrade-ro-note');
+    if (upgRoNote) {
+      upgRoNote.hidden = !state.readOnly;
+    }
+  }
+
+  function refreshAfterMutation(keepConsolidatePanels) {
+    if (state.activeTab === 'graph') {
+      loadGraph();
+    } else {
+      state.graphLoaded = false;
+    }
+    if (!keepConsolidatePanels) {
+      state.consolidateLoaded = false;
+      state.upgradeLoaded = false;
+      state.driftLoaded = false;
+    }
+    loadOverview().catch(function () {});
+    runSearch();
+  }
+
+  function parseCSVList(raw) {
+    var parts = String(raw || '').split(',');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var trimmed = parts[i].trim();
+      if (trimmed) {
+        out.push(trimmed);
+      }
+    }
+    return out;
   }
 
   function loadOverview() {
@@ -354,8 +413,16 @@
 
     if (tabName === 'graph' && !state.graphLoaded) {
       loadGraph();
-    } else if (tabName === 'consolidate' && !state.consolidateLoaded) {
-      loadConsolidateDryRun();
+    } else if (tabName === 'consolidate') {
+      if (!state.consolidateLoaded) {
+        loadConsolidateDryRun();
+      }
+      if (!state.upgradeLoaded) {
+        loadUpgradeDryRun();
+      }
+      if (!state.driftLoaded) {
+        loadDrift();
+      }
     } else if (tabName === 'audit' && !state.auditLoaded) {
       loadAudit();
     } else if (tabName === 'plugins' && !state.pluginsLoaded) {
@@ -1257,6 +1324,363 @@
     byId('btn-cons-confirm').addEventListener('click', applyConsolidation);
   }
 
+  // ---- Upgrade, Auto-Link & Code Drift ----
+
+  function buildEdgeSampleSection(title, edges) {
+    var sec = el('section', 'sub-section');
+    var list = Array.isArray(edges) ? edges : [];
+    var limit = 50;
+    var heading = title + ' (' + list.length + (list.length > limit ? ', showing first ' + limit : '') + ')';
+    sec.appendChild(el('h4', '', heading));
+
+    if (list.length === 0) {
+      sec.appendChild(el('p', 'muted-text', 'No new link edges proposed for the current threshold and filters.'));
+      return sec;
+    }
+
+    var wrap = el('div', 'table-scroll');
+    var table = el('table', 'data-table');
+    var thead = el('thead', '');
+    var hr = el('tr', '');
+    ['From', 'To', 'Score', 'Reason'].forEach(function (h) {
+      hr.appendChild(el('th', '', h));
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    var tbody = el('tbody', '');
+    var count = Math.min(limit, list.length);
+    for (var i = 0; i < count; i++) {
+      var e = list[i];
+      var tr = el('tr', '');
+      var fromTd = el('td', '');
+      fromTd.appendChild(makeRefButton(e.from));
+      var toTd = el('td', '');
+      toTd.appendChild(makeRefButton(e.to));
+      tr.appendChild(fromTd);
+      tr.appendChild(toTd);
+      tr.appendChild(el('td', 'mono-num', formatNum(e.score, 2)));
+      tr.appendChild(el('td', 'mono-text muted-text', e.reason || ''));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    sec.appendChild(wrap);
+    return sec;
+  }
+
+  function renderUpgradeReport(rep) {
+    var container = byId('upgrade-content');
+    container.setAttribute('aria-busy', 'false');
+    clearNode(container);
+
+    var strip = el('div', 'summary-strip');
+    strip.appendChild(makeStatItem('Mode', rep.dry_run ? 'Dry-run' : 'Applied', rep.dry_run ? 'neutral' : 'accent'));
+    strip.appendChild(makeStatItem('Scanned', rep.scanned_records || 0));
+    strip.appendChild(makeStatItem('valid_from backfilled', rep.valid_from_backfilled || 0, (rep.valid_from_backfilled || 0) > 0 ? 'warn' : 'ok'));
+    strip.appendChild(makeStatItem('Anchors backfilled', rep.anchors_backfilled || 0, (rep.anchors_backfilled || 0) > 0 ? 'warn' : 'ok'));
+    strip.appendChild(makeStatItem('Links added', rep.links_added || 0, (rep.links_added || 0) > 0 ? 'accent' : 'ok'));
+    strip.appendChild(makeStatItem('BOMs stripped', rep.boms_stripped || 0, (rep.boms_stripped || 0) > 0 ? 'warn' : 'ok'));
+    strip.appendChild(makeStatItem('Domains rewritten', rep.domains_rewritten || 0));
+    container.appendChild(strip);
+
+    if (rep.consolidate) {
+      var cr = rep.consolidate;
+      var cNote = el('p', 'muted-text',
+        'Included consolidate (' + (cr.dry_run ? 'dry-run' : 'applied') + '): scanned ' +
+        (cr.scanned_records || 0) + ', merged ' + (cr.merged_count || 0) +
+        ', superseded ' + (cr.superseded_count || 0) +
+        ', archived ' + (cr.archived_count || 0) + '.');
+      container.appendChild(cNote);
+    }
+
+    var edges = rep.auto_link && Array.isArray(rep.auto_link.proposed_edges) ? rep.auto_link.proposed_edges : [];
+    container.appendChild(buildEdgeSampleSection('Proposed upgrade edges', edges));
+  }
+
+  function renderAutoLinkReport(rep) {
+    var container = byId('upgrade-content');
+    container.setAttribute('aria-busy', 'false');
+    clearNode(container);
+
+    var strip = el('div', 'summary-strip');
+    strip.appendChild(makeStatItem('Mode', rep.dry_run ? 'Dry-run' : 'Applied', rep.dry_run ? 'neutral' : 'accent'));
+    strip.appendChild(makeStatItem('Scanned', rep.scanned_records || 0));
+    strip.appendChild(makeStatItem('Records updated', rep.records_updated || 0, (rep.records_updated || 0) > 0 ? 'accent' : 'ok'));
+    strip.appendChild(makeStatItem('Edges added', rep.edges_added || 0, (rep.edges_added || 0) > 0 ? 'accent' : 'ok'));
+    container.appendChild(strip);
+
+    container.appendChild(buildEdgeSampleSection('Proposed auto-link edges', rep.proposed_edges));
+  }
+
+  function readUpgradeFilters() {
+    var minSimRaw = byId('upgrade-min-sim').value.trim();
+    var maxLinksRaw = byId('autolink-max-links').value.trim();
+    var out = {
+      domain: byId('cons-domain').value,
+      project: byId('cons-project').value.trim(),
+      include_consolidate: byId('upgrade-include-cons').checked,
+      same_domain_only: byId('autolink-same-domain').checked
+    };
+    if (minSimRaw !== '') {
+      out.min_similarity = Number(minSimRaw);
+    }
+    if (maxLinksRaw !== '') {
+      out.max_links_per_record = Number(maxLinksRaw);
+    }
+    return out;
+  }
+
+  function loadUpgradeDryRun() {
+    var container = byId('upgrade-content');
+    var f = readUpgradeFilters();
+    var params = new URLSearchParams();
+    if (f.domain) {
+      params.set('domain', f.domain);
+    }
+    if (f.project) {
+      params.set('project', f.project);
+    }
+    if (f.include_consolidate) {
+      params.set('include_consolidate', 'true');
+    }
+    if (f.min_similarity !== undefined) {
+      params.set('min_similarity', String(f.min_similarity));
+    }
+    container.setAttribute('aria-busy', 'true');
+    renderStateBox(container, 'Previewing store upgrade...', 'Checking BOMs, valid_from timestamps, code anchors, and proposed links.');
+
+    return apiFetch('/api/upgrade?' + params.toString(), null, loadUpgradeDryRun)
+      .then(function (rep) {
+        state.upgradeLoaded = true;
+        renderUpgradeReport(rep);
+      })
+      .catch(function (err) {
+        container.setAttribute('aria-busy', 'false');
+        if (err.status !== 401) {
+          renderStateBox(container, 'Upgrade preview failed', err.message, 'error');
+        }
+      });
+  }
+
+  function applyUpgrade() {
+    var container = byId('upgrade-content');
+    byId('upgrade-confirm').hidden = true;
+    var f = readUpgradeFilters();
+    var body = { include_consolidate: f.include_consolidate };
+    if (f.domain) {
+      body.domain = f.domain;
+    }
+    if (f.project) {
+      body.project = f.project;
+    }
+    if (f.min_similarity !== undefined) {
+      body.min_similarity = f.min_similarity;
+    }
+    container.setAttribute('aria-busy', 'true');
+    renderStateBox(container, 'Applying store upgrade...', 'Modernizing legacy metadata, backfilling anchors, and rewriting index files.');
+
+    return apiFetch('/api/upgrade/apply', { method: 'POST', body: body }, applyUpgrade)
+      .then(function (rep) {
+        state.upgradeLoaded = true;
+        renderUpgradeReport(rep);
+        showGlobalStatus(
+          'Upgrade applied: valid_from ' + (rep.valid_from_backfilled || 0) +
+          ', anchors ' + (rep.anchors_backfilled || 0) +
+          ', links ' + (rep.links_added || 0) +
+          ', BOMs ' + (rep.boms_stripped || 0) + '.',
+          'ok'
+        );
+        refreshAfterMutation(true);
+      })
+      .catch(function (err) {
+        container.setAttribute('aria-busy', 'false');
+        if (err.status !== 401) {
+          renderStateBox(container, 'Upgrade apply failed', err.message, 'error');
+        }
+      });
+  }
+
+  function loadAutoLinkDryRun() {
+    var container = byId('upgrade-content');
+    var f = readUpgradeFilters();
+    var params = new URLSearchParams();
+    if (f.domain) {
+      params.set('domain', f.domain);
+    }
+    if (f.project) {
+      params.set('project', f.project);
+    }
+    if (f.same_domain_only) {
+      params.set('same_domain_only', 'true');
+    }
+    if (f.min_similarity !== undefined) {
+      params.set('min_similarity', String(f.min_similarity));
+    }
+    if (f.max_links_per_record !== undefined) {
+      params.set('max_links_per_record', String(f.max_links_per_record));
+    }
+    container.setAttribute('aria-busy', 'true');
+    renderStateBox(container, 'Previewing auto-link...', 'Scoring active record pairs across tokens, tags, and code anchors.');
+
+    return apiFetch('/api/autolink?' + params.toString(), null, loadAutoLinkDryRun)
+      .then(function (rep) {
+        state.upgradeLoaded = true;
+        renderAutoLinkReport(rep);
+      })
+      .catch(function (err) {
+        container.setAttribute('aria-busy', 'false');
+        if (err.status !== 401) {
+          renderStateBox(container, 'Auto-link preview failed', err.message, 'error');
+        }
+      });
+  }
+
+  function applyAutoLink() {
+    var container = byId('upgrade-content');
+    byId('autolink-confirm').hidden = true;
+    var f = readUpgradeFilters();
+    var body = { same_domain_only: f.same_domain_only };
+    if (f.domain) {
+      body.domain = f.domain;
+    }
+    if (f.project) {
+      body.project = f.project;
+    }
+    if (f.min_similarity !== undefined) {
+      body.min_similarity = f.min_similarity;
+    }
+    if (f.max_links_per_record !== undefined) {
+      body.max_links_per_record = f.max_links_per_record;
+    }
+    container.setAttribute('aria-busy', 'true');
+    renderStateBox(container, 'Applying auto-link...', 'Writing proposed bidirectional links to matching records.');
+
+    return apiFetch('/api/autolink/apply', { method: 'POST', body: body }, applyAutoLink)
+      .then(function (rep) {
+        state.upgradeLoaded = true;
+        renderAutoLinkReport(rep);
+        showGlobalStatus(
+          'Auto-link applied: updated ' + (rep.records_updated || 0) +
+          ' record(s), added ' + (rep.edges_added || 0) + ' edge(s).',
+          'ok'
+        );
+        refreshAfterMutation(true);
+      })
+      .catch(function (err) {
+        container.setAttribute('aria-busy', 'false');
+        if (err.status !== 401) {
+          renderStateBox(container, 'Auto-link apply failed', err.message, 'error');
+        }
+      });
+  }
+
+  function bindUpgradeAndAutoLink() {
+    byId('btn-upgrade-preview').addEventListener('click', loadUpgradeDryRun);
+    byId('btn-upgrade-apply').addEventListener('click', function () {
+      if (state.readOnly) {
+        return;
+      }
+      byId('autolink-confirm').hidden = true;
+      byId('upgrade-confirm').hidden = false;
+      byId('btn-upgrade-confirm').focus();
+    });
+    byId('btn-upgrade-cancel').addEventListener('click', function () {
+      byId('upgrade-confirm').hidden = true;
+    });
+    byId('btn-upgrade-confirm').addEventListener('click', applyUpgrade);
+
+    byId('btn-autolink-preview').addEventListener('click', loadAutoLinkDryRun);
+    byId('btn-autolink-apply').addEventListener('click', function () {
+      if (state.readOnly) {
+        return;
+      }
+      byId('upgrade-confirm').hidden = true;
+      byId('autolink-confirm').hidden = false;
+      byId('btn-autolink-confirm').focus();
+    });
+    byId('btn-autolink-cancel').addEventListener('click', function () {
+      byId('autolink-confirm').hidden = true;
+    });
+    byId('btn-autolink-confirm').addEventListener('click', applyAutoLink);
+  }
+
+  function renderDriftReport(rep) {
+    var container = byId('drift-content');
+    container.setAttribute('aria-busy', 'false');
+    clearNode(container);
+    byId('drift-repo-root').textContent = rep.repo_root || '';
+
+    var items = Array.isArray(rep.items) ? rep.items : [];
+    var strip = el('div', 'summary-strip');
+    strip.appendChild(makeStatItem('Scanned', rep.scanned_records || 0));
+    strip.appendChild(makeStatItem('Anchored records', rep.anchored_records || 0));
+    strip.appendChild(makeStatItem('Drifted', rep.drifted_count || items.length, items.length > 0 ? 'warn' : 'ok'));
+    container.appendChild(strip);
+
+    if (items.length === 0) {
+      var clean = el('div', 'state-box');
+      clean.setAttribute('data-kind', 'ok');
+      clean.appendChild(el('strong', 'state-title', 'No code anchor drift detected'));
+      clean.appendChild(el('p', 'state-detail',
+        (rep.anchored_records || 0) > 0
+          ? 'All checked file and symbol anchors across ' + rep.anchored_records + ' record(s) match the current workspace.'
+          : 'No active records in the current filter have file or symbol anchors yet.'));
+      container.appendChild(clean);
+      return;
+    }
+
+    var list = el('div', 'flat-list');
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var row = el('div', 'flat-row');
+      var head = el('div', 'row-head');
+      head.appendChild(makeRefButton(item.ref || ((item.domain || '') + '/' + (item.id || ''))));
+      head.appendChild(makeBadge(item.kind || 'drift', item.kind === 'missing_file' ? 'err' : 'warn'));
+      head.appendChild(el('span', 'code-chip', item.target || ''));
+      row.appendChild(head);
+      if (item.cue) {
+        row.appendChild(el('p', 'result-lesson', item.cue));
+      }
+      if (item.detail) {
+        row.appendChild(el('div', 'cell-sub', item.detail));
+      }
+      list.appendChild(row);
+    }
+    container.appendChild(list);
+  }
+
+  function loadDrift() {
+    var container = byId('drift-content');
+    var params = new URLSearchParams();
+    var dom = byId('cons-domain').value;
+    var proj = byId('cons-project').value.trim();
+    if (dom) {
+      params.set('domain', dom);
+    }
+    if (proj) {
+      params.set('project', proj);
+    }
+    container.setAttribute('aria-busy', 'true');
+    renderStateBox(container, 'Scanning code anchors...', 'Checking anchored files and symbols against the server workspace root.');
+
+    return apiFetch('/api/drift?' + params.toString(), null, loadDrift)
+      .then(function (rep) {
+        state.driftLoaded = true;
+        renderDriftReport(rep);
+      })
+      .catch(function (err) {
+        container.setAttribute('aria-busy', 'false');
+        if (err.status !== 401) {
+          renderStateBox(container, 'Drift scan failed', err.message, 'error');
+        }
+      });
+  }
+
+  function bindDrift() {
+    byId('btn-drift-scan').addEventListener('click', loadDrift);
+  }
+
   // ---- IDE Audit ----
 
   function buildTokenGauge(chars, estTokens) {
@@ -1575,6 +1999,13 @@
       ' | updated ' + formatTimestamp(rec.updated_at);
     body.appendChild(metrics);
 
+    if (rec.valid_from || rec.valid_to) {
+      var temporal = el('div', 'temporal-line mono-text muted-text');
+      temporal.textContent = 'valid_from ' + formatTimestamp(rec.valid_from) +
+        (rec.valid_to ? (' | valid_to ' + formatTimestamp(rec.valid_to)) : '');
+      body.appendChild(temporal);
+    }
+
     function addSection(title, content) {
       if (!content) {
         return;
@@ -1588,6 +2019,28 @@
     addSection('Lesson', rec.lesson);
     addSection('Evidence', rec.evidence);
     addSection('Edits', rec.edits);
+
+    if (Array.isArray(rec.files) && rec.files.length > 0) {
+      var fileSec = el('div', 'drawer-section');
+      fileSec.appendChild(el('h3', '', 'Files'));
+      var fWrap = el('div', 'ref-group');
+      for (var fi = 0; fi < rec.files.length; fi++) {
+        fWrap.appendChild(el('span', 'code-chip', rec.files[fi]));
+      }
+      fileSec.appendChild(fWrap);
+      body.appendChild(fileSec);
+    }
+
+    if (Array.isArray(rec.symbols) && rec.symbols.length > 0) {
+      var symSec = el('div', 'drawer-section');
+      symSec.appendChild(el('h3', '', 'Symbols'));
+      var syWrap = el('div', 'ref-group');
+      for (var syi = 0; syi < rec.symbols.length; syi++) {
+        syWrap.appendChild(el('span', 'code-chip', rec.symbols[syi]));
+      }
+      symSec.appendChild(syWrap);
+      body.appendChild(symSec);
+    }
 
     if (Array.isArray(rec.tags) && rec.tags.length > 0) {
       var tagSec = el('div', 'drawer-section');
@@ -1628,6 +2081,92 @@
       bySec.appendChild(makeRefButton(rec.superseded_by));
       body.appendChild(bySec);
     }
+
+    // CRUD Actions (Edit, Supersede, inline two-step Delete)
+    var actSec = el('div', 'drawer-section');
+    actSec.appendChild(el('h3', '', 'Manage Record'));
+    var actRow = el('div', 'drawer-actions');
+    var btnEdit = el('button', 'btn', 'Edit');
+    btnEdit.type = 'button';
+    btnEdit.disabled = state.readOnly;
+    var btnSupersede = el('button', 'btn', 'Supersede');
+    btnSupersede.type = 'button';
+    btnSupersede.disabled = state.readOnly;
+    var btnDelete = el('button', 'btn btn-danger', 'Delete');
+    btnDelete.type = 'button';
+    btnDelete.disabled = state.readOnly;
+
+    var delConfirm = el('div', 'inline-confirm');
+    delConfirm.hidden = true;
+    delConfirm.setAttribute('role', 'region');
+    delConfirm.setAttribute('aria-label', 'Confirm delete record');
+    delConfirm.appendChild(el('p', '', 'Permanently delete ' + (rec.domain || '') + '/' + (rec.id || '') + '? This removes it from records.json.'));
+    var delActions = el('div', 'confirm-actions');
+    var btnDelYes = el('button', 'btn btn-danger', 'Confirm Delete');
+    btnDelYes.type = 'button';
+    var btnDelNo = el('button', 'btn', 'Cancel');
+    btnDelNo.type = 'button';
+    var delStatus = el('p', 'feedback-status', '');
+    delStatus.setAttribute('aria-live', 'polite');
+
+    btnEdit.addEventListener('click', function () {
+      if (state.readOnly) {
+        return;
+      }
+      var returnTo = state.lastFocusEl || btnEdit;
+      closeRecordDrawer(true);
+      openEditorDrawer('edit', rec, returnTo);
+    });
+    btnSupersede.addEventListener('click', function () {
+      if (state.readOnly) {
+        return;
+      }
+      var returnTo = state.lastFocusEl || btnSupersede;
+      closeRecordDrawer(true);
+      openEditorDrawer('supersede', rec, returnTo);
+    });
+    btnDelete.addEventListener('click', function () {
+      if (state.readOnly) {
+        return;
+      }
+      delConfirm.hidden = false;
+      btnDelYes.focus();
+    });
+    btnDelNo.addEventListener('click', function () {
+      delConfirm.hidden = true;
+      btnDelete.focus();
+    });
+    function sendDelete() {
+      btnDelYes.disabled = true;
+      btnDelNo.disabled = true;
+      delStatus.textContent = 'Deleting record...';
+      apiFetch('/api/record/delete', {
+        method: 'POST',
+        body: { domain: rec.domain || '', id: rec.id || '' }
+      }, sendDelete)
+        .then(function () {
+          closeRecordDrawer(false);
+          showGlobalStatus('Deleted lesson ' + (rec.domain || '') + '/' + (rec.id || '') + '.', 'ok');
+          refreshAfterMutation(false);
+        })
+        .catch(function (err) {
+          btnDelYes.disabled = false;
+          btnDelNo.disabled = false;
+          delStatus.textContent = err.status === 401 ? 'Token required.' : ('Delete failed: ' + err.message);
+        });
+    }
+    btnDelYes.addEventListener('click', sendDelete);
+
+    delActions.appendChild(btnDelYes);
+    delActions.appendChild(btnDelNo);
+    delConfirm.appendChild(delActions);
+    delConfirm.appendChild(delStatus);
+    actRow.appendChild(btnEdit);
+    actRow.appendChild(btnSupersede);
+    actRow.appendChild(btnDelete);
+    actSec.appendChild(actRow);
+    actSec.appendChild(delConfirm);
+    body.appendChild(actSec);
 
     // Feedback controls
     var fbSec = el('div', 'drawer-section drawer-feedback');
@@ -1732,17 +2271,275 @@
       });
   }
 
-  function closeRecordDrawer() {
+  function closeRecordDrawer(suppressRestore) {
     var drawer = byId('record-drawer');
     if (drawer.hidden) {
       return;
     }
     drawer.hidden = true;
     byId('drawer-backdrop').hidden = true;
-    if (state.lastFocusEl && typeof state.lastFocusEl.focus === 'function') {
+    if (!suppressRestore && state.lastFocusEl && typeof state.lastFocusEl.focus === 'function') {
       state.lastFocusEl.focus();
+    }
+    if (!suppressRestore) {
       state.lastFocusEl = null;
     }
+  }
+
+  // ---- Lesson Editor Drawer ----
+
+  function setEditorResult(res) {
+    var box = byId('editor-result');
+    clearNode(box);
+    var rec = res && res.record ? res.record : {};
+    var hints = res && Array.isArray(res.similar_hints) ? res.similar_hints : [];
+    var conflicts = res && Array.isArray(res.conflicts) ? res.conflicts : [];
+    var hasAlerts = hints.length > 0 || conflicts.length > 0;
+
+    box.setAttribute('data-tone', conflicts.length > 0 ? 'warn' : 'ok');
+    box.appendChild(el('strong', 'editor-result-title',
+      (res.upserted ? 'Updated ' : 'Created ') + (rec.domain || '') + '/' + (rec.id || '')));
+
+    if (rec.id) {
+      var openWrap = el('div', 'editor-result-list');
+      var openItem = el('div', 'editor-result-item');
+      openItem.appendChild(el('span', 'muted-text', 'Saved record:'));
+      var refBtn = makeRefButton((rec.domain || '') + '/' + (rec.id || ''));
+      refBtn.addEventListener('click', function () {
+        closeEditorDrawer(true);
+      });
+      openItem.appendChild(refBtn);
+      openWrap.appendChild(openItem);
+      box.appendChild(openWrap);
+    }
+
+    if (hints.length > 0) {
+      var hWrap = el('div', 'editor-result-list');
+      hWrap.appendChild(el('span', '', 'Similar active lessons (' + hints.length + '):'));
+      for (var hi = 0; hi < hints.length; hi++) {
+        var h = hints[hi];
+        var hRow = el('div', 'editor-result-item');
+        var hBtn = makeRefButton((h.domain || '') + '/' + (h.id || ''));
+        hBtn.addEventListener('click', function () {
+          closeEditorDrawer(true);
+        });
+        hRow.appendChild(hBtn);
+        hRow.appendChild(makeBadge('sim ' + formatNum(h.similarity, 2), 'neutral'));
+        hRow.appendChild(el('span', 'muted-text', h.cue || ''));
+        hWrap.appendChild(hRow);
+      }
+      box.appendChild(hWrap);
+    }
+
+    if (conflicts.length > 0) {
+      var cWrap = el('div', 'editor-result-list');
+      cWrap.appendChild(el('span', '', 'Potential directive conflicts (' + conflicts.length + '):'));
+      for (var ci = 0; ci < conflicts.length; ci++) {
+        var c = conflicts[ci];
+        var cRow = el('div', 'editor-result-item');
+        var cBtn = makeRefButton((c.domain || '') + '/' + (c.id || ''));
+        cBtn.addEventListener('click', function () {
+          closeEditorDrawer(true);
+        });
+        cRow.appendChild(cBtn);
+        cRow.appendChild(makeBadge('sim ' + formatNum(c.similarity, 2), 'warn'));
+        cRow.appendChild(el('span', 'muted-text', c.reason || c.cue || ''));
+        cWrap.appendChild(cRow);
+      }
+      box.appendChild(cWrap);
+    }
+
+    box.hidden = false;
+    return hasAlerts;
+  }
+
+  function openEditorDrawer(mode, rec, triggerEl) {
+    if (state.readOnly) {
+      return;
+    }
+    state.editorMode = mode || 'create';
+    state.editorReturnFocus = triggerEl || document.activeElement;
+
+    var errEl = byId('editor-error');
+    var resEl = byId('editor-result');
+    var ctxEl = byId('editor-context-note');
+    errEl.hidden = true;
+    errEl.textContent = '';
+    resEl.hidden = true;
+    clearNode(resEl);
+    ctxEl.hidden = true;
+    ctxEl.textContent = '';
+
+    var idEl = byId('editor-id');
+    var domEl = byId('editor-domain');
+    var projEl = byId('editor-project');
+    var cueEl = byId('editor-cue');
+    var lessonEl = byId('editor-lesson');
+    var evEl = byId('editor-evidence');
+    var editsEl = byId('editor-edits');
+    var confEl = byId('editor-confidence');
+    var tagsEl = byId('editor-tags');
+    var filesEl = byId('editor-files');
+    var symsEl = byId('editor-symbols');
+    var linksEl = byId('editor-links');
+    var supEl = byId('editor-supersedes');
+    var autoEl = byId('editor-autolink');
+
+    if (mode === 'edit' && rec) {
+      byId('editor-title').textContent = 'Edit Lesson';
+      byId('editor-ref').textContent = (rec.domain || '') + ' / ' + (rec.id || '');
+      idEl.value = rec.id || '';
+      domEl.value = rec.domain || '';
+      projEl.value = rec.project || '';
+      cueEl.value = rec.cue || '';
+      lessonEl.value = rec.lesson || '';
+      evEl.value = rec.evidence || '';
+      editsEl.value = rec.edits || '';
+      confEl.value = rec.confidence || 'medium';
+      tagsEl.value = Array.isArray(rec.tags) ? rec.tags.join(', ') : '';
+      filesEl.value = Array.isArray(rec.files) ? rec.files.join(', ') : '';
+      symsEl.value = Array.isArray(rec.symbols) ? rec.symbols.join(', ') : '';
+      linksEl.value = Array.isArray(rec.links) ? rec.links.join(', ') : '';
+      supEl.value = Array.isArray(rec.supersedes) ? rec.supersedes.join(', ') : '';
+      autoEl.checked = false;
+    } else if (mode === 'supersede' && rec) {
+      var supRef = (rec.domain || '') + '/' + (rec.id || '');
+      byId('editor-title').textContent = 'Supersede Lesson';
+      byId('editor-ref').textContent = 'Replaces ' + supRef;
+      ctxEl.textContent = 'Replacing "' + (rec.cue || supRef) + '". Write a new cue so the store creates a new record instead of upserting the old one.';
+      ctxEl.hidden = false;
+      idEl.value = '';
+      domEl.value = rec.domain || '';
+      projEl.value = rec.project || '';
+      cueEl.value = '';
+      lessonEl.value = '';
+      evEl.value = '';
+      editsEl.value = '';
+      confEl.value = rec.confidence || 'medium';
+      tagsEl.value = Array.isArray(rec.tags) ? rec.tags.join(', ') : '';
+      filesEl.value = Array.isArray(rec.files) ? rec.files.join(', ') : '';
+      symsEl.value = Array.isArray(rec.symbols) ? rec.symbols.join(', ') : '';
+      linksEl.value = '';
+      supEl.value = supRef;
+      autoEl.checked = true;
+    } else {
+      byId('editor-title').textContent = 'New Lesson';
+      byId('editor-ref').textContent = 'Create record';
+      idEl.value = '';
+      domEl.value = byId('search-domain').value || '';
+      projEl.value = byId('search-project').value || '';
+      cueEl.value = '';
+      lessonEl.value = '';
+      evEl.value = '';
+      editsEl.value = '';
+      confEl.value = 'medium';
+      tagsEl.value = '';
+      filesEl.value = '';
+      symsEl.value = '';
+      linksEl.value = '';
+      supEl.value = '';
+      autoEl.checked = true;
+    }
+
+    byId('btn-editor-save').disabled = false;
+    byId('editor-backdrop').hidden = false;
+    byId('editor-drawer').hidden = false;
+    if (mode === 'supersede' && domEl.value) {
+      cueEl.focus();
+    } else {
+      domEl.focus();
+    }
+  }
+
+  function closeEditorDrawer(suppressRestore) {
+    var drawer = byId('editor-drawer');
+    if (drawer.hidden) {
+      return;
+    }
+    drawer.hidden = true;
+    byId('editor-backdrop').hidden = true;
+    if (!suppressRestore && state.editorReturnFocus && typeof state.editorReturnFocus.focus === 'function') {
+      state.editorReturnFocus.focus();
+    }
+    if (!suppressRestore) {
+      state.editorReturnFocus = null;
+    }
+  }
+
+  function submitEditorForm(ev) {
+    ev.preventDefault();
+    if (state.readOnly) {
+      return;
+    }
+    var errEl = byId('editor-error');
+    var saveBtn = byId('btn-editor-save');
+    var resEl = byId('editor-result');
+    errEl.hidden = true;
+    errEl.textContent = '';
+    resEl.hidden = true;
+
+    var payload = {
+      id: byId('editor-id').value.trim(),
+      domain: byId('editor-domain').value.trim(),
+      project: byId('editor-project').value.trim(),
+      cue: byId('editor-cue').value.trim(),
+      lesson: byId('editor-lesson').value.trim(),
+      evidence: byId('editor-evidence').value.trim(),
+      edits: byId('editor-edits').value.trim(),
+      confidence: byId('editor-confidence').value,
+      tags: parseCSVList(byId('editor-tags').value),
+      files: parseCSVList(byId('editor-files').value),
+      symbols: parseCSVList(byId('editor-symbols').value),
+      links: parseCSVList(byId('editor-links').value),
+      supersedes: parseCSVList(byId('editor-supersedes').value),
+      auto_link: byId('editor-autolink').checked
+    };
+
+    if (!payload.domain || !payload.cue || !payload.lesson || !payload.evidence) {
+      errEl.textContent = 'Domain, cue, lesson, and evidence are required.';
+      errEl.hidden = false;
+      return;
+    }
+
+    saveBtn.disabled = true;
+    function sendSave() {
+      return apiFetch('/api/record/save', { method: 'POST', body: payload }, sendSave)
+        .then(function (res) {
+          saveBtn.disabled = false;
+          var saved = res && res.record ? res.record : {};
+          var label = (res.upserted ? 'Updated ' : 'Created ') + (saved.domain || payload.domain) + '/' + (saved.id || '');
+          showGlobalStatus(label + '.', 'ok');
+          refreshAfterMutation(false);
+          var hasAlerts = setEditorResult(res);
+          if (hasAlerts) {
+            if (saved.id) {
+              byId('editor-id').value = saved.id;
+              byId('editor-ref').textContent = (saved.domain || payload.domain) + ' / ' + saved.id;
+              byId('editor-title').textContent = 'Edit Lesson';
+            }
+          } else {
+            closeEditorDrawer(false);
+          }
+        })
+        .catch(function (err) {
+          saveBtn.disabled = false;
+          if (err.status !== 401) {
+            errEl.textContent = err.message;
+            errEl.hidden = false;
+          }
+        });
+    }
+    sendSave();
+  }
+
+  function bindEditor() {
+    byId('btn-new-lesson').addEventListener('click', function () {
+      openEditorDrawer('create', null, byId('btn-new-lesson'));
+    });
+    byId('btn-editor-close').addEventListener('click', function () { closeEditorDrawer(false); });
+    byId('btn-editor-cancel').addEventListener('click', function () { closeEditorDrawer(false); });
+    byId('editor-backdrop').addEventListener('click', function () { closeEditorDrawer(false); });
+    byId('editor-form').addEventListener('submit', submitEditorForm);
   }
 
   // ---- Token Modal ----
@@ -1779,8 +2576,8 @@
   }
 
   function bindOverlaysAndKeys() {
-    byId('btn-drawer-close').addEventListener('click', closeRecordDrawer);
-    byId('drawer-backdrop').addEventListener('click', closeRecordDrawer);
+    byId('btn-drawer-close').addEventListener('click', function () { closeRecordDrawer(false); });
+    byId('drawer-backdrop').addEventListener('click', function () { closeRecordDrawer(false); });
 
     byId('btn-token').addEventListener('click', function () {
       openTokenModal(false, 'Enter the Bearer token configured via --auth-token or HARNESS2_MCP_TOKEN. Stored only in sessionStorage for this tab.');
@@ -1818,10 +2615,16 @@
       if (ev.key === 'Escape') {
         if (!byId('token-modal').hidden) {
           closeTokenModal();
+        } else if (!byId('editor-drawer').hidden) {
+          closeEditorDrawer(false);
         } else if (!byId('record-drawer').hidden) {
-          closeRecordDrawer();
+          closeRecordDrawer(false);
         } else if (!byId('cons-confirm').hidden) {
           byId('cons-confirm').hidden = true;
+        } else if (!byId('upgrade-confirm').hidden) {
+          byId('upgrade-confirm').hidden = true;
+        } else if (!byId('autolink-confirm').hidden) {
+          byId('autolink-confirm').hidden = true;
         }
         return;
       }
@@ -1830,7 +2633,7 @@
         if (tag === 'input' || tag === 'textarea' || tag === 'select') {
           return;
         }
-        if (!byId('token-modal').hidden || !byId('record-drawer').hidden) {
+        if (!byId('token-modal').hidden || !byId('editor-drawer').hidden || !byId('record-drawer').hidden) {
           return;
         }
         ev.preventDefault();
@@ -1858,8 +2661,11 @@
     bindSearch();
     bindGraph();
     bindConsolidate();
+    bindUpgradeAndAutoLink();
+    bindDrift();
     bindAudit();
     bindPlugins();
+    bindEditor();
     bindOverlaysAndKeys();
     bootstrap();
   }

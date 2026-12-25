@@ -916,11 +916,9 @@ func TestRegistryReloadProfile(t *testing.T) {
 		}
 	}
 
-	r.mu.RLock()
-	keepBefore := r.plugins["keep"].client
-	updateBefore := r.plugins["update"].client
-	dropBefore := r.plugins["drop"].client
-	r.mu.RUnlock()
+	keepBefore := loadedClient(t, r, "keep")
+	updateBefore := loadedClient(t, r, "update")
+	dropBefore := loadedClient(t, r, "drop")
 	if keepBefore == nil || updateBefore == nil || dropBefore == nil {
 		t.Fatalf("expected live clients: keep=%v update=%v drop=%v", keepBefore, updateBefore, dropBefore)
 	}
@@ -943,9 +941,7 @@ func TestRegistryReloadProfile(t *testing.T) {
 	if !strings.Contains(string(rawJSON), `"added":[]`) || !strings.Contains(string(rawJSON), `"removed":[]`) {
 		t.Fatalf("expected empty JSON arrays, got %s", rawJSON)
 	}
-	r.mu.RLock()
-	keepAfterSame := r.plugins["keep"].client
-	r.mu.RUnlock()
+	keepAfterSame := loadedClient(t, r, "keep")
 	if keepAfterSame != keepBefore {
 		t.Fatal("unchanged reload replaced keep *MCPClient pointer")
 	}
@@ -983,12 +979,28 @@ func TestRegistryReloadProfile(t *testing.T) {
 
 	// Verify live client identity & closures.
 	r.mu.RLock()
-	keepAfter := r.plugins["keep"].client
+	keepLoaded := r.plugins["keep"]
 	updateLoaded := r.plugins["update"]
 	addedLoaded := r.plugins["added"]
 	_, hasDrop := r.plugins["drop"]
 	_, hasBuiltin := r.plugins["builtin-tool"]
 	r.mu.RUnlock()
+	var keepAfter, updateAfter, addedAfter *MCPClient
+	if keepLoaded != nil {
+		keepLoaded.startMu.Lock()
+		keepAfter = keepLoaded.client
+		keepLoaded.startMu.Unlock()
+	}
+	if updateLoaded != nil {
+		updateLoaded.startMu.Lock()
+		updateAfter = updateLoaded.client
+		updateLoaded.startMu.Unlock()
+	}
+	if addedLoaded != nil {
+		addedLoaded.startMu.Lock()
+		addedAfter = addedLoaded.client
+		addedLoaded.startMu.Unlock()
+	}
 
 	if keepAfter != keepBefore {
 		t.Fatal("keep *MCPClient pointer changed across reload")
@@ -1014,10 +1026,10 @@ func TestRegistryReloadProfile(t *testing.T) {
 	if updateLoaded == nil || updateLoaded.manifest.Version != "2.0" || !reflect.DeepEqual(updateLoaded.manifest.Args, []string{"--v2"}) {
 		t.Fatalf("updated manifest not applied: %+v", updateLoaded)
 	}
-	if updateLoaded.client != nil {
+	if updateAfter != nil {
 		t.Fatal("changed plugin should be re-registered lazily")
 	}
-	if addedLoaded == nil || addedLoaded.client != nil {
+	if addedLoaded == nil || addedAfter != nil {
 		t.Fatalf("added plugin should be registered lazily: %+v", addedLoaded)
 	}
 	if _, err := os.Stat(addedMarker); err == nil {
@@ -1187,6 +1199,19 @@ func waitForCondition(t *testing.T, timeout time.Duration, fn func() bool, desc 
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
+func loadedClient(t *testing.T, r *Registry, name string) *MCPClient {
+	t.Helper()
+	r.mu.RLock()
+	l := r.plugins[name]
+	r.mu.RUnlock()
+	if l == nil {
+		return nil
+	}
+	l.startMu.Lock()
+	defer l.startMu.Unlock()
+	return l.client
+}
+
 func healthByName(t *testing.T, r *Registry, name string) PluginHealth {
 	t.Helper()
 	for _, h := range r.Health() {
@@ -1314,9 +1339,7 @@ func TestCrashAndAutoRestart(t *testing.T) {
 	}
 
 	// Idle crash after reply: Tools() restarts automatically and succeeds.
-	r.mu.RLock()
-	client2 := r.plugins["sup"].client
-	r.mu.RUnlock()
+	client2 := loadedClient(t, r, "sup")
 	if got, err := r.CallTool("sup", "exit_after_reply", nil); err != nil || got != "bye" {
 		t.Fatalf("exit_after_reply: %q err=%v", got, err)
 	}
@@ -1610,9 +1633,7 @@ func TestCallToolWithTimeoutAndCancel(t *testing.T) {
 		t.Fatalf("timeout took too long: %s", elapsed)
 	}
 
-	r.mu.RLock()
-	client := r.plugins["slow"].client
-	r.mu.RUnlock()
+	client := loadedClient(t, r, "slow")
 	if client == nil || !client.Alive() {
 		t.Fatal("expected client to remain alive after request timeout")
 	}
@@ -1781,6 +1802,7 @@ func TestWriteJSONCtxCancelUnblocksWriterAndReaps(t *testing.T) {
 		stdinPipe: pw,
 		stdin:     bufio.NewWriterSize(pw, 1),
 	}
+	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	defer cancel()
 
@@ -1833,6 +1855,7 @@ func TestWriteJSONCtxCancelUnblocksWriterAndReaps(t *testing.T) {
 		pending:    map[string]chan rpcResponse{},
 		readerDone: make(chan struct{}),
 	}
+	defer hangClient.Close()
 	go hangClient.readLoop(stdout)
 
 	err = hangClient.Notify("big", map[string]any{"data": strings.Repeat("x", 2<<20)})
@@ -1843,7 +1866,7 @@ func TestWriteJSONCtxCancelUnblocksWriterAndReaps(t *testing.T) {
 		t.Fatal("expected hangClient closed after Notify timeout")
 	}
 	waitForCondition(t, 5*time.Second, func() bool {
-		return cmd.ProcessState != nil
+		return hangClient.reaped.Load()
 	}, "killed child reaped after Notify timeout")
 }
 
@@ -2005,9 +2028,7 @@ func TestStaleOnToolsChangedClearedAndGuarded(t *testing.T) {
 	if _, err := r.Tools("cbplug"); err != nil {
 		t.Fatal(err)
 	}
-	r.mu.RLock()
-	client1 := r.plugins["cbplug"].client
-	r.mu.RUnlock()
+	client1 := loadedClient(t, r, "cbplug")
 	client1.mu.Lock()
 	staleCB := client1.onToolsChanged
 	client1.mu.Unlock()

@@ -1006,6 +1006,7 @@ type MCPClient struct {
 	readerDone chan struct{}
 	stopOnce   sync.Once
 	closeOnce  sync.Once
+	reaped     atomic.Bool
 }
 
 func stringifyEnvValue(v any) (string, bool) {
@@ -1496,13 +1497,15 @@ func (c *MCPClient) CallTool(tool string, args map[string]any) (string, error) {
 }
 
 // Close stops the plugin process tree, waits for the reader goroutine to exit
-// (bounded by CloseReaderTimeout), and reaps the child process.
+// (bounded by CloseReaderTimeout), and reaps the child process without
+// calling cmd.Wait concurrently with readLoop reading stdout.
 func (c *MCPClient) Close() error {
 	if c == nil {
 		return nil
 	}
 	c.closeOnce.Do(func() {
 		c.stopProcess()
+		readerExited := true
 		if c.readerDone != nil {
 			timeout := CloseReaderTimeout
 			if timeout <= 0 {
@@ -1512,15 +1515,32 @@ func (c *MCPClient) Close() error {
 			select {
 			case <-c.readerDone:
 				if !timer.Stop() {
-					<-timer.C
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
 			case <-timer.C:
+				readerExited = false
 			}
 		}
-		if c.cmd != nil && c.cmd.Process != nil {
+		if c.cmd == nil || c.cmd.Process == nil {
+			c.reaped.Store(true)
+			return
+		}
+		if readerExited {
 			// The process was killed on purpose: its non-zero exit status is expected.
 			_ = c.cmd.Wait()
+			c.reaped.Store(true)
+			return
 		}
+		// A grandchild may still hold stdout open; wait until readLoop exits
+		// before calling Wait to satisfy os/exec.Cmd.StdoutPipe's contract.
+		go func() {
+			<-c.readerDone
+			_ = c.cmd.Wait()
+			c.reaped.Store(true)
+		}()
 	})
 	return nil
 }

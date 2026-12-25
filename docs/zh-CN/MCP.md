@@ -115,26 +115,32 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
   - `/mcp`（`POST` JSON-RPC、`GET` SSE 流、`DELETE` 关闭会话）
   - `/healthz`
   - `/ui/`（`/` 与 `/ui` 返回 `302` 跳转至 `/ui/`）：零 CDN 内嵌工作台（`//go:embed ui/*`，亮/暗双主题，Bearer 令牌弹窗仅存 `sessionStorage`）。
-- **5 个仪表盘标签页：**
-  - **Search & Score Inspector：** 可视化展示 `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` 得分分解与详情/反馈抽屉（支持 `/` 聚焦搜索）。
+- **5 个仪表盘标签页（`v2.2.0` 完整 CRUD、升级、自动关联与代码漂移）：**
+  - **Search & Score Inspector：** 可视化展示 `BM25F` / `Trigram` / `Spread` / `Vector` / `RRF` 得分分解（支持 `/` 聚焦搜索），新增 `+ New Lesson` 弹窗（`role="dialog"`，按 `Esc` 关闭，支持 `files`/`symbols`/`auto_link` 与 `similar_hints`/`conflicts`），详情抽屉展示 `files`/`symbols` 代码锚点、`valid_from`/`valid_to`、反馈按钮及 `Edit`、`Supersede`（自动预填 `supersedes`）、两步内联确认 `Delete`（`Confirm Delete` / `Cancel`）。`--read-only` 下禁用全部写操作。
   - **Memory Graph：** 可交互 SVG 图谱，支持平移、缩放与筛选（实线 `link`、虚线 `supersedes`，最多 500 节点）。
-  - **Consolidate：** 卫生状况干跑与行内确认应用（绝不硬删除）。
+  - **Consolidate：** 卫生状况干跑与行内确认应用（绝不硬删除），新增 **Legacy Store Upgrade & Auto-Link**（预览、拟增边表格与内联确认应用按钮）及 **Code Drift Detector**（`anchored_records`、`drifted_count`、`missing_file`/`missing_symbol` 列表）。
   - **IDE Audit：** 5 IDE 常驻 Token 仪表盘及可筛选发现列表（严格限定在服务端工作区根目录）。
   - **Plugins：** 运行时监督健康状态（`config` 值脱敏为 `<redacted>`）。
-- **9 个 JSON API 路由（`/api/*`）：**
-  - `GET /api/overview` — 版本、只读/鉴权模式、库统计、插件健康数、活跃 SSE 会话及监听器状态
+- **16 个受保护的 JSON API 路由（`/api/*`）：**
+  - `GET /api/overview` — 版本（`2.2.0`）、只读/鉴权模式、库统计、插件健康数、活跃 SSE 会话及监听器状态
   - `GET /api/search` — 混合检索并附带得分明细（`--read-only` 下跳过向量缓存写入）
   - `GET /api/record` — 按 `id`（可选 `domain`）读取单条记录
+  - `POST /api/record/save` — 创建、更新或替代（supersede）记录，支持 `files`、`symbols`、`supersedes`、`auto_link`；返回 `{record, upserted, similar_hints, conflicts}`（校验/密钥错误返回 `400`，不回显密钥；广播 `notifications/resources/list_changed`）
+  - `POST /api/record/delete` — 删除 `{domain, id}`（缺参 `400`，未找到 `404`，成功 `200 {deleted: true, domain, id}`；广播 `notifications/resources/list_changed`）
   - `GET /api/graph` — 确定性关系图谱（上限 500 节点）
   - `GET /api/consolidate` — 归并卫生干跑
   - `POST /api/consolidate/apply` — 应用归并（`--read-only` 下禁用；变更时广播 `notifications/resources/list_changed`）
+  - `GET /api/upgrade` 与 `POST /api/upgrade/apply` — 旧库升级预览与应用（`include_consolidate`、`min_similarity` `0.05..1.0`、`domain`、`project`；当 `DomainsRewritten > 0 || LinksAdded > 0` 时广播 `notifications/resources/list_changed`）
+  - `GET /api/autolink` 与 `POST /api/autolink/apply` — 相似关联预览与应用（`min_similarity` `0.05..1.0`、`max_links_per_record` `1..20`、`same_domain_only`、`domain`、`project`；当 `EdgesAdded > 0` 时广播 `notifications/resources/list_changed`）
+  - `GET /api/drift` — 代码漂移检测，严格限定于服务端工作区/`cwd`（忽略调用方 `repo` 查询参数）
   - `POST /api/feedback` — 提交 `helpful` / `stale` 反馈（`--read-only` 下禁用）
   - `GET /api/audit` — 多 IDE 审计（严格绑定服务端工作区根目录，忽略客户端传入的 `path`）
   - `GET /api/plugins` — 脱敏后的插件清单与运行时健康状态
 - **实时 SSE 监听器（`mcp_watcher.go`）：** 轮询经验库目录指纹（`root` mtime、`INDEX.md`、排序后的 domain 目录及 `records.json`；默认 `1s`），在检测到外部变更时向打开的 SSE 会话广播 `notifications/resources/list_changed`。
 - **安全机制：**
   - 严格执行 `Host`、单值回环 `Origin` 与 `Content-Type` CSRF 校验。
-  - `/ui/` 启用严格 CSP（`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`，全量使用防 XSS DOM/SVG API（无 `innerHTML`/`localStorage`）。
+  - `/ui/` 启用严格 CSP（`default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`，全量使用防 XSS DOM/SVG API（无 `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`/`localStorage`/`eval`/`new Function`）。
+  - POST 写操作保护：`--read-only` 返回 `403`，非 JSON `Content-Type` 返回 `415`，请求体超过 1 MiB 返回 `413`。
   - SHA-256 恒定时间 Bearer 鉴权（`--auth-token TOKEN` 或 `HARNESS2_MCP_TOKEN`）。
   - `MCP-Protocol-Version` 请求头校验。
   - `Mcp-Session-Id` 会话生命周期：上限 **256** 个并发会话，空闲 TTL **30 分钟**。
@@ -207,7 +213,7 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
 
 ## 协议与安全保障
 
-- **严格纯净 stdout（stdio）：** 启动时一次性将 `os.Stdout` 重定向至 `os.Stderr`，stdout 仅通过互斥锁输出 NDJSON JSON-RPC 帧。
+- **严格纯净 stdout（stdio）：** 启动时一次性将 `os.Stdout` 重定向至 `os.Stderr`，stdout 仅通过互斥锁输出 NDJSON JSON-RPC 帧。自 `v2.2.0` 起，MCP `errOut` 使用互斥锁保护的 `syncWriter` 包装，防止并发工具协程记录日志时发生数据竞态。
 - **并发与取消：** `ping`、`tools/list`、`resources/list`、`prompts/list` 即时响应；支持 `notifications/cancelled`。
 - **标准 JSON-RPC 2.0 错误码：** `-32700`（解析错误，`id: null`）、`-32600`（请求信封无效）、`-32601`（方法不存在）、`-32602`（参数或工具无效，绝不静默回退 `k` 或 `max_tasks`）。Notification 不返回任何字节。
 - **许可证与来源：** Apache-2.0，基于 Google LLC **Harness²**（[arXiv:2610.14224](https://arxiv.org/pdf/2610.14224)）的原生 Go 移植扩展版。受监督插件宿主与反思钩子详见 [../PLUGINS.md](../PLUGINS.md)。

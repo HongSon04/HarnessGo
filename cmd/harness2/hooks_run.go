@@ -5,24 +5,46 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
+	"harness2/internal/config"
 	"harness2/internal/exp"
 )
 
 const (
-	hooksRunMaxStdinBytes = 256 * 1024
-	hooksRunDefaultBudget = 2000
-	hooksRunMinBudget     = 256
-	hooksRunMaxBudget     = 16000
-	hooksRunStopReminder  = "If you verified a non-obvious fix this session, distill one atomic lesson via harness2_exp_add or harness2 exp distill-git."
+	hooksRunMaxStdinBytes   = 256 * 1024
+	hooksRunDefaultBudget   = 2000
+	hooksRunMinBudget       = 256
+	hooksRunMaxBudget       = 16000
+	hooksRunStopReminder    = "If you verified a non-obvious fix this session, distill one atomic lesson via harness2_exp_add or harness2 exp distill-git."
+	maxHookTargetFiles      = 10
+	maxHookTargetFileDepth  = 4
+	maxHookTargetFileLength = 512
 )
 
 var (
 	hooksFailLineRe = regexp.MustCompile(`(?m)(?:^|\s)(?:--- FAIL:|FAIL\t|FAIL\s+\S+)`)
 	hooksFailTextRe = regexp.MustCompile(`(?i)(?:\berror:\s|\bfatal:\s|\bpanic:|\bexception\b|\btraceback\b|\bsyntaxerror\b|\btypeerror\b|\breferenceerror\b|\bassertionerror\b|\bsegmentation fault\b|\bcommand not found\b|\bpermission denied\b|\bexit status [1-9]\d*|\bexited with (?:code |status )?[1-9]\d*|\bnon-zero exit\b|\berr!)`)
+	hookURLRe       = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9+.-]+://|(?:mailto|data|javascript|blob|about):)`)
+	hookWinDriveRe  = regexp.MustCompile(`^[A-Za-z]:/`)
+
+	hookTargetFileKeys = map[string]bool{
+		"file_path":   true,
+		"path":        true,
+		"TargetFile":  true,
+		"paths":       true,
+		"target_file": true,
+		"filePath":    true,
+		"targetFile":  true,
+		"file_paths":  true,
+		"filePaths":   true,
+	}
 )
 
 type hooksRunOptions struct {
@@ -107,17 +129,18 @@ func runHooks(in io.Reader, out io.Writer, args []string) int {
 		if payload == nil {
 			return 0
 		}
+		targetFiles := extractTargetFiles(payload)
 		promptText := extractHookContextText(payload)
-		if strings.TrimSpace(promptText) == "" {
+		if strings.TrimSpace(promptText) == "" && len(targetFiles) == 0 {
 			return 0
 		}
-		promptText, _ = truncateUTF8Bytes(promptText, captureFailureMaxCommandBytes)
-		scrubbed := scrubFailureText(promptText)
-		tokens, query := extractFailureTokens("", scrubbed)
-		if len(tokens) == 0 || strings.TrimSpace(query) == "" {
-			return 0
+		var textTokens []string
+		if strings.TrimSpace(promptText) != "" {
+			promptText, _ = truncateUTF8Bytes(promptText, captureFailureMaxCommandBytes)
+			scrubbed := scrubFailureText(promptText)
+			textTokens, _ = extractFailureTokens("", scrubbed)
 		}
-		hits := searchHookLessons(tokens, query, opts.domain, opts.project, opts.budgetChars, 3)
+		hits := recallHookPromptLessons(targetFiles, textTokens, opts.domain, opts.project, opts.budgetChars, 3)
 		if len(hits) == 0 {
 			return 0
 		}
@@ -255,6 +278,254 @@ func searchHookLessons(tokens []string, _ string, domain, project string, budget
 		return nil
 	}
 	return exp.ToCompact(kept)
+}
+
+// recallHookPromptLessons recalls relevant lessons for PreToolUse / SessionStart /
+// beforeSubmitPrompt hooks. When target files are extracted from the hook payload,
+// it runs file-anchored RecallForFiles first (with 1-hop linked guardrails); if no
+// anchored hit is found and prompt text has meaningful tokens, it falls back to
+// SearchWithOptions.
+func recallHookPromptLessons(targetFiles []string, textTokens []string, domain, project string, budget, limit int) []exp.CompactSearchResult {
+	if len(targetFiles) > 0 {
+		anchored, err := expStore().RecallForFiles(exp.FileRecallOptions{
+			Files:       targetFiles,
+			Domain:      domain,
+			Project:     project,
+			Limit:       limit,
+			BudgetChars: budget,
+			SpreadHops:  1,
+		})
+		if err == nil && len(anchored) > 0 {
+			return exp.ToCompact(anchored)
+		}
+	}
+	if len(textTokens) == 0 {
+		return nil
+	}
+	return searchHookLessons(textTokens, strings.Join(textTokens, " "), domain, project, budget, limit)
+}
+
+// extractTargetFiles extracts normalized relative file paths from Claude Code,
+// Cursor, and Antigravity hook payloads (e.g., PreToolUse / Edit / Write / Read).
+// Traversal is bounded to depth 4, ignores URLs and secret-shaped strings,
+// deduplicates paths, and caps the result at 10 files.
+func extractTargetFiles(payload map[string]any) []string {
+	if len(payload) == 0 {
+		return nil
+	}
+	roots := hookWorkspaceRoots()
+	var out []string
+	seen := map[string]bool{}
+	collectTargetFiles(payload, roots, &out, seen, 0)
+	return out
+}
+
+func hookWorkspaceRoots() []string {
+	var rawRoots []string
+	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
+		rawRoots = append(rawRoots, cwd)
+	}
+	if cfgRoot := strings.TrimSpace(config.Root()); cfgRoot != "" {
+		rawRoots = append(rawRoots, cfgRoot)
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, r := range rawRoots {
+		if abs, err := filepath.Abs(r); err == nil {
+			r = abs
+		}
+		norm := strings.TrimSuffix(strings.ReplaceAll(filepath.Clean(r), "\\", "/"), "/")
+		if norm == "" {
+			continue
+		}
+		key := norm
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, norm)
+	}
+	return out
+}
+
+func collectTargetFiles(v any, roots []string, out *[]string, seen map[string]bool, depth int) {
+	if depth > maxHookTargetFileDepth || v == nil || len(*out) >= maxHookTargetFiles {
+		return
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if len(*out) >= maxHookTargetFiles {
+				return
+			}
+			if k == "tool_response" || k == "toolResponse" {
+				continue
+			}
+			sub := x[k]
+			if sub == nil {
+				continue
+			}
+			if hookTargetFileKeys[k] {
+				addTargetFileValue(sub, roots, out, seen, depth)
+				continue
+			}
+			if depth < maxHookTargetFileDepth {
+				switch sub.(type) {
+				case map[string]any, []any, []string:
+					collectTargetFiles(sub, roots, out, seen, depth+1)
+				}
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if len(*out) >= maxHookTargetFiles {
+				return
+			}
+			if depth < maxHookTargetFileDepth {
+				collectTargetFiles(item, roots, out, seen, depth+1)
+			}
+		}
+	}
+}
+
+func addTargetFileValue(v any, roots []string, out *[]string, seen map[string]bool, depth int) {
+	if v == nil || len(*out) >= maxHookTargetFiles {
+		return
+	}
+	addOne := func(raw string) {
+		if len(*out) >= maxHookTargetFiles {
+			return
+		}
+		norm, ok := normalizeHookTargetFile(raw, roots)
+		if !ok || seen[norm] {
+			return
+		}
+		seen[norm] = true
+		*out = append(*out, norm)
+	}
+	switch x := v.(type) {
+	case string:
+		addOne(x)
+	case []string:
+		for _, item := range x {
+			addOne(item)
+		}
+	case []any:
+		for _, item := range x {
+			if len(*out) >= maxHookTargetFiles {
+				return
+			}
+			switch elem := item.(type) {
+			case string:
+				addOne(elem)
+			case map[string]any:
+				if depth < maxHookTargetFileDepth {
+					collectTargetFiles(elem, roots, out, seen, depth+1)
+				}
+			}
+		}
+	case map[string]any:
+		if depth < maxHookTargetFileDepth {
+			collectTargetFiles(x, roots, out, seen, depth+1)
+		}
+	}
+}
+
+func containsHookSecret(s string) bool {
+	for _, re := range failureSecretRes {
+		if re.MatchString(s) {
+			return true
+		}
+	}
+	if failureURLUserinfoRe.MatchString(s) ||
+		failureBearerRe.MatchString(s) ||
+		failureStandaloneAuthRe.MatchString(s) ||
+		failureKVSecretRe.MatchString(s) {
+		return true
+	}
+	return false
+}
+
+func normalizeHookTargetFile(raw string, roots []string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') ||
+			(s[0] == '\'' && s[len(s)-1] == '\'') ||
+			(s[0] == '`' && s[len(s)-1] == '`') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+	}
+	if s == "" || len(s) > maxHookTargetFileLength {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return "", false
+		}
+	}
+	if hookURLRe.MatchString(s) || containsHookSecret(s) {
+		return "", false
+	}
+
+	slashed := strings.ReplaceAll(s, "\\", "/")
+	isAbs := strings.HasPrefix(slashed, "/") || hookWinDriveRe.MatchString(slashed)
+
+	rel := slashed
+	if isAbs {
+		if hookWinDriveRe.MatchString(slashed) {
+			slashed = slashed[:2] + path.Clean(slashed[2:])
+		} else {
+			slashed = path.Clean(slashed)
+		}
+		rel = slashed
+		matchedRoot := false
+		for _, root := range roots {
+			caseFold := runtime.GOOS == "windows" || hookWinDriveRe.MatchString(slashed)
+			if caseFold {
+				ls := strings.ToLower(slashed)
+				lr := strings.ToLower(root)
+				if ls == lr {
+					return "", false
+				}
+				if strings.HasPrefix(ls, lr+"/") {
+					rel = slashed[len(root)+1:]
+					matchedRoot = true
+					break
+				}
+			} else {
+				if slashed == root {
+					return "", false
+				}
+				if strings.HasPrefix(slashed, root+"/") {
+					rel = slashed[len(root)+1:]
+					matchedRoot = true
+					break
+				}
+			}
+		}
+		if !matchedRoot {
+			if hookWinDriveRe.MatchString(rel) {
+				rel = rel[2:]
+			}
+			rel = strings.TrimLeft(rel, "/")
+		}
+	}
+
+	cleaned := path.Clean(rel)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	cleaned = strings.TrimLeft(cleaned, "/")
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || strings.HasSuffix(cleaned, "/..") {
+		return "", false
+	}
+	return cleaned, true
 }
 
 func writeHookOutput(out io.Writer, ide, event string, lessons []exp.CompactSearchResult, hint string, budget int) {

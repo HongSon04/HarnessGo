@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -38,6 +39,10 @@ const (
 	maxTagRunes             = 64
 	maxLinksCount           = 20
 	maxLinkRunes            = 120
+	maxFilesCount           = 30
+	maxFileRunes            = 200
+	maxSymbolsCount         = 30
+	maxSymbolRunes          = 120
 	maxRecordsPerDomain     = 1000
 	maxRecordsFileBytes     = 32 << 20 // 32 MiB
 	autoLinkMinSim          = 0.35
@@ -85,6 +90,8 @@ type ExperienceRecord struct {
 	Confidence     string   `json:"confidence"`
 	Tags           []string `json:"tags,omitempty"`
 	Links          []string `json:"links,omitempty"`
+	Files          []string `json:"files,omitempty"`
+	Symbols        []string `json:"symbols,omitempty"`
 	Edits          string   `json:"edits,omitempty"`
 	Hits           int      `json:"hits,omitempty"`
 	HelpfulCount   int      `json:"helpful_count,omitempty"`
@@ -121,6 +128,8 @@ type CompactSearchResult struct {
 	StaleCount   int      `json:"stale_count,omitempty"`
 	Status       string   `json:"status,omitempty"`
 	Links        []string `json:"links,omitempty"`
+	Files        []string `json:"files,omitempty"`
+	Symbols      []string `json:"symbols,omitempty"`
 	UpdatedAt    string   `json:"updated_at"`
 }
 
@@ -142,6 +151,8 @@ func ToCompact(results []SearchResult) []CompactSearchResult {
 			StaleCount:   r.Record.StaleCount,
 			Status:       r.Record.Status,
 			Links:        cloneStrings(r.Record.Links),
+			Files:        cloneStrings(r.Record.Files),
+			Symbols:      cloneStrings(r.Record.Symbols),
 			UpdatedAt:    r.Record.UpdatedAt,
 		})
 	}
@@ -325,6 +336,12 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 		}
 		if len(normRec.Links) == 0 && len(existing.Links) > 0 {
 			normRec.Links = cloneStrings(existing.Links)
+		}
+		if len(existing.Files) > 0 || len(normRec.Files) > 0 {
+			normRec.Files = unionExactCapped(filterSafeFiles(existing.Files), normRec.Files, maxFilesCount)
+		}
+		if len(existing.Symbols) > 0 || len(normRec.Symbols) > 0 {
+			normRec.Symbols = unionExactCapped(filterSafeSymbols(existing.Symbols), normRec.Symbols, maxSymbolsCount)
 		}
 		if len(normRec.Supersedes) == 0 && len(existing.Supersedes) > 0 {
 			normRec.Supersedes = cloneStrings(existing.Supersedes)
@@ -1516,6 +1533,18 @@ func (s *Store) validateAndNormalizeRecord(rec ExperienceRecord) (ExperienceReco
 		}
 	}
 
+	normFiles, err := normalizeFiles(rec.Files)
+	if err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	rec.Files = normFiles
+
+	normSymbols, err := normalizeSymbols(rec.Symbols)
+	if err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	rec.Symbols = normSymbols
+
 	if rec.ID == "" {
 		rec.ID = generateRecordID(rec.Domain, rec.Cue)
 	}
@@ -1576,6 +1605,8 @@ func mergeRecord(dst, src ExperienceRecord, toDomain string) ExperienceRecord {
 		links = links[:maxLinksCount]
 	}
 	merged.Links = links
+	merged.Files = unionExactCapped(filterSafeFiles(merged.Files), filterSafeFiles(src.Files), maxFilesCount)
+	merged.Symbols = unionExactCapped(filterSafeSymbols(merged.Symbols), filterSafeSymbols(src.Symbols), maxSymbolsCount)
 	sups := normalizeLinks(append(append([]string{}, merged.Supersedes...), src.Supersedes...))
 	if len(sups) > maxLinksCount {
 		sups = sups[:maxLinksCount]
@@ -2030,6 +2061,230 @@ func normalizeLinks(links []string) []string {
 	return normalizeUniqueStrings(links)
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if r == 0 || r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeFileAnchor(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("invalid file %q: contains null byte", raw)
+	}
+	if hasControlRune(s) {
+		return "", fmt.Errorf("invalid file %q: contains control character", raw)
+	}
+	if err := rejectSecrets("file", s); err != nil {
+		return "", err
+	}
+	if strings.Contains(s, "://") {
+		return "", fmt.Errorf("invalid file %q: URLs are not allowed", raw)
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
+		return "", fmt.Errorf("invalid file %q: absolute path is not allowed", raw)
+	}
+	if len(s) >= 2 && isASCIIAlpha(s[0]) && s[1] == ':' {
+		return "", fmt.Errorf("invalid file %q: drive-qualified path is not allowed", raw)
+	}
+	if filepath.IsAbs(s) || filepath.VolumeName(s) != "" {
+		return "", fmt.Errorf("invalid file %q: absolute path is not allowed", raw)
+	}
+	if s == "~" || strings.HasPrefix(s, "~/") || strings.HasPrefix(s, `~\`) {
+		return "", fmt.Errorf("invalid file %q: home-relative path is not allowed", raw)
+	}
+
+	norm := strings.ReplaceAll(s, `\`, "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("invalid file %q: parent traversal '..' is not allowed", raw)
+		}
+		if strings.ContainsRune(seg, ':') {
+			return "", fmt.Errorf("invalid file %q: colon is not allowed in path segment", raw)
+		}
+	}
+
+	cleaned := path.Clean(norm)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("invalid file %q: unsafe path", raw)
+	}
+	if utf8.RuneCountInString(cleaned) > maxFileRunes {
+		return "", fmt.Errorf("file exceeds maximum length of %d characters", maxFileRunes)
+	}
+	if err := rejectSecrets("file", cleaned); err != nil {
+		return "", err
+	}
+	return cleaned, nil
+}
+
+func normalizeFiles(files []string) ([]string, error) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(files))
+	out := make([]string, 0, len(files))
+	for _, raw := range files {
+		norm, err := normalizeFileAnchor(raw)
+		if err != nil {
+			return nil, err
+		}
+		if norm == "" {
+			continue
+		}
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) > maxFilesCount {
+		return nil, fmt.Errorf("files exceeds maximum count of %d items", maxFilesCount)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func filterSafeFiles(files []string) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(files))
+	out := make([]string, 0, minInt(len(files), maxFilesCount))
+	for _, raw := range files {
+		norm, err := normalizeFileAnchor(raw)
+		if err != nil || norm == "" {
+			continue
+		}
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+		if len(out) >= maxFilesCount {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeSymbolAnchor(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("invalid symbol %q: contains null byte", raw)
+	}
+	if hasControlRune(s) {
+		return "", fmt.Errorf("invalid symbol %q: contains control character", raw)
+	}
+	if utf8.RuneCountInString(s) > maxSymbolRunes {
+		return "", fmt.Errorf("symbol exceeds maximum length of %d characters", maxSymbolRunes)
+	}
+	if err := rejectSecrets("symbol", s); err != nil {
+		return "", err
+	}
+	return s, nil
+}
+
+func normalizeSymbols(symbols []string) ([]string, error) {
+	if len(symbols) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(symbols))
+	out := make([]string, 0, len(symbols))
+	for _, raw := range symbols {
+		norm, err := normalizeSymbolAnchor(raw)
+		if err != nil {
+			return nil, err
+		}
+		if norm == "" {
+			continue
+		}
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) > maxSymbolsCount {
+		return nil, fmt.Errorf("symbols exceeds maximum count of %d items", maxSymbolsCount)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func filterSafeSymbols(symbols []string) []string {
+	if len(symbols) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(symbols))
+	out := make([]string, 0, minInt(len(symbols), maxSymbolsCount))
+	for _, raw := range symbols {
+		norm, err := normalizeSymbolAnchor(raw)
+		if err != nil || norm == "" {
+			continue
+		}
+		if _, exists := seen[norm]; exists {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+		if len(out) >= maxSymbolsCount {
+			break
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func unionExactCapped(a, b []string, capN int) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, minInt(len(a)+len(b), capN))
+	for _, src := range [][]string{a, b} {
+		for _, raw := range src {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				continue
+			}
+			if _, exists := seen[item]; exists {
+				continue
+			}
+			seen[item] = struct{}{}
+			out = append(out, item)
+			if len(out) >= capN {
+				return out
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func generateRecordID(domain, cue string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(domain)) + "|" + strings.ToLower(strings.TrimSpace(cue))))
 	return hex.EncodeToString(sum[:])[:12]
@@ -2243,6 +2498,20 @@ func renderExperienceMD(domain string, records []ExperienceRecord) string {
 				safeLinks[i] = singleLine(l)
 			}
 			b.WriteString(fmt.Sprintf("- **links**: %s\n", strings.Join(safeLinks, ", ")))
+		}
+		if len(rec.Files) > 0 {
+			safeFiles := make([]string, len(rec.Files))
+			for i, f := range rec.Files {
+				safeFiles[i] = singleLine(f)
+			}
+			b.WriteString(fmt.Sprintf("- **files**: %s\n", strings.Join(safeFiles, ", ")))
+		}
+		if len(rec.Symbols) > 0 {
+			safeSymbols := make([]string, len(rec.Symbols))
+			for i, sym := range rec.Symbols {
+				safeSymbols[i] = singleLine(sym)
+			}
+			b.WriteString(fmt.Sprintf("- **symbols**: %s\n", strings.Join(safeSymbols, ", ")))
 		}
 		if rec.Hits > 0 || rec.HelpfulCount > 0 || rec.StaleCount > 0 {
 			b.WriteString(fmt.Sprintf("- **stats**: hits=%d, helpful=%d, stale=%d\n", rec.Hits, rec.HelpfulCount, rec.StaleCount))

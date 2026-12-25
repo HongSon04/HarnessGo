@@ -101,6 +101,14 @@ func cmdExp(args []string) int {
 		return cmdExpSync(args[1:])
 	case "distill-git":
 		return cmdExpDistillGit(args[1:])
+	case "for-files":
+		return cmdExpForFiles(args[1:])
+	case "drift":
+		return cmdExpDrift(args[1:])
+	case "auto-link":
+		return cmdExpAutoLink(args[1:])
+	case "upgrade":
+		return cmdExpUpgrade(args[1:])
 	case "stats":
 		return cmdExpStats(args[1:])
 	case "export":
@@ -118,11 +126,11 @@ func cmdExp(args []string) int {
 }
 
 func expUsage() {
-	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|stats|export|import> ...
+	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|for-files|drift|auto-link|upgrade|stats|export|import> ...
 
   search [--query Q] [--domain D] [--project P] [--tag T] [--min-confidence high|medium|low] [--limit N] [--compact] [--details] [--budget-chars N] [--max-tokens N] [--include-superseded] [--as-of RFC3339] [--spread-hops -1..2] [--json] [query]
       search experience records across domains (or within one domain)
-  add --domain D --cue C --lesson L --evidence E [--project P] [--task T] [--confidence high|medium|low] [--tags t1,t2] [--links id1,id2] [--supersedes id1,id2] [--auto-link] [--edits S] [--id ID]
+  add --domain D --cue C --lesson L --evidence E [--project P] [--task T] [--confidence high|medium|low] [--tags t1,t2] [--links id1,id2] [--files f1,f2] [--symbols s1,s2] [--supersedes id1,id2] [--auto-link] [--edits S] [--id ID]
       save or upsert one experience record (rejects secret-shaped values)
   get --id ID [--domain D]
       fetch one experience record by id (searches all domains if --domain is omitted)
@@ -142,6 +150,14 @@ func expUsage() {
       synchronize local experience store with another store directory (defaults to --dry-run)
   distill-git [--rev HEAD] [--repo DIR] [--domain D] [--project P] [--save]
       distill a secret-scrubbed draft experience record from a git commit (optionally saving it)
+  for-files [--files f1,f2] [--symbols s1,s2] [--domain D] [--project P] [--limit N] [--budget-chars N] [--spread-hops -1..2] [--compact] [file1 file2...]
+      recall experience records anchored to specific relative file paths and/or code symbols
+  drift [--repo DIR] [--domain D] [--project P]
+      detect active experience records whose anchored files or symbols are missing in the repository
+  auto-link [--dry-run|--apply] [--min-similarity F] [--max-links N] [--same-domain-only] [--domain D] [--project P]
+      propose or add high-precision bidirectional related links between active records (defaults to --dry-run)
+  upgrade [--dry-run|--apply] [--consolidate] [--min-similarity F] [--domain D] [--project P]
+      non-destructively modernize legacy stores (strip BOMs, backfill valid_from & code anchors, auto-link; defaults to --dry-run)
   stats
       print JSON summary statistics for the experience store
   export [--domain D] [--format json|jsonl]
@@ -368,6 +384,8 @@ func cmdExpAdd(args []string) int {
 		rec           exp.ExperienceRecord
 		rawTags       string
 		rawLinks      string
+		rawFiles      string
+		rawSymbols    string
 		rawSupersedes string
 		autoLink      bool
 	)
@@ -393,6 +411,8 @@ func cmdExpAdd(args []string) int {
 			{"--confidence", &rec.Confidence},
 			{"--tags", &rawTags},
 			{"--links", &rawLinks},
+			{"--files", &rawFiles},
+			{"--symbols", &rawSymbols},
 			{"--supersedes", &rawSupersedes},
 			{"--edits", &rec.Edits},
 			{"--id", &rec.ID},
@@ -425,6 +445,20 @@ func cmdExpAdd(args []string) int {
 		for _, part := range strings.Split(rawLinks, ",") {
 			if link := strings.TrimSpace(part); link != "" {
 				rec.Links = append(rec.Links, link)
+			}
+		}
+	}
+	if rawFiles != "" {
+		for _, part := range strings.Split(rawFiles, ",") {
+			if f := strings.TrimSpace(part); f != "" {
+				rec.Files = append(rec.Files, f)
+			}
+		}
+	}
+	if rawSymbols != "" {
+		for _, part := range strings.Split(rawSymbols, ",") {
+			if sym := strings.TrimSpace(part); sym != "" {
+				rec.Symbols = append(rec.Symbols, sym)
 			}
 		}
 	}
@@ -915,6 +949,391 @@ func cmdExpDistillGit(args []string) int {
 		return 1
 	}
 	return printJSON(res)
+}
+
+func cmdExpForFiles(args []string) int {
+	var (
+		files             []string
+		symbols           []string
+		domain            string
+		project           string
+		limit             = expDefaultSearchLimit
+		budgetChars       int
+		spreadHops        int
+		compact           bool
+		includeSuperseded bool
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--json" {
+			continue
+		}
+		if args[i] == "--compact" {
+			compact = true
+			continue
+		}
+		if args[i] == "--include-superseded" {
+			includeSuperseded = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--files"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			for _, part := range strings.Split(val, ",") {
+				if f := strings.TrimSpace(part); f != "" {
+					files = append(files, f)
+				}
+			}
+			i = ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--symbols"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			for _, part := range strings.Split(val, ",") {
+				if sym := strings.TrimSpace(part); sym != "" {
+					symbols = append(symbols, sym)
+				}
+			}
+			i = ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--project"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			project, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--limit"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 || n > expMaxSearchLimit {
+				fmt.Fprintf(os.Stderr, "error: --limit must be an integer between 1 and %d, got %q\n", expMaxSearchLimit, val)
+				return 1
+			}
+			limit, i = n, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--budget-chars"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 {
+				fmt.Fprintf(os.Stderr, "error: --budget-chars must be a positive integer, got %q\n", val)
+				return 1
+			}
+			budgetChars, i = n, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--spread-hops"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < -1 || n > 2 {
+				fmt.Fprintf(os.Stderr, "error: --spread-hops must be -1, 0, 1, or 2, got %q\n", val)
+				return 1
+			}
+			spreadHops, i = n, ni
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") && args[i] != "-" {
+			fmt.Fprintf(os.Stderr, "error: unknown flag %q\n", args[i])
+			return 1
+		}
+		if f := strings.TrimSpace(args[i]); f != "" {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 && len(symbols) == 0 {
+		fmt.Fprintln(os.Stderr, "error: specify at least one file or symbol via --files, --symbols, or positional arguments")
+		return 1
+	}
+
+	store := expStore()
+	results, err := store.RecallForFiles(exp.FileRecallOptions{
+		Files:             files,
+		Symbols:           symbols,
+		Domain:            domain,
+		Project:           project,
+		Limit:             limit,
+		BudgetChars:       budgetChars,
+		IncludeSuperseded: includeSuperseded,
+		SpreadHops:        spreadHops,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if results == nil {
+		results = []exp.SearchResult{}
+	}
+	if compact {
+		return printJSON(map[string]any{
+			"store_root": store.Root,
+			"compact":    true,
+			"results":    exp.ToCompact(results),
+		})
+	}
+	return printJSON(map[string]any{
+		"store_root": store.Root,
+		"compact":    false,
+		"results":    results,
+	})
+}
+
+func cmdExpDrift(args []string) int {
+	var (
+		repoDir string
+		domain  string
+		project string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		flags := []struct {
+			name string
+			dst  *string
+		}{
+			{"--repo", &repoDir},
+			{"--domain", &domain},
+			{"--project", &project},
+		}
+		matched := false
+		for _, f := range flags {
+			if val, ni, ok, err := nextFlagValue(args, i, f.name); ok {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				*f.dst, i, matched = val, ni, true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+
+	var (
+		absRepo string
+		err     error
+	)
+	if strings.TrimSpace(repoDir) == "" {
+		absRepo, err = defaultAuditPath()
+	} else {
+		absRepo, err = filepath.Abs(repoDir)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	report, err := expStore().DetectDrift(absRepo, exp.DriftOptions{
+		Domain:  domain,
+		Project: project,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(report)
+}
+
+func cmdExpAutoLink(args []string) int {
+	var (
+		setDryRun      bool
+		setApply       bool
+		minSimilarity  float64
+		maxLinks       int
+		sameDomainOnly bool
+		domain         string
+		project        string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--dry-run" {
+			setDryRun = true
+			continue
+		}
+		if args[i] == "--apply" {
+			setApply = true
+			continue
+		}
+		if args[i] == "--same-domain-only" {
+			sameDomainOnly = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--min-similarity"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			f, convErr := strconv.ParseFloat(val, 64)
+			if convErr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 1 {
+				fmt.Fprintf(os.Stderr, "error: --min-similarity must be in (0, 1], got %q\n", val)
+				return 1
+			}
+			minSimilarity, i = f, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--max-links"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 || n > 20 {
+				fmt.Fprintf(os.Stderr, "error: --max-links must be an integer between 1 and 20, got %q\n", val)
+				return 1
+			}
+			maxLinks, i = n, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--project"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			project, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	if setDryRun && setApply {
+		fmt.Fprintln(os.Stderr, "error: specify --dry-run or --apply, not both")
+		return 1
+	}
+
+	report, err := expStore().AutoLink(exp.AutoLinkOptions{
+		DryRun:            !setApply,
+		Domain:            domain,
+		Project:           project,
+		MinSimilarity:     minSimilarity,
+		MaxLinksPerRecord: maxLinks,
+		SameDomainOnly:    sameDomainOnly,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(report)
+}
+
+func cmdExpUpgrade(args []string) int {
+	var (
+		setDryRun     bool
+		setApply      bool
+		consolidate   bool
+		minSimilarity float64
+		domain        string
+		project       string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--dry-run" {
+			setDryRun = true
+			continue
+		}
+		if args[i] == "--apply" {
+			setApply = true
+			continue
+		}
+		if args[i] == "--consolidate" {
+			consolidate = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--min-similarity"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			f, convErr := strconv.ParseFloat(val, 64)
+			if convErr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 1 {
+				fmt.Fprintf(os.Stderr, "error: --min-similarity must be in (0, 1], got %q\n", val)
+				return 1
+			}
+			minSimilarity, i = f, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--project"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			project, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	if setDryRun && setApply {
+		fmt.Fprintln(os.Stderr, "error: specify --dry-run or --apply, not both")
+		return 1
+	}
+
+	report, err := expStore().Upgrade(exp.UpgradeOptions{
+		DryRun:                !setApply,
+		IncludeConsolidate:    consolidate,
+		AutoLinkMinSimilarity: minSimilarity,
+		Domain:                domain,
+		Project:               project,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(report)
 }
 
 func cmdExpImport(args []string) int {

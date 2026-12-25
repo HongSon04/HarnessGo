@@ -44,6 +44,8 @@ func run(args []string) int {
 		return 0
 	case "mcp":
 		return cmdMCP(args[1:])
+	case "daemon":
+		return cmdDaemon(args[1:])
 	case "install":
 		return cmdInstall(args[1:])
 	case "plugin":
@@ -82,17 +84,18 @@ func run(args []string) int {
 	}
 }
 
-const version = "2.0.0"
+const version = "2.1.0"
 
 func usage() {
 	fmt.Fprint(os.Stderr, `harness2 — native Go port of Harness²
 
   harness2 demo [--output DIR] [--k N] [--mode both|parallel|sequential] [--profile NAME]
-  harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]  (also serves /ui dashboard + /api/* + SSE watcher)
+  harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]  (also serves /ui dashboard + /api/* + SSE watcher)
+  harness2 daemon <start|stop|status> [flags]  manage background Streamable HTTP MCP daemon
   harness2 install [all|cursor|windsurf|vscode|antigravity|claude-desktop|claude-code] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project] [--http URL] [--token-env VAR] [--with-hooks]
   harness2 doctor [--fix] [--json] [--profile NAME]  check installation, plugins, hooks, and experience store health
   harness2 plugin [--profile NAME] <cmd>   plugin registry: list|info|add|remove|doctor|health|profile|call [--timeout DUR]
-  harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|stats|export|import>  cross-session experience library
+  harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|for-files|drift|auto-link|upgrade|stats|export|import>  cross-session experience library
   harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json|text|sarif]  audit harness directories (multi-IDE + SARIF 2.1.0)
   harness2 hooks <init|run> ...            generate or run IDE reflexion hooks
   harness2 judge --bench ..    score selected runs, cache judged.json

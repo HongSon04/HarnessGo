@@ -36,6 +36,14 @@ var (
 	diffHeaderRe         = regexp.MustCompile(`^diff --git a/(.+?) b/(.+)$`)
 	statFileLineRe       = regexp.MustCompile(`^\s+([^|]+?)\s+\|\s+\d+`)
 
+	// Hunk header / declaration symbol extractors (Go, JS/TS, Rust, Python, Java, C/C++).
+	hunkGoMethodRe  = regexp.MustCompile(`^func\s*\([^)]+\)\s*([A-Za-z_][A-Za-z0-9_]*)`)
+	hunkFuncRe      = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:async\s+)?func(?:tion)?\s+([A-Za-z_$][A-Za-z0-9_$]*)`)
+	hunkRustFnRe    = regexp.MustCompile(`^(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	hunkPyDefRe     = regexp.MustCompile(`^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	hunkTypeDeclRe  = regexp.MustCompile(`^(?:export\s+)?(?:default\s+)?(?:public|private|protected|internal|pub(?:\([^)]*\))?\s+)?(?:abstract\s+|final\s+|static\s+)?(?:type|class|struct|interface|enum|trait)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	hunkRustImplRe  = regexp.MustCompile(`^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][A-Za-z0-9_:<>]*\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
+
 	cueKeywordList = []string{
 		"panic", "race", "deadlock", "timeout", "overflow", "underflow",
 		"injection", "csrf", "ssrf", "xss", "bom", "leak", "lock",
@@ -139,6 +147,8 @@ func DistillGitCommit(opts GitDistillOptions) (GitDistillDraft, error) {
 	suggestedEvidence := buildSuggestedEvidence(parsed.shortRev, parsed.subject, parsed.filesChanged)
 	suggestedEdits := truncateRunes(strings.Join(parsed.filesChanged, ", "), maxBodyRunes)
 	suggestedTags := buildSuggestedTags(parsed.subject, suggestedDomain, parsed.filesChanged)
+	safeFiles := filterSafeFiles(parsed.filesChanged)
+	safeSymbols := filterSafeSymbols(parsed.hunkSymbols)
 
 	rec := ExperienceRecord{
 		Domain:     suggestedDomain,
@@ -149,6 +159,8 @@ func DistillGitCommit(opts GitDistillOptions) (GitDistillDraft, error) {
 		Evidence:   suggestedEvidence,
 		Confidence: "medium",
 		Tags:       cloneStrings(suggestedTags),
+		Files:      safeFiles,
+		Symbols:    safeSymbols,
 		Edits:      suggestedEdits,
 		Status:     statusActive,
 	}
@@ -344,6 +356,7 @@ type parsedGitCommit struct {
 	subject        string
 	body           string
 	filesChanged   []string
+	hunkSymbols    []string
 	addedLines     int
 	removedLines   int
 	diffHighlights []string
@@ -365,6 +378,17 @@ func parseGitShowOutput(out, fallbackRev string) parsedGitCommit {
 		if _, ok := fileSeen[f]; !ok {
 			fileSeen[f] = struct{}{}
 			p.filesChanged = append(p.filesChanged, f)
+		}
+	}
+	symSeen := make(map[string]struct{})
+	addSymbol := func(sym string) {
+		sym = strings.TrimSpace(sym)
+		if sym == "" || strings.Contains(sym, "REDACTED") {
+			return
+		}
+		if _, ok := symSeen[sym]; !ok {
+			symSeen[sym] = struct{}{}
+			p.hunkSymbols = append(p.hunkSymbols, sym)
 		}
 	}
 
@@ -407,13 +431,23 @@ func parseGitShowOutput(out, fallbackRev string) parsedGitCommit {
 				}
 				continue
 			}
-			if strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "index ") || strings.HasPrefix(line, "@@") {
+			if strings.HasPrefix(line, "@@") {
+				if sym := extractSymbolFromHunkHeader(line); sym != "" {
+					addSymbol(sym)
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "index ") {
 				continue
 			}
 			if strings.HasPrefix(line, "+") {
 				p.addedLines++
+				rawAdded := strings.TrimPrefix(line, "+")
+				trimmed := strings.TrimSpace(rawAdded)
+				if sym := extractSymbolFromDeclLine(trimmed); sym != "" {
+					addSymbol(sym)
+				}
 				if len(p.diffHighlights) < 6 {
-					trimmed := strings.TrimSpace(strings.TrimPrefix(line, "+"))
 					if trimmed != "" && utf8.RuneCountInString(trimmed) <= 120 {
 						p.diffHighlights = append(p.diffHighlights, "+ "+trimmed)
 					}
@@ -452,6 +486,37 @@ func parseGitShowOutput(out, fallbackRev string) parsedGitCommit {
 		p.filesChanged = []string{}
 	}
 	return p
+}
+
+func extractSymbolFromHunkHeader(line string) string {
+	rest := strings.TrimPrefix(line, "@@")
+	_, after, ok := strings.Cut(rest, "@@")
+	if !ok {
+		return ""
+	}
+	return extractSymbolFromDeclLine(strings.TrimSpace(after))
+}
+
+func extractSymbolFromDeclLine(decl string) string {
+	if decl == "" || strings.Contains(decl, "REDACTED") {
+		return ""
+	}
+	for _, re := range []*regexp.Regexp{
+		hunkGoMethodRe,
+		hunkFuncRe,
+		hunkRustFnRe,
+		hunkPyDefRe,
+		hunkTypeDeclRe,
+		hunkRustImplRe,
+	} {
+		if m := re.FindStringSubmatch(decl); len(m) >= 2 {
+			sym := strings.TrimSpace(m[1])
+			if sym != "" && sym != "_" {
+				return sym
+			}
+		}
+	}
+	return ""
 }
 
 func inferDomainFromFiles(files []string) string {

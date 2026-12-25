@@ -757,6 +757,7 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 	}
 	want := []string{
 		"harness2_exp_search",
+		"harness2_exp_for_files",
 		"harness2_exp_get",
 		"harness2_exp_add",
 		"harness2_exp_list",
@@ -764,6 +765,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_auto_link",
+		"harness2_exp_upgrade",
 		"harness2_exp_graph",
 		"harness2_exp_distill_git",
 		"harness2_exp_capture_failure",
@@ -777,8 +780,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 			t.Errorf("tools/list missing %q", name)
 		}
 	}
-	if len(rawTools) != 24 {
-		t.Errorf("expected 24 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
+	if len(rawTools) != 27 {
+		t.Errorf("expected 27 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
 	}
 }
 
@@ -1217,12 +1220,15 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 	instr, _ := initRes["instructions"].(string)
 	for _, tok := range []string{
-		"24 built-in tools",
+		"27 built-in tools",
 		"BM25F",
 		"compact: true",
 		"budget_chars",
 		"supersedes",
 		"auto_link",
+		"harness2_exp_for_files",
+		"harness2_exp_auto_link",
+		"harness2_exp_upgrade",
 		"harness2_exp_get",
 		"harness2_exp_stats",
 		"harness2_exp_feedback",
@@ -1239,6 +1245,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		"logging/setLevel",
 		"notifications/progress",
 		"Streamable HTTP",
+		"--tls-cert/--tls-key",
+		"daemon",
 		"/ui",
 		"harness2 doctor",
 	} {
@@ -1248,8 +1256,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 
 	rawTools, _ := respByID(t, resps, "2").Result["tools"].([]any)
-	if len(rawTools) != 24 {
-		t.Fatalf("expected 24 built-in tools, got %d", len(rawTools))
+	if len(rawTools) != 27 {
+		t.Fatalf("expected 27 built-in tools, got %d", len(rawTools))
 	}
 	readOnlyByName := map[string]bool{}
 	for _, item := range rawTools {
@@ -1270,12 +1278,12 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 		ro, _ := ann["readOnlyHint"].(bool)
 		readOnlyByName[name] = ro
 	}
-	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_get", "harness2_exp_stats", "harness2_exp_graph", "harness2_exp_distill_git", "harness2_exp_capture_failure", "harness2_plugin_doctor"} {
+	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_for_files", "harness2_exp_get", "harness2_exp_stats", "harness2_exp_graph", "harness2_exp_distill_git", "harness2_exp_capture_failure", "harness2_plugin_doctor"} {
 		if !readOnlyByName[roTool] {
 			t.Errorf("expected %q to have readOnlyHint=true", roTool)
 		}
 	}
-	for _, rwTool := range []string{"harness2_exp_add", "harness2_exp_feedback", "harness2_exp_merge", "harness2_exp_consolidate", "harness2_plugin_reload"} {
+	for _, rwTool := range []string{"harness2_exp_add", "harness2_exp_feedback", "harness2_exp_merge", "harness2_exp_consolidate", "harness2_exp_auto_link", "harness2_exp_upgrade", "harness2_plugin_reload"} {
 		if readOnlyByName[rwTool] {
 			t.Errorf("expected %q to have readOnlyHint=false", rwTool)
 		}
@@ -1838,8 +1846,8 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 }
 
 func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
-	if version != "2.0.0" {
-		t.Fatalf("version = %q, want 2.0.0", version)
+	if version != "2.1.0" {
+		t.Fatalf("version = %q, want 2.1.0", version)
 	}
 	t.Setenv("HARNESS2_HOME", t.TempDir())
 	reg := newTestRegistry(t)
@@ -2269,9 +2277,12 @@ func TestMCPOutputSchemasOnCoreTools(t *testing.T) {
 	}
 	coreTools := []string{
 		"harness2_exp_search",
+		"harness2_exp_for_files",
 		"harness2_exp_add",
 		"harness2_exp_stats",
 		"harness2_exp_consolidate",
+		"harness2_exp_auto_link",
+		"harness2_exp_upgrade",
 		"harness2_exp_capture_failure",
 		"harness2_audit_harness",
 		"harness2_plugin_doctor",
@@ -3385,5 +3396,373 @@ func TestCLIExpGraphSyncDistillGit(t *testing.T) {
 	}
 	if vcsRecs, _ := local.ListDomain("vcs"); len(vcsRecs) != 1 {
 		t.Fatalf("expected --save to persist 1 record, got %d", len(vcsRecs))
+	}
+}
+
+func TestMCPExpV21ForFilesAutoLinkUpgradeAndReadOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HARNESS2_HOME", home)
+	reg := newTestRegistry(t)
+
+	// 1. Add anchored records via harness2_exp_add with files & symbols.
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"http-tls","project":"harness2","cue":"validate tls cert and key before tcp bind","lesson":"Stat both cert and key files as regular files before net.Listen.","evidence":"go test ./cmd/harness2","confidence":"high","tags":["tls","http","listener"],"files":["cmd/harness2/mcp_http.go"],"symbols":["validateMCPHTTPConfig"]}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"http-tls","project":"harness2","cue":"enforce tls min version 1.2 on mcp listener","lesson":"Configure tls.Config MinVersion tls.VersionTLS12 for http listener.","evidence":"TestMCPHTTPTLSServeEndToEnd","confidence":"high","tags":["tls","http","listener"],"files":["cmd/harness2/mcp_http.go"],"symbols":["serveMCPHTTP"]}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("seed add exit=%d", code)
+	}
+	r2 := respByID(t, resps, "2")
+	txt2, isErr := toolResultText(t, r2)
+	if isErr {
+		t.Fatalf("exp_add with files/symbols failed: %s", txt2)
+	}
+	var addOut mcpExpAddOutput
+	if err := json.Unmarshal([]byte(txt2), &addOut); err != nil {
+		t.Fatalf("decode addOut: %v", err)
+	}
+	if len(addOut.Files) != 1 || addOut.Files[0] != "cmd/harness2/mcp_http.go" || len(addOut.Symbols) != 1 || addOut.Symbols[0] != "validateMCPHTTPConfig" {
+		t.Fatalf("expected files/symbols persisted, got files=%v symbols=%v", addOut.Files, addOut.Symbols)
+	}
+
+	// 2. Test harness2_exp_for_files (full, compact, symbols, validation) + --read-only mode.
+	roCfg := defaultMCPConfig()
+	roCfg.readOnly = true
+	resps, notifs, _, code := runMCPLinesWithConfig(t, reg, roCfg,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_for_files","arguments":{"files":["cmd/harness2/mcp_http.go"],"limit":5,"spread_hops":1}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_for_files","arguments":{"symbols":["validateMCPHTTPConfig"],"compact":true,"budget_chars":2000}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_for_files","arguments":{"files":["cmd/harness2/mcp_http.go"],"limit":0}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness2_exp_auto_link","arguments":{"domain":"http-tls"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness2_exp_auto_link","arguments":{"domain":"http-tls","apply":true}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness2_exp_upgrade","arguments":{"domain":"http-tls"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"harness2_exp_upgrade","arguments":{"domain":"http-tls","apply":true}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("read-only batch exit=%d", code)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("expected 0 notifications during read-only dry-runs, got %+v", notifs)
+	}
+
+	// #2: full for_files
+	rForFull := respByID(t, resps, "2")
+	txtFull, isErr := toolResultText(t, rForFull)
+	if isErr {
+		t.Fatalf("for_files full failed: %s", txtFull)
+	}
+	var fullRes struct {
+		StoreRoot string             `json:"store_root"`
+		Compact   bool               `json:"compact"`
+		Results   []exp.SearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(txtFull), &fullRes); err != nil {
+		t.Fatalf("decode fullRes: %v", err)
+	}
+	if fullRes.StoreRoot == "" || fullRes.Compact || len(fullRes.Results) != 2 {
+		t.Fatalf("unexpected fullRes: %+v", fullRes)
+	}
+	if sc, ok := rForFull.Result["structuredContent"].(map[string]any); !ok || sc["store_root"] == nil || sc["results"] == nil {
+		t.Fatalf("missing structuredContent for harness2_exp_for_files: %#v", rForFull.Result["structuredContent"])
+	}
+
+	// #3: compact symbol recall
+	txtComp, isErr := toolResultText(t, respByID(t, resps, "3"))
+	if isErr {
+		t.Fatalf("for_files compact failed: %s", txtComp)
+	}
+	var compRes struct {
+		StoreRoot string                    `json:"store_root"`
+		Compact   bool                      `json:"compact"`
+		Results   []exp.CompactSearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(txtComp), &compRes); err != nil {
+		t.Fatalf("decode compRes: %v", err)
+	}
+	if !compRes.Compact || len(compRes.Results) != 1 || compRes.Results[0].ID != addOut.ID {
+		t.Fatalf("unexpected compRes: %+v", compRes)
+	}
+
+	// #4: invalid limit -> isError=true
+	if _, isErr := toolResultText(t, respByID(t, resps, "4")); !isErr {
+		t.Errorf("expected isError=true for limit=0")
+	}
+
+	// #5: auto_link dry-run allowed in --read-only and proposes edges.
+	txtALDry, isErr := toolResultText(t, respByID(t, resps, "5"))
+	if isErr {
+		t.Fatalf("auto_link dry-run failed in read-only: %s", txtALDry)
+	}
+	var alDry exp.AutoLinkReport
+	if err := json.Unmarshal([]byte(txtALDry), &alDry); err != nil {
+		t.Fatalf("decode alDry: %v", err)
+	}
+	if !alDry.DryRun || alDry.EdgesAdded == 0 {
+		t.Fatalf("expected dry-run proposed edges > 0, got %+v", alDry)
+	}
+
+	// #6: auto_link apply=true rejected in --read-only with -32602.
+	if r6 := respByID(t, resps, "6"); r6.Error == nil || r6.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for auto_link apply=true in --read-only, got %+v", r6)
+	}
+
+	// #7: upgrade dry-run allowed in --read-only.
+	txtUpDry, isErr := toolResultText(t, respByID(t, resps, "7"))
+	if isErr {
+		t.Fatalf("upgrade dry-run failed in read-only: %s", txtUpDry)
+	}
+	var upDry exp.UpgradeReport
+	if err := json.Unmarshal([]byte(txtUpDry), &upDry); err != nil || !upDry.DryRun {
+		t.Fatalf("unexpected upgrade dry-run: %+v err=%v", upDry, err)
+	}
+
+	// #8: upgrade apply=true rejected in --read-only with -32602.
+	if r8 := respByID(t, resps, "8"); r8.Error == nil || r8.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for upgrade apply=true in --read-only, got %+v", r8)
+	}
+
+	// 3. Apply auto_link in RW mode -> emits notifications/resources/list_changed, then second run is idempotent with 0 notifs.
+	resps, notifs, _, code = runMCPLinesWithConfig(t, reg, defaultMCPConfig(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_auto_link","arguments":{"domain":"http-tls","apply":true,"min_similarity":0.2,"max_links_per_record":4,"same_domain_only":true}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("auto_link apply exit=%d", code)
+	}
+	txtALApply, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("auto_link apply failed: %s", txtALApply)
+	}
+	var alApply exp.AutoLinkReport
+	if err := json.Unmarshal([]byte(txtALApply), &alApply); err != nil {
+		t.Fatalf("decode alApply: %v", err)
+	}
+	if alApply.DryRun || alApply.EdgesAdded == 0 || alApply.RecordsUpdated != 2 {
+		t.Fatalf("unexpected alApply: %+v", alApply)
+	}
+	sawResChanged := false
+	for _, n := range notifs {
+		if n.Method == "notifications/resources/list_changed" {
+			sawResChanged = true
+		}
+	}
+	if !sawResChanged {
+		t.Fatalf("expected notifications/resources/list_changed on auto_link apply, got %+v", notifs)
+	}
+
+	resps, notifs, _, code = runMCPLinesWithConfig(t, reg, defaultMCPConfig(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_auto_link","arguments":{"domain":"http-tls","apply":true}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("second auto_link apply exit=%d", code)
+	}
+	txtALSecond, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("second auto_link failed: %s", txtALSecond)
+	}
+	var alSecond exp.AutoLinkReport
+	if err := json.Unmarshal([]byte(txtALSecond), &alSecond); err != nil || alSecond.EdgesAdded != 0 {
+		t.Fatalf("expected idempotent 0 edges on second auto_link, got %+v err=%v", alSecond, err)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("expected 0 notifications when auto_link adds 0 edges, got %+v", notifs)
+	}
+
+	// 4. Plant a legacy BOM-prefixed domain file with missing valid_from & anchors, then run harness2_exp_upgrade.
+	legacyDir := filepath.Join(expStore().Root, "legacy-mod")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyJSON := `[{"id":"leg-1","domain":"legacy-mod","cue":"check ValidateOrigin in cmd/harness2/mcp_http.go","lesson":"Reject multi-origin headers in ValidateOrigin.","evidence":"unit test","confidence":"high","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]`
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	if err := os.WriteFile(filepath.Join(legacyDir, "records.json"), append(bom, []byte(legacyJSON)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resps, notifs, _, code = runMCPLinesWithConfig(t, reg, defaultMCPConfig(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_upgrade","arguments":{"domain":"legacy-mod","apply":true,"include_consolidate":true}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("upgrade apply exit=%d", code)
+	}
+	txtUpApply, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("upgrade apply failed: %s", txtUpApply)
+	}
+	var upApply exp.UpgradeReport
+	if err := json.Unmarshal([]byte(txtUpApply), &upApply); err != nil {
+		t.Fatalf("decode upApply: %v", err)
+	}
+	if upApply.DryRun || upApply.BOMsStripped == 0 || upApply.ValidFromBackfilled != 1 || upApply.AnchorsBackfilled != 1 || upApply.DomainsRewritten == 0 || upApply.Consolidate == nil {
+		t.Fatalf("unexpected upApply: %+v", upApply)
+	}
+	sawResChanged = false
+	for _, n := range notifs {
+		if n.Method == "notifications/resources/list_changed" {
+			sawResChanged = true
+		}
+	}
+	if !sawResChanged {
+		t.Fatalf("expected notifications/resources/list_changed on upgrade apply, got %+v", notifs)
+	}
+}
+
+func TestCLIExpV21ForFilesDriftAutoLinkUpgrade(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+
+	// 1. cmdExpAdd with --files and --symbols.
+	out, rc := captureStdoutForTest(t, func() int {
+		return cmdExp([]string{
+			"add",
+			"--domain", "anchors",
+			"--project", "demo",
+			"--cue", "retry idempotent sqlite writes",
+			"--lesson", "Wrap write transaction in RetryWrite helper.",
+			"--evidence", "go test ./pkg/db",
+			"--confidence", "high",
+			"--tags", "sqlite,retry,tx",
+			"--files", "pkg/db/sqlite.go,pkg/db/tx.go",
+			"--symbols", "RetryWrite,OpenDB",
+		})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp add with files/symbols rc=%d out=%q", rc, out)
+	}
+	var added exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(out), &added); err != nil {
+		t.Fatalf("decode added: %v", err)
+	}
+	if len(added.Files) != 2 || len(added.Symbols) != 2 {
+		t.Fatalf("expected 2 files & 2 symbols, got files=%v symbols=%v", added.Files, added.Symbols)
+	}
+
+	// Add second related record for auto-link testing.
+	if _, rc := captureStdoutForTest(t, func() int {
+		return cmdExp([]string{
+			"add",
+			"--domain", "anchors",
+			"--project", "demo",
+			"--cue", "busy timeout on sqlite writes",
+			"--lesson", "Set busy_timeout pragma when opening sqlite connection.",
+			"--evidence", "go test ./pkg/db",
+			"--confidence", "high",
+			"--tags", "sqlite,retry,tx",
+			"--files", "pkg/db/sqlite.go",
+			"--symbols", "OpenDB",
+		})
+	}); rc != 0 {
+		t.Fatalf("seed second record rc=%d", rc)
+	}
+
+	// 2. cmdExpForFiles (positional, --files, --symbols, --compact, validation errors).
+	if rc := cmdExp([]string{"for-files"}); rc == 0 {
+		t.Errorf("expected error when for-files has no files or symbols")
+	}
+	if rc := cmdExp([]string{"for-files", "--limit", "0", "pkg/db/sqlite.go"}); rc == 0 {
+		t.Errorf("expected error for --limit 0")
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"for-files", "--symbols", "RetryWrite", "--compact", "--budget-chars", "2000", "--spread-hops", "1", "pkg/db/sqlite.go"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp for-files rc=%d", rc)
+	}
+	var ffOut struct {
+		StoreRoot string                    `json:"store_root"`
+		Compact   bool                      `json:"compact"`
+		Results   []exp.CompactSearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(out), &ffOut); err != nil || !ffOut.Compact || len(ffOut.Results) == 0 {
+		t.Fatalf("unexpected cmdExp for-files output: out=%q err=%v", out, err)
+	}
+
+	// 3. cmdExpDrift against temp repo.
+	repo := t.TempDir()
+	dbFile := filepath.Join(repo, "pkg", "db", "sqlite.go")
+	txFile := filepath.Join(repo, "pkg", "db", "tx.go")
+	if err := os.MkdirAll(filepath.Dir(dbFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbFile, []byte("package db\nfunc OpenDB() {}\nfunc RetryWrite() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txFile, []byte("package db\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"drift", "--repo", repo, "--domain", "anchors"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp drift clean rc=%d", rc)
+	}
+	var driftClean exp.DriftReport
+	if err := json.Unmarshal([]byte(out), &driftClean); err != nil || driftClean.AnchoredRecords != 2 || driftClean.DriftedCount != 0 {
+		t.Fatalf("expected 0 drift, got %+v err=%v", driftClean, err)
+	}
+	if err := os.Remove(txFile); err != nil {
+		t.Fatal(err)
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"drift", "--repo", repo, "--domain", "anchors"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp drift missing file rc=%d", rc)
+	}
+	var driftHit exp.DriftReport
+	if err := json.Unmarshal([]byte(out), &driftHit); err != nil || driftHit.DriftedCount != 1 {
+		t.Fatalf("expected 1 drift after removing tx.go, got %+v err=%v", driftHit, err)
+	}
+
+	// 4. cmdExpAutoLink (rejects both flags, default dry-run, --apply).
+	if rc := cmdExp([]string{"auto-link", "--dry-run", "--apply"}); rc == 0 {
+		t.Errorf("expected error when both --dry-run and --apply supplied to auto-link")
+	}
+	if rc := cmdExp([]string{"auto-link", "--max-links", "0"}); rc == 0 {
+		t.Errorf("expected error for --max-links 0")
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"auto-link", "--domain", "anchors", "--same-domain-only", "--max-links", "4"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp auto-link dry-run rc=%d", rc)
+	}
+	var cliALDry exp.AutoLinkReport
+	if err := json.Unmarshal([]byte(out), &cliALDry); err != nil || !cliALDry.DryRun || cliALDry.EdgesAdded == 0 {
+		t.Fatalf("unexpected cli auto-link dry-run: %+v err=%v", cliALDry, err)
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"auto-link", "--apply", "--domain", "anchors"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp auto-link --apply rc=%d", rc)
+	}
+	var cliALApply exp.AutoLinkReport
+	if err := json.Unmarshal([]byte(out), &cliALApply); err != nil || cliALApply.DryRun || cliALApply.EdgesAdded == 0 {
+		t.Fatalf("unexpected cli auto-link --apply: %+v err=%v", cliALApply, err)
+	}
+
+	// 5. cmdExpUpgrade (rejects both flags, default dry-run, --apply --consolidate).
+	if rc := cmdExp([]string{"upgrade", "--dry-run", "--apply"}); rc == 0 {
+		t.Errorf("expected error when both --dry-run and --apply supplied to upgrade")
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"upgrade", "--domain", "anchors", "--consolidate"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp upgrade dry-run rc=%d", rc)
+	}
+	var cliUpDry exp.UpgradeReport
+	if err := json.Unmarshal([]byte(out), &cliUpDry); err != nil || !cliUpDry.DryRun || cliUpDry.Consolidate == nil {
+		t.Fatalf("unexpected cli upgrade dry-run: %+v err=%v", cliUpDry, err)
+	}
+	out, rc = captureStdoutForTest(t, func() int {
+		return cmdExp([]string{"upgrade", "--apply", "--domain", "anchors"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdExp upgrade --apply rc=%d", rc)
+	}
+	var cliUpApply exp.UpgradeReport
+	if err := json.Unmarshal([]byte(out), &cliUpApply); err != nil || cliUpApply.DryRun {
+		t.Fatalf("unexpected cli upgrade --apply: %+v err=%v", cliUpApply, err)
 	}
 }

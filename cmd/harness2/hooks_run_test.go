@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -225,5 +228,215 @@ func TestHooksRunPromptAndStopEvents(t *testing.T) {
 	}
 	if !strings.Contains(rawStopGen, "harness2_exp_add") || !strings.Contains(rawStopGen, "harness2 exp distill-git") {
 		t.Fatalf("Stop reminder missing expected commands: %q", rawStopGen)
+	}
+}
+
+func TestHooksRunExtractTargetFiles(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("os.Getwd: %v", err)
+	}
+	absInCwd := filepath.Join(cwd, "cmd", "harness2", "mcp_http.go")
+	fakeSecret := "sk_live_" + "abcdefghijklmnopqrstuvwxyz1234"
+
+	// Extracts across Claude Code / Cursor / Antigravity keys, relativizes cwd paths,
+	// deduplicates slash/backslash variants, ignores URLs/secrets, and bounds depth to 4.
+	payload := map[string]any{
+		"tool_name": "Edit",
+		"file_path": absInCwd,
+		"tool_input": map[string]any{
+			"TargetFile":  `.\cmd\harness2\mcp_http.go`, // duplicate of absInCwd
+			"filePath":    `internal\exp\store.go`,
+			"target_file": "https://example.com/api/secret.go", // URL ignored
+			"path":        "token=" + fakeSecret,               // secret ignored
+			"paths": []any{
+				"cmd/harness2/daemon.go",
+				"http://127.0.0.1:8787/mcp",
+				"internal/plugin/" + fakeSecret + ".go",
+				"cmd/harness2/hooks_run.go",
+			},
+			"nested1": map[string]any{
+				"nested2": map[string]any{
+					"nested3": map[string]any{
+						"path": "depth4/ok.go", // depth 4: included
+						"nested4": map[string]any{
+							"path": "depth5/ignored.go", // depth 5: ignored
+						},
+					},
+				},
+			},
+		},
+		"tool_response": map[string]any{
+			"file_path": "should/not/extract_from_response.go",
+		},
+	}
+
+	got := extractTargetFiles(payload)
+	for _, want := range []string{
+		"cmd/harness2/mcp_http.go",
+		"internal/exp/store.go",
+		"cmd/harness2/daemon.go",
+		"cmd/harness2/hooks_run.go",
+		"depth4/ok.go",
+	} {
+		if !slices.Contains(got, want) {
+			t.Errorf("extractTargetFiles missing %q; got %v", want, got)
+		}
+	}
+	if len(got) != 5 {
+		t.Fatalf("expected exactly 5 deduplicated files, got %d: %v", len(got), got)
+	}
+	for _, f := range got {
+		if strings.Contains(f, "example.com") || strings.Contains(f, "127.0.0.1") || strings.Contains(f, fakeSecret) || strings.Contains(f, "depth5") || strings.Contains(f, "extract_from_response") {
+			t.Errorf("unexpected extracted path %q", f)
+		}
+	}
+
+	// Verify max 10 cap.
+	many := make([]any, 0, 15)
+	for i := 0; i < 15; i++ {
+		many = append(many, "pkg/mod/file_"+string(rune('a'+i))+".go")
+	}
+	capped := extractTargetFiles(map[string]any{
+		"tool_input": map[string]any{"paths": many},
+	})
+	if len(capped) != maxHookTargetFiles {
+		t.Fatalf("expected cap of %d files, got %d: %v", maxHookTargetFiles, len(capped), capped)
+	}
+}
+
+func TestHooksRunPreToolUseFileContextRecall(t *testing.T) {
+	seedHooksTestStore(t)
+	if _, err := expStore().Add(exp.ExperienceRecord{
+		Domain:     "http-tls",
+		Project:    "harness2",
+		Cue:        "mcp_http.go TLS certificate validation and Origin header checks",
+		Lesson:     "Always verify both --tls-cert and --tls-key are regular readable files before binding TCP in mcp_http.go.",
+		Evidence:   "go test ./cmd/harness2",
+		Confidence: "high",
+		Tags:       []string{"mcp_http.go", "tls", "http"},
+	}); err != nil {
+		t.Fatalf("seed mcp_http record: %v", err)
+	}
+
+	// Antigravity/Claude PreToolUse editing cmd/harness2/mcp_http.go with NO prompt text.
+	payload := `{"tool_name":"Edit","tool_input":{"TargetFile":"cmd\\harness2\\mcp_http.go"}}`
+	var out bytes.Buffer
+	rc := runHooks(strings.NewReader(payload), &out, []string{
+		"--ide", "claude-code",
+		"--event", "PreToolUse",
+	})
+	if rc != 0 {
+		t.Fatalf("PreToolUse exit=%d", rc)
+	}
+	var doc struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("PreToolUse invalid JSON %q: %v", out.String(), err)
+	}
+	if doc.HookSpecificOutput.HookEventName != "PreToolUse" {
+		t.Fatalf("hookEventName=%q, want PreToolUse", doc.HookSpecificOutput.HookEventName)
+	}
+	if !strings.Contains(doc.HookSpecificOutput.AdditionalContext, "mcp_http.go") {
+		t.Fatalf("expected mcp_http.go lesson recalled, got %q", doc.HookSpecificOutput.AdditionalContext)
+	}
+
+	// PreToolUse editing an unrelated file produces zero noise.
+	var emptyOut bytes.Buffer
+	unrelated := `{"tool_name":"Read","tool_input":{"file_path":"cmd/app/zzz_unrelated_unknown_file.go"}}`
+	if rc := runHooks(strings.NewReader(unrelated), &emptyOut, []string{"--ide", "generic", "--event", "PreToolUse"}); rc != 0 {
+		t.Fatalf("unrelated PreToolUse exit=%d", rc)
+	}
+	if emptyOut.Len() != 0 {
+		t.Fatalf("expected no output for unrelated file PreToolUse, got %q", emptyOut.String())
+	}
+}
+
+func TestHooksRunPreToolUseAnchoredRecallForFiles(t *testing.T) {
+	seedHooksTestStore(t)
+	store := expStore()
+
+	// Seed a linked 1-hop guardrail record first.
+	guard, err := store.Add(exp.ExperienceRecord{
+		ID:         "tax-rounding-guard",
+		Domain:     "billing",
+		Project:    "harness2",
+		Cue:        "currency ledger rounding invariant",
+		Lesson:     "Always round half-to-even at ledger settlement boundary.",
+		Evidence:   "billing unit tests pass",
+		Confidence: "high",
+	})
+	if err != nil {
+		t.Fatalf("seed guardrail record: %v", err)
+	}
+
+	// Seed an explicitly file-anchored record whose cue/lesson/tags NEVER mention the filename.
+	if _, err := store.Add(exp.ExperienceRecord{
+		ID:         "minor-units-rule",
+		Domain:     "billing",
+		Project:    "harness2",
+		Cue:        "avoid floating point drift in tax totals",
+		Lesson:     "Store amounts in integer minor units before formatting display strings.",
+		Evidence:   "go test ./internal/billing",
+		Confidence: "high",
+		Files:      []string{"internal/billing/invoice.go"},
+		Symbols:    []string{"ComputeTax"},
+		Links:      []string{"billing/" + guard.ID},
+	}); err != nil {
+		t.Fatalf("seed anchored record: %v", err)
+	}
+
+	// Claude Code PreToolUse Edit event targeting internal/billing/invoice.go triggers RecallForFiles + 1-hop spread.
+	payload := `{"tool_name":"Edit","tool_input":{"file_path":"internal/billing/invoice.go"}}`
+	var ccOut bytes.Buffer
+	rc := runHooks(strings.NewReader(payload), &ccOut, []string{
+		"--ide", "claude-code",
+		"--event", "PreToolUse",
+	})
+	if rc != 0 {
+		t.Fatalf("PreToolUse Edit exit=%d", rc)
+	}
+	var doc struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(ccOut.Bytes(), &doc); err != nil {
+		t.Fatalf("PreToolUse invalid JSON %q: %v", ccOut.String(), err)
+	}
+	if doc.HookSpecificOutput.HookEventName != "PreToolUse" {
+		t.Fatalf("hookEventName=%q, want PreToolUse", doc.HookSpecificOutput.HookEventName)
+	}
+	ctx := doc.HookSpecificOutput.AdditionalContext
+	if !strings.Contains(ctx, "integer minor units") {
+		t.Fatalf("expected file-anchored lesson from RecallForFiles, got %q", ctx)
+	}
+	if !strings.Contains(ctx, "half-to-even") {
+		t.Fatalf("expected 1-hop linked guardrail via SpreadHops=1, got %q", ctx)
+	}
+
+	// Unanchored file with meaningful prompt text falls back to SearchWithOptions.
+	fallbackPayload := `{"tool_name":"Edit","tool_input":{"file_path":"pkg/unanchored/new_file.go"},"prompt":"Fix JSON invalid character BOM in PowerShell config"}`
+	var fbOut bytes.Buffer
+	if rc := runHooks(strings.NewReader(fallbackPayload), &fbOut, []string{
+		"--ide", "generic",
+		"--event", "PreToolUse",
+	}); rc != 0 {
+		t.Fatalf("fallback PreToolUse exit=%d", rc)
+	}
+	var fbDoc struct {
+		Event          string                    `json:"event"`
+		MatchedLessons []exp.CompactSearchResult `json:"matched_lessons"`
+	}
+	if err := json.Unmarshal(fbOut.Bytes(), &fbDoc); err != nil {
+		t.Fatalf("fallback invalid JSON %q: %v", fbOut.String(), err)
+	}
+	if len(fbDoc.MatchedLessons) == 0 || fbDoc.MatchedLessons[0].Domain != "json" {
+		t.Fatalf("expected fallback SearchWithOptions hit in json domain, got %+v", fbDoc.MatchedLessons)
 	}
 }

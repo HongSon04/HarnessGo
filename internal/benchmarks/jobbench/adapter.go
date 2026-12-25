@@ -379,6 +379,7 @@ func (a *Adapter) launchOpencode(req model.RunRequest, install model.Install) ([
 	if err != nil {
 		return nil, err
 	}
+	defer os.RemoveAll(renderDir)
 	if err := RenderOpencodeTree(install.StagingDir, renderDir, renderCtx(a.DomainOf(taskID))); err != nil {
 		return nil, err
 	}
@@ -580,12 +581,20 @@ func (a *Adapter) DeliverableImages(runDir string) []string {
 		return nil
 	}
 	got := a.extract(runDir)
-	raw, _ := got["images"].([]any)
-	out := make([]string, 0, len(raw))
-	for _, item := range raw {
-		out = append(out, strOf(item))
+	switch raw := got["images"].(type) {
+	case []string:
+		out := make([]string, len(raw))
+		copy(out, raw)
+		return out
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			out = append(out, strOf(item))
+		}
+		return out
+	default:
+		return []string{}
 	}
-	return out
 }
 
 // DeliverableText is the deliverable CONTENTS (the judge's flat rendering).

@@ -495,6 +495,7 @@ func isExtraTool(name string) bool {
 		"harness2_plugin_doctor",
 		"harness2_plugin_reload",
 		"harness2_exp_search",
+		"harness2_exp_for_files",
 		"harness2_exp_get",
 		"harness2_exp_add",
 		"harness2_exp_list",
@@ -502,6 +503,8 @@ func isExtraTool(name string) bool {
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
 		"harness2_exp_consolidate",
+		"harness2_exp_auto_link",
+		"harness2_exp_upgrade",
 		"harness2_exp_graph",
 		"harness2_exp_distill_git",
 		"harness2_exp_capture_failure",
@@ -971,6 +974,68 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			"results":    results,
 		})
 
+	case "harness2_exp_for_files":
+		files, err := mcpStringSlice(args, "files")
+		if err != nil {
+			return "", true, err
+		}
+		symbols, err := mcpStringSlice(args, "symbols")
+		if err != nil {
+			return "", true, err
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		limit, err := mcpIntStrict(args, "limit", expDefaultSearchLimit, 1, expMaxSearchLimit)
+		if err != nil {
+			return "", true, err
+		}
+		budgetChars, err := mcpIntStrict(args, "budget_chars", 0, 1, 200000)
+		if err != nil {
+			return "", true, err
+		}
+		spreadHops, err := mcpIntStrict(args, "spread_hops", 0, -1, 2)
+		if err != nil {
+			return "", true, err
+		}
+		compact, err := mcpBool(args, "compact")
+		if err != nil {
+			return "", true, err
+		}
+		store := expStore()
+		results, err := store.RecallForFiles(exp.FileRecallOptions{
+			Files:       files,
+			Symbols:     symbols,
+			Domain:      domain,
+			Project:     project,
+			Limit:       limit,
+			BudgetChars: budgetChars,
+			SpreadHops:  spreadHops,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		if compact {
+			return marshalMCPJSON(map[string]any{
+				"store_root": store.Root,
+				"compact":    true,
+				"results":    exp.ToCompact(results),
+			})
+		}
+		if results == nil {
+			results = []exp.SearchResult{}
+		}
+		return marshalMCPJSON(map[string]any{
+			"store_root": store.Root,
+			"compact":    false,
+			"results":    results,
+		})
+
 	case "harness2_exp_get":
 		domain, err := mcpStr(args, "domain", "")
 		if err != nil {
@@ -1029,6 +1094,14 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		files, err := mcpStringSlice(args, "files")
+		if err != nil {
+			return "", true, err
+		}
+		symbols, err := mcpStringSlice(args, "symbols")
+		if err != nil {
+			return "", true, err
+		}
 		supersedes, err := mcpStringSlice(args, "supersedes")
 		if err != nil {
 			return "", true, err
@@ -1057,6 +1130,8 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			Confidence: confidence,
 			Tags:       tags,
 			Links:      links,
+			Files:      files,
+			Symbols:    symbols,
 			Edits:      edits,
 		}, exp.AddRecordOptions{
 			AutoLink:   autoLink,
@@ -1247,6 +1322,93 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		}
 		env.progress(2, 2, "consolidation complete")
 		env.log("info", fmt.Sprintf("consolidate complete: scanned=%d merged=%d archived=%d", rep.ScannedRecords, rep.MergedCount, rep.ArchivedCount))
+		return marshalMCPJSON(rep)
+
+	case "harness2_exp_auto_link":
+		apply, err := mcpBool(args, "apply")
+		if err != nil {
+			return "", true, err
+		}
+		minSimilarity, err := mcpFloatStrict(args, "min_similarity", 0, 0.05, 1.0)
+		if err != nil {
+			return "", true, err
+		}
+		maxLinksPerRecord, err := mcpIntStrict(args, "max_links_per_record", 0, 1, 20)
+		if err != nil {
+			return "", true, err
+		}
+		sameDomainOnly, err := mcpBool(args, "same_domain_only")
+		if err != nil {
+			return "", true, err
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		env.progress(0, 2, "scanning experience store for link candidates")
+		env.log("info", fmt.Sprintf("auto_link start (apply=%v, domain=%q)", apply, domain))
+		env.progress(1, 2, "evaluating similarity edges")
+		rep, err := expStore().AutoLink(exp.AutoLinkOptions{
+			DryRun:            !apply,
+			Domain:            domain,
+			Project:           project,
+			MinSimilarity:     minSimilarity,
+			MaxLinksPerRecord: maxLinksPerRecord,
+			SameDomainOnly:    sameDomainOnly,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		if apply && rep.EdgesAdded > 0 && env.notifyResourcesChange != nil {
+			env.notifyResourcesChange()
+		}
+		env.progress(2, 2, "auto-link complete")
+		env.log("info", fmt.Sprintf("auto_link complete: scanned=%d updated=%d edges=%d", rep.ScannedRecords, rep.RecordsUpdated, rep.EdgesAdded))
+		return marshalMCPJSON(rep)
+
+	case "harness2_exp_upgrade":
+		apply, err := mcpBool(args, "apply")
+		if err != nil {
+			return "", true, err
+		}
+		includeConsolidate, err := mcpBool(args, "include_consolidate")
+		if err != nil {
+			return "", true, err
+		}
+		minSimilarity, err := mcpFloatStrict(args, "min_similarity", 0, 0.05, 1.0)
+		if err != nil {
+			return "", true, err
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		env.progress(0, 2, "scanning experience store for upgrade")
+		env.log("info", fmt.Sprintf("upgrade start (apply=%v, consolidate=%v, domain=%q)", apply, includeConsolidate, domain))
+		env.progress(1, 2, "backfilling anchors, timestamps, and links")
+		rep, err := expStore().Upgrade(exp.UpgradeOptions{
+			DryRun:                !apply,
+			IncludeConsolidate:    includeConsolidate,
+			AutoLinkMinSimilarity: minSimilarity,
+			Domain:                domain,
+			Project:               project,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		if apply && (rep.DomainsRewritten > 0 || rep.LinksAdded > 0) && env.notifyResourcesChange != nil {
+			env.notifyResourcesChange()
+		}
+		env.progress(2, 2, "upgrade complete")
+		env.log("info", fmt.Sprintf("upgrade complete: scanned=%d anchors=%d links=%d domains=%d", rep.ScannedRecords, rep.AnchorsBackfilled, rep.LinksAdded, rep.DomainsRewritten))
 		return marshalMCPJSON(rep)
 
 	case "harness2_exp_graph":
@@ -1684,6 +1846,36 @@ func mcpToolsExtra() []map[string]any {
 			},
 		},
 		{
+			"name":        "harness2_exp_for_files",
+			"description": "Recall Experience Library records anchored to specific relative source file paths and/or code symbols, with optional 1-hop spreading activation and budget packing.",
+			"annotations": toolAnnotations("Recall Experience For Files", true, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"files":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "relative source file paths to match against anchored lessons"},
+					"symbols":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "code symbols (functions, types, methods) to match against anchored lessons"},
+					"domain":       map[string]any{"type": "string", "description": "optional domain filter"},
+					"project":      map[string]any{"type": "string", "description": "optional project filter (case-insensitive)"},
+					"limit":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "max results to return (default 10)"},
+					"budget_chars": map[string]any{"type": "integer", "minimum": 1, "maximum": 200000, "description": "optional hard character budget for serialized results"},
+					"spread_hops":  map[string]any{"type": "integer", "minimum": -1, "maximum": 2, "description": "causal link spreading activation hops (-1 disables, 0 defaults to 1, 1 or 2)"},
+					"compact":      map[string]any{"type": "boolean", "description": "return token-efficient compact projections"},
+				},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"store_root": map[string]any{"type": "string"},
+					"compact":    map[string]any{"type": "boolean"},
+					"results": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "object", "additionalProperties": true},
+					},
+				},
+				"required": []string{"store_root", "compact", "results"},
+			},
+		},
+		{
 			"name":        "harness2_exp_get",
 			"description": "Fetch a single Experience Library record by id (optionally scoped to one domain).",
 			"annotations": toolAnnotations("Get Experience Record", true, false, true, false),
@@ -1712,6 +1904,8 @@ func mcpToolsExtra() []map[string]any {
 					"confidence": map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
 					"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"links":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional related record ids, paths, or references"},
+					"files":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional relative source file paths anchored to this lesson"},
+					"symbols":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional code symbols (functions, types, methods) anchored to this lesson"},
 					"supersedes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional record refs (id or domain/id) atomically marked superseded"},
 					"auto_link":  map[string]any{"type": "boolean", "description": "automatically attach up to 3 related active domain/id links"},
 					"edits":      map[string]any{"type": "string", "description": "optional edit summary or diff notes"},
@@ -1732,6 +1926,8 @@ func mcpToolsExtra() []map[string]any {
 					"confidence":       map[string]any{"type": "string"},
 					"tags":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"links":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"files":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"symbols":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"edits":            map[string]any{"type": "string"},
 					"hits":             map[string]any{"type": "integer"},
 					"helpful_count":    map[string]any{"type": "integer"},
@@ -1851,6 +2047,74 @@ func mcpToolsExtra() []map[string]any {
 					"archived_count":      map[string]any{"type": "integer"},
 				},
 				"required": []string{"dry_run", "scanned_records"},
+			},
+		},
+		{
+			"name":        "harness2_exp_auto_link",
+			"description": "Analyze active experience records and propose or add high-precision bidirectional causal/related links. Defaults to dry-run (apply=false, safe in --read-only mode); set apply=true to persist new edges idempotently.",
+			"annotations": toolAnnotations("Auto-Link Experience", false, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"apply":                map[string]any{"type": "boolean", "description": "persist proposed bidirectional links (default false = dry-run)"},
+					"min_similarity":       map[string]any{"type": "number", "minimum": 0.05, "maximum": 1.0, "description": "minimum similarity score to propose a link edge (0.05..1.0)"},
+					"max_links_per_record": map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "description": "maximum top-K links to consider per record (1..20)"},
+					"same_domain_only":     map[string]any{"type": "boolean", "description": "only link records within the same domain"},
+					"domain":               map[string]any{"type": "string", "description": "optional domain filter"},
+					"project":              map[string]any{"type": "string", "description": "optional project filter (case-insensitive)"},
+				},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dry_run":         map[string]any{"type": "boolean"},
+					"scanned_records": map[string]any{"type": "integer"},
+					"records_updated": map[string]any{"type": "integer"},
+					"edges_added":     map[string]any{"type": "integer"},
+					"proposed_edges": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"from":   map[string]any{"type": "string"},
+								"to":     map[string]any{"type": "string"},
+								"score":  map[string]any{"type": "number"},
+								"reason": map[string]any{"type": "string"},
+							},
+						},
+					},
+				},
+				"required": []string{"dry_run", "scanned_records", "records_updated", "edges_added"},
+			},
+		},
+		{
+			"name":        "harness2_exp_upgrade",
+			"description": "Non-destructively modernize legacy experience stores: strip UTF-8 BOMs, backfill valid_from timestamps and file/symbol code anchors, run auto-link, rewrite EXPERIENCE.md/INDEX.md, and optionally consolidate. Defaults to dry-run (apply=false, safe in --read-only mode).",
+			"annotations": toolAnnotations("Upgrade Experience Store", false, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"apply":               map[string]any{"type": "boolean", "description": "apply non-destructive upgrade writes (default false = dry-run)"},
+					"include_consolidate": map[string]any{"type": "boolean", "description": "also run consolidate as part of the upgrade"},
+					"min_similarity":      map[string]any{"type": "number", "minimum": 0.05, "maximum": 1.0, "description": "optional minimum similarity threshold passed to auto-link (0.05..1.0)"},
+					"domain":              map[string]any{"type": "string", "description": "optional domain filter"},
+					"project":             map[string]any{"type": "string", "description": "optional project filter (case-insensitive)"},
+				},
+			},
+			"outputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"dry_run":               map[string]any{"type": "boolean"},
+					"scanned_records":       map[string]any{"type": "integer"},
+					"valid_from_backfilled": map[string]any{"type": "integer"},
+					"anchors_backfilled":    map[string]any{"type": "integer"},
+					"links_added":           map[string]any{"type": "integer"},
+					"boms_stripped":         map[string]any{"type": "integer"},
+					"domains_rewritten":     map[string]any{"type": "integer"},
+					"consolidate":           map[string]any{"type": "object", "additionalProperties": true},
+					"auto_link":             map[string]any{"type": "object", "additionalProperties": true},
+				},
+				"required": []string{"dry_run", "scanned_records", "valid_from_backfilled", "anchors_backfilled", "links_added", "boms_stripped", "domains_rewritten"},
 			},
 		},
 		{

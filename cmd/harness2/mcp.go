@@ -41,6 +41,8 @@ type mcpConfig struct {
 	httpAddr       string
 	authToken      string
 	allowRemote    bool
+	tlsCert        string
+	tlsKey         string
 }
 
 func defaultMCPConfig() mcpConfig {
@@ -181,9 +183,39 @@ func parseMCPConfig(args []string) (mcpConfig, error) {
 			cfg.authToken = val
 		case arg == "--allow-remote":
 			cfg.allowRemote = true
+		case arg == "--tls-cert":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return cfg, fmt.Errorf("--tls-cert requires a certificate file path")
+			}
+			cfg.tlsCert = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--tls-cert="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--tls-cert="))
+			if val == "" {
+				return cfg, fmt.Errorf("--tls-cert requires a certificate file path")
+			}
+			cfg.tlsCert = val
+		case arg == "--tls-key":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return cfg, fmt.Errorf("--tls-key requires a private key file path")
+			}
+			cfg.tlsKey = strings.TrimSpace(args[i+1])
+			i++
+		case strings.HasPrefix(arg, "--tls-key="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--tls-key="))
+			if val == "" {
+				return cfg, fmt.Errorf("--tls-key requires a private key file path")
+			}
+			cfg.tlsKey = val
 		default:
-			return cfg, fmt.Errorf("unknown flag or argument %q (usage: harness2 mcp [--profile NAME] [--max-concurrency N] [--read-only] [--http ADDR] [--auth-token TOKEN] [--allow-remote])", arg)
+			return cfg, fmt.Errorf("unknown flag or argument %q (usage: harness2 mcp [--profile NAME] [--max-concurrency N] [--read-only] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE])", arg)
 		}
+	}
+	if (cfg.tlsCert != "") != (cfg.tlsKey != "") {
+		return cfg, fmt.Errorf("--tls-cert and --tls-key must both be specified together")
+	}
+	if (cfg.tlsCert != "" || cfg.tlsKey != "") && cfg.httpAddr == "" {
+		return cfg, fmt.Errorf("--tls-cert and --tls-key require --http")
 	}
 	if cfg.authToken == "" {
 		cfg.authToken = strings.TrimSpace(os.Getenv("HARNESS2_MCP_TOKEN"))
@@ -502,7 +534,7 @@ func (sess *mcpSession) dispatchLine(parentCtx context.Context, line []byte, sin
 				"logging":     map[string]any{},
 			},
 			"serverInfo":   map[string]any{"name": "harness2", "version": version},
-			"instructions": "harness2: recursive agent harnessing (24 built-in tools, MCP 2025-11-25, Streamable HTTP, /ui dashboard, harness2 doctor). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search with stem/synonym/graph spreading, compact: true, budget_chars, supersedes, auto_link, feedback/merge/consolidate, graph export, git commit distill, failure capture): harness2_exp_search, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_consolidate, harness2_exp_graph, harness2_exp_distill_git, harness2_exp_capture_failure, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP primitives: completion/complete, logging/setLevel, notifications/progress, notifications/resources/list_changed, notifications/tools/list_changed. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
+			"instructions": "harness2: recursive agent harnessing (27 built-in tools, MCP 2025-11-25, Streamable HTTP + --tls-cert/--tls-key, harness2 daemon, /ui dashboard, harness2 doctor). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search with stem/synonym/graph spreading, file/symbol anchors, compact: true, budget_chars, supersedes, auto_link, feedback/merge/consolidate/auto-link/upgrade, graph export, git commit distill, failure capture): harness2_exp_search, harness2_exp_for_files, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_consolidate, harness2_exp_auto_link, harness2_exp_upgrade, harness2_exp_graph, harness2_exp_distill_git, harness2_exp_capture_failure, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP primitives: completion/complete, logging/setLevel, notifications/progress, notifications/resources/list_changed, notifications/tools/list_changed. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
 		}})
 
 	case "tools/list":
@@ -680,7 +712,7 @@ func (sess *mcpSession) handleToolCall(parentCtx context.Context, id json.RawMes
 			sendMCPError(sink, id, -32602, "tool disabled in --read-only mode")
 			return
 		}
-		if p.Name == "harness2_exp_consolidate" {
+		if p.Name == "harness2_exp_consolidate" || p.Name == "harness2_exp_auto_link" || p.Name == "harness2_exp_upgrade" {
 			if apply, err := mcpBool(callArgs, "apply"); err == nil && apply {
 				sendMCPError(sink, id, -32602, "tool disabled in --read-only mode")
 				return

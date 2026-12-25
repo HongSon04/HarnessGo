@@ -68,7 +68,7 @@ func cmdDoctor(args []string) int {
 			fmt.Fprint(os.Stderr, `usage: harness2 doctor [--fix] [--json] [--profile NAME]
 
 Check binary metadata, experience store health, IDE MCP configs, plugins,
-and optional embedding endpoint configuration.
+optional embedding endpoint configuration, and anchored code drift.
 `)
 			return 0
 		case a == "--fix":
@@ -116,6 +116,7 @@ func runDoctor(opts doctorOptions, out io.Writer) doctorReport {
 		checkDoctorIDEConfigs(opts.homeDir, opts.cwd),
 		checkDoctorPlugins(opts.profile),
 		checkDoctorEmbeddings(),
+		checkDoctorCodeDrift(opts.storeRoot, opts.cwd),
 	}
 
 	report := doctorReport{Checks: checks}
@@ -577,6 +578,88 @@ func checkDoctorEmbeddings() doctorCheck {
 		check.Issues = append(check.Issues, "HARNESS2_EMBED_URL uses non-loopback plaintext http:// (prefer https://)")
 	}
 	check.Summary = fmt.Sprintf("configured (%s, model=%s)", safeURL, model)
+	return check
+}
+
+func hasGitMarker(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func resolveDoctorDriftRepo(cwd string) string {
+	if hasGitMarker(cwd) {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			return abs
+		}
+	}
+	if auditRoot, err := defaultAuditPath(); err == nil && hasGitMarker(auditRoot) {
+		return auditRoot
+	}
+	return ""
+}
+
+func doctorExpStore(storeRoot string) *exp.Store {
+	if absRoot, err := filepath.Abs(storeRoot); err == nil {
+		cleaned := filepath.Clean(absRoot)
+		def := expStore()
+		defClean := filepath.Clean(def.Root)
+		if (runtime.GOOS == "windows" && strings.EqualFold(cleaned, defClean)) || cleaned == defClean {
+			return def
+		}
+	}
+	return exp.NewStore(storeRoot)
+}
+
+func checkDoctorCodeDrift(storeRoot, cwd string) doctorCheck {
+	check := doctorCheck{
+		Name:   "code_drift",
+		Status: "ok",
+		Details: map[string]any{
+			"anchored_records": 0,
+			"drifted_count":    0,
+		},
+	}
+	absRoot := resolveDoctorDriftRepo(cwd)
+	if absRoot == "" {
+		check.Details["skipped"] = true
+		check.Summary = "skipped (no git repository detected)"
+		return check
+	}
+	check.Details["repo_root"] = absRoot
+
+	rep, err := doctorExpStore(storeRoot).DetectDrift(absRoot, exp.DriftOptions{})
+	if err != nil {
+		check.Status = "warn"
+		check.Summary = fmt.Sprintf("code drift check failed for %s", absRoot)
+		check.Issues = append(check.Issues, err.Error())
+		return check
+	}
+	check.Details["repo_root"] = rep.RepoRoot
+	check.Details["scanned_records"] = rep.ScannedRecords
+	check.Details["anchored_records"] = rep.AnchoredRecords
+	check.Details["drifted_count"] = rep.DriftedCount
+
+	if rep.DriftedCount > 0 {
+		check.Status = "warn"
+		check.Summary = fmt.Sprintf("%d drifted anchor(s) across %d anchored record(s) in %s", rep.DriftedCount, rep.AnchoredRecords, rep.RepoRoot)
+		const maxListed = 10
+		for i, item := range rep.Items {
+			if i >= maxListed {
+				check.Issues = append(check.Issues, fmt.Sprintf("... and %d more drifted anchor(s); run `harness2 exp drift`", len(rep.Items)-maxListed))
+				break
+			}
+			check.Issues = append(check.Issues, fmt.Sprintf("%s (%s): %s", item.Ref, item.Kind, item.Target))
+		}
+		return check
+	}
+	check.Summary = fmt.Sprintf("%d anchored record(s), 0 drifted in %s", rep.AnchoredRecords, rep.RepoRoot)
 	return check
 }
 

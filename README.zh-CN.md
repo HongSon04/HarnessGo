@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>递归式 Agent Harness 优化 · 通用 MCP <code>2025-11-25</code> 服务器与 Web 仪表盘 · 原生 Go（零外部依赖）</strong><br>
-  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.0.0</code> 以约 15 MB 纯标准库单二进制集成 Cognitive Retrieval v2 记忆库、内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、实时反思钩子、统一 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
+  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.1.0</code> 以约 15 MB 纯标准库单二进制（0 外部依赖、<code>go 1.24</code>、<code>CGO_ENABLED=0</code>）集成代码锚定 Cognitive Retrieval v2 记忆库、原生 TLS、后台 <code>daemon</code>、内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、实时反思钩子、6 项 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
 </p>
 
 <p align="center">
@@ -37,7 +37,54 @@
 
 ---
 
-## `v2.0.0` 核心升级
+## `v2.1.0` 核心升级
+
+### 向后兼容与一条命令升级旧版经验库（`v0.1.0`–`v2.0.0`）
+
+所有 `v0.1.0`–`v2.0.0` 的旧版 `records.json` **无需迁移即可直接加载**，因为新增字段（`files`、`symbols`、`valid_from`、`valid_to`、`status`、`supersedes`、`superseded_by`）均标记为 `omitempty`。如需补全与增强历史经验库：
+
+```bash
+./harness2 exp upgrade --dry-run    # 预览变更（默认安全干跑，不写磁盘）
+./harness2 exp upgrade --apply      # 无损补全时间戳、代码锚点与关联边
+```
+
+- **`harness2 exp upgrade [--dry-run|--apply] [--consolidate] [--min-similarity F] [--domain D] [--project P]`** — 自动剥离 UTF-8 BOM、回填 `valid_from = created_at`、提取并校验 `files`/`symbols` 锚点、执行 `auto-link`（默认 `min_similarity = 0.14`）、重写整洁的 `EXPERIENCE.md`/`INDEX.md`，并可选运行 `consolidate`。严格幂等，零记录丢失。
+- **在真实 96 条记录 / 29 领域经验库临时副本上的实测结果：** 关联边 `0` → `32`，`96/96` 完成 `valid_from` 与锚点回填，`0` 条丢失，第 2 次运行报告 `0` 处变更。
+
+### 代码锚定召回与漂移检测（Drift）
+
+HarnessGo 坚持纯标准库（`CGO_ENABLED=0`、0 外部依赖），仅维护轻量的**经验/记忆图谱**，而不重复造轮子引入重型 CGO AST 解析：`codebase-memory-mcp` 等 AST 服务负责代码调用图，HarnessGo 负责经验证的工程经验，两者通过 `files` 与 `symbols` 干净联动。
+
+- **`harness2 exp for-files [--files f1,f2] [--symbols s1,s2] [--domain D] [--project P] [--limit N] [--budget-chars N] [--spread-hops -1..2] [--compact] [--include-superseded] [file1 file2...]`** — 按相对文件路径与代码符号精准召回经验（支持 1 跳扩散激活）。`harness2 hooks run` 亦在 `PreToolUse`（`Edit`/`Write`/`Read`）中自动触发文件锚定召回。
+- **`harness2 exp drift [--repo DIR] [--domain D] [--project P]`** — 符号链接安全检测，定位锚定的 `files` 或 `symbols` 已缺失的活动记录（`missing_file` / `missing_symbol`）。
+- **`harness2 doctor`（现为 6 项检查）：** 在 `binary`、`experience_store`、`ide_configs`、`plugins`、`embeddings` 之外新增只读 `code_drift` 检查（未检测到 `.git` 仓库时自动跳过）。
+
+### 新增 3 个 MCP 工具（总计 27 个内置）
+
+- **`harness2_exp_for_files`**（只读）— `files`、`symbols`、`domain`、`project`、`limit`、`budget_chars`、`spread_hops`、`compact`。
+- **`harness2_exp_auto_link`** — `apply`（默认 `false` 干跑）、`min_similarity`（默认 `0.14`，范围 `0.05..1.0`）、`max_links_per_record`（默认 `4`，范围 `1..20`）、`same_domain_only`、`domain`、`project`。
+- **`harness2_exp_upgrade`** — `apply`（默认 `false` 干跑）、`include_consolidate`、`min_similarity`（`0.05..1.0`）、`domain`、`project`。
+- **`harness2_exp_add`** 现支持可选字符串数组 `files` 与 `symbols`。
+
+### 原生 TLS 与后台守护进程
+
+- **原生 TLS（TLS 1.2+）：** `harness2 mcp --http ADDR --tls-cert FILE --tls-key FILE` 成对校验文件并直接提供 HTTPS，开启后不再输出远程明文 HTTP 警告。
+- **后台守护进程（第 18 个 CLI 子命令）：** `harness2 daemon <start|stop|status> [--http ADDR] [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]`（默认 `--http 127.0.0.1:8787`）。`daemon.json` 与 `daemon.log` 使用 `0o600` 权限，鉴权令牌**仅通过 `HARNESS2_MCP_TOKEN` 环境变量传递**（绝不落盘或出现在子进程参数中）。
+
+### 测试覆盖率与 Bug 修复（`v2.1.0`）
+
+修复了 `DeliverableImages` 丢弃 `rawExtract` 中 `[]string` 及 `launchOpencode` 的 `renderDir` 临时目录泄漏（`jobbench`），以及 `splitFields` 保留领域名空格和 `parseCellArgsChecked` 去重 `--modes`（`cmd/harness2`）。
+
+| 包名 | 之前 | `v2.1.0` |
+|---|---:|---:|
+| `internal/benchmarks/lab` | `40.4%` | **`92.6%`** |
+| `internal/benchmarks/jobbench` | `32.6%` | **`89.4%`** |
+| `internal/exp` | — | **`80.6%`** |
+| `cmd/harness2` | `53.7%` | **`69.7%`** |
+
+---
+
+## `v2.0.0` 基础能力
 
 ### 内嵌 Web 仪表盘与实时 SSE 监听器
 
@@ -53,24 +100,24 @@
 - **9 个 JSON API 路由：** `/api/overview`、`/api/search`、`/api/record`、`/api/graph`、`/api/consolidate`、`/api/consolidate/apply`、`/api/feedback`、`/api/audit`、`/api/plugins`。
 - **实时 SSE 监听器（`mcp_watcher.go`）：** 轮询经验库目录指纹（默认 `1s`），在外部修改经验库时向所有打开的 SSE 会话广播 `notifications/resources/list_changed`。
 
-### 经验库增强工具与 24 个内置 MCP 工具
+### 经验库增强工具
 
 - **`harness2 exp graph [--format json|mermaid|dot] [--domain D] [--project P] [--include-superseded] [--max-nodes N]`**（`1..1000`，默认 `200`）— 将 `link` 与 `supersedes` 关系确定性导出为 JSON、Mermaid 或 Graphviz DOT。
 - **`harness2 exp sync --remote PATH [--direction both|pull|push] [--dry-run|--apply]`** — 幂等 CRDT/并集合并跨库同步（取最新 `UpdatedAt`、最早 `CreatedAt`/`ValidFrom`、各计数最大值并拒绝密钥；默认 `--dry-run`）。
 - **`harness2 exp distill-git [--rev HEAD] [--repo DIR] [--domain D] [--project P] [--save]`** — 安全校验 git rev、自动密钥脱敏，并从单次提交启发式生成 `cue`/`lesson`/`evidence`/`tags` 草稿。
-- **新增 2 个只读 MCP 工具**（总计 **24 个内置工具**）：`harness2_exp_graph`（`json|mermaid|dot`）与 `harness2_exp_distill_git`（含密钥脱敏与 `repo_dir` 范围校验）。
+- **`harness2 exp auto-link [--dry-run|--apply] [--min-similarity F] [--max-links N] [--same-domain-only] [--domain D] [--project P]`** — 提议或写入双向关联边（默认 `min_similarity = 0.14`、`max_links = 4`）。
 
 ### 实时反思钩子（`harness2 hooks <init|run>`）
 
 - 已统一修正全部 3 款 IDE 规则模板（`antigravity`、`claude-code`、`cursor`）中的工具名（`harness2_exp_search` / `harness2_exp_add`），并默认接入 `harness2 hooks run`。
-- **`harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]`** — 从 stdin 读取 JSON（上限 256 KiB，**始终返回退出码 `0`** 以避免阻塞 IDE 工具调用），在失败时自动注入匹配的历史经验（Claude Code 输出 `hookSpecificOutput.additionalContext`；Cursor/Antigravity 输出紧凑 JSON）。
+- **`harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]`** — 从 stdin 读取 JSON（上限 256 KiB，**始终返回退出码 `0`** 以避免阻塞 IDE 工具调用），在 `PreToolUse`（`Edit`/`Write`/`Read`）中自动触发文件锚定召回，并在失败时注入匹配历史经验（Claude Code 输出 `hookSpecificOutput.additionalContext`；Cursor/Antigravity 输出紧凑 JSON）。
 
 ### 升级版安装器与统一 `doctor` 诊断
 
 - **`harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project] [--http URL] [--token-env VARNAME] [--with-hooks]`** — 支持配置 Streamable HTTP 端点（仅限回环 `http://` 或 `https://`）、通过 `Authorization: Bearer ${VARNAME}` 引用环境变量避免明文落盘，并可联动执行 `hooks init`。
-- **`harness2 doctor [--fix] [--json] [--profile NAME]`** — 一键检查二进制元数据、经验库健康度（回收过期 `.store.lock`、剥离 UTF-8 BOM、归并卫生扫描）、全部 **9 款 IDE 配置**、无派生进程的插件诊断与可选 Embedding 端点（不泄露 API Key）。
+- **`harness2 doctor [--fix] [--json] [--profile NAME]`** — 执行 6 项检查：二进制元数据、经验库健康度（回收过期 `.store.lock`、剥离 UTF-8 BOM、归并卫生扫描）、全部 **9 款 IDE 配置**、无派生进程的插件诊断、可选 Embedding 端点（不泄露 API Key）与只读 `code_drift`。
 
-### 核心 Bug 修复与测试覆盖率提升
+### 早期 Bug 修复与覆盖率（`v2.0.0`）
 
 共修复 **19 个真实 Bug**，包括 `selection.distil` 泄露熔断的 JSON 转义绕过、`install/extras.go` `hfAllowed` 路径穿越、`workbuddy` tar slip 与空 `RunIDs` panic、`schedule` `[]string` 错误吞没与锁自旋、`judge` `NaN`/`Inf` 与非原子写入、`context` 未闭合 `[` 以及 `recursion` 无类型 nil ledger。
 
@@ -198,9 +245,15 @@ go test -count=1 ./...
 # 仅监听本地回环地址（推荐本机多客户端共享，并在 /ui/ 提供 Web 仪表盘）
 ./harness2 mcp --http 127.0.0.1:8787
 
-# 远程绑定必须同时指定 --allow-remote 与令牌（请置于 TLS 反向代理之后）
+# 远程绑定必须同时指定 --allow-remote 与令牌（可传入 --tls-cert/--tls-key 或置于 TLS 反向代理之后）
 HARNESS2_MCP_TOKEN="替换为强随机令牌" \
-  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
+  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote \
+  --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+
+# 或作为后台守护进程管理（令牌仅通过 HARNESS2_MCP_TOKEN 环境变量传递）
+./harness2 daemon start --http 127.0.0.1:8787
+./harness2 daemon status --json
+./harness2 daemon stop
 ```
 
 提供 `/ui/`（5 标签页 Web 仪表盘）、`/api/*`（9 个 JSON 路由）、`/mcp`（`POST` / `GET` SSE / `DELETE`）与 `/healthz` 端点，启用 `Host`/`Origin`/`Content-Type` CSRF 校验、SHA-256 恒定时间 Bearer 鉴权、`MCP-Protocol-Version` 校验、`Mcp-Session-Id` 会话生命周期（上限 256，空闲 TTL 30 分钟）、实时 SSE 监听与请求体上限（`/mcp` 4 MiB、`/api/*` 1 MiB）。
@@ -233,7 +286,7 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 
 ---
 
-## 内置 MCP 工具（24 个 + 动态插件代理）
+## 内置 MCP 工具（27 个 + 动态插件代理）
 
 完整支持 MCP `2025-11-25` 原语：工具 `annotations`、`outputSchema` + `structuredContent`、`completion/complete`（自动补全 `domain` 与 `project`）、`logging/setLevel` + `notifications/message`、`notifications/progress`、`notifications/resources/list_changed`（亦由 SSE 监听器推送）、`notifications/tools/list_changed`、`--read-only` 与 `--max-concurrency`。
 
@@ -242,21 +295,22 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 
 | 类别 | 工具 |
 |---|---|
-| **经验记忆库（12）** | `harness2_exp_search`、`harness2_exp_get`、`harness2_exp_add`、`harness2_exp_list`、`harness2_exp_forget`、`harness2_exp_feedback`、`harness2_exp_merge`、`harness2_exp_consolidate`、`harness2_exp_graph`、`harness2_exp_distill_git`、`harness2_exp_capture_failure`、`harness2_exp_stats` |
+| **经验记忆库（15）** | `harness2_exp_search`、`harness2_exp_for_files`、`harness2_exp_get`、`harness2_exp_add`、`harness2_exp_list`、`harness2_exp_forget`、`harness2_exp_feedback`、`harness2_exp_merge`、`harness2_exp_consolidate`、`harness2_exp_auto_link`、`harness2_exp_upgrade`、`harness2_exp_graph`、`harness2_exp_distill_git`、`harness2_exp_capture_failure`、`harness2_exp_stats` |
 | **Harness 审计（1）** | `harness2_audit_harness`（`json` 或 `sarif` 2.1.0） |
 | **插件宿主（4 + 动态）** | `harness2_plugin_list`、`harness2_plugin_call`、`harness2_plugin_doctor`、`harness2_plugin_reload`，以及动态 `plugin__<name>__<tool>` |
 | **基准测试与演示（7）** | `harness2_demo`、`harness2_tasks`、`harness2_version`、`harness2_check`、`harness2_run`、`harness2_judge`、`harness2_report` |
 
 ---
 
-## 17 个 CLI 子命令（单二进制集成）
+## 18 个 CLI 子命令（单二进制集成）
 
 | 命令 | 说明 |
 |---|---|
-| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` | 启动 stdio 或 Streamable HTTP MCP `2025-11-25` 服务器（同时托管 `/ui/`、`/api/*` 与 SSE 监听器） |
+| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]` | 启动 stdio 或 Streamable HTTP/HTTPS MCP `2025-11-25` 服务器（同时托管 `/ui/`、`/api/*` 与 SSE 监听器） |
+| `harness2 daemon <start\|stop\|status> [--http ADDR] [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]` | 管理后台 HTTP/HTTPS MCP 守护进程（`daemon.json` `0o600`；令牌仅通过 `HARNESS2_MCP_TOKEN` 传递） |
 | `harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user\|project] [--http URL] [--token-env VARNAME] [--with-hooks]` | 自动检测并接入 `harness2 mcp`（stdio 或 HTTP）及可选钩子至 9 款 IDE 与 AI 客户端 |
-| `harness2 doctor [--fix] [--json] [--profile NAME]` | 检查二进制、经验库（过期锁回收、BOM 剥离、卫生扫描）、9 款 IDE 配置、插件与 Embedding |
-| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|graph\|sync\|distill-git\|stats\|export\|import>` | Cognitive Retrieval v2 经验库、图谱导出（`json\|mermaid\|dot`）、CRDT/并集 `sync` 与脱敏 `distill-git` |
+| `harness2 doctor [--fix] [--json] [--profile NAME]` | 6 项检查：二进制、经验库（过期锁回收、BOM 剥离、卫生扫描）、9 款 IDE 配置、插件、Embedding 与只读 `code_drift` |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|graph\|sync\|distill-git\|for-files\|drift\|auto-link\|upgrade\|stats\|export\|import>` | Cognitive Retrieval v2 经验库、代码锚定召回、`drift`、`auto-link`、一键 `upgrade`、图谱导出、`sync` 与 `distill-git` |
 | `harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json\|text\|sarif]` | 多 IDE Harness 审计器（Antigravity、Cursor、Claude Code、Windsurf、Copilot）+ SARIF 2.1.0 |
 | `harness2 hooks <init\|run> ...` | 生成静态反思模板（`init <antigravity\|claude-code\|cursor> [--output DIR] [--dry-run] [--force]`）或运行实时 stdin 钩子处理器（`run [--ide ...] --event NAME [--budget-chars N] [--domain D] [--project P]`） |
 | `harness2 plugin [--profile NAME] <list\|info\|add\|remove\|doctor\|health\|profile\|call [--timeout DUR]>` | 管理受监督的内置与外部 MCP 插件、Profile 与 Bundle |
@@ -286,7 +340,7 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 ## 原始来源、致谢与许可证
 
 - **原始研究与 Python 参考实现：** **Google LLC** — *Harness²: Recursive Agent Harnessing for an Open World* — [arXiv:2610.14224](https://arxiv.org/pdf/2610.14224) · [harness2.github.io](https://harness2.github.io)。
-- **本仓库说明：** 独立的**原生 Go 重写与扩展版**（`go.mod`，零外部依赖），新增了**通用 stdio/HTTP MCP 服务器**、**内嵌 `/ui/` Web 仪表盘与 SSE 监听器**、**Cognitive Retrieval v2 经验库**（图谱导出、同步与 git 提炼）、**实时反思钩子**、**统一 `doctor` 诊断**、**多 IDE SARIF 审计器**与**受监督外部 MCP 微插件宿主**（旧版 Python 包已移除）。
+- **本仓库说明：** 独立的**原生 Go 重写与扩展版**（`go.mod`，零外部依赖），新增了**通用 stdio/HTTPS MCP 服务器与后台守护进程**、**内嵌 `/ui/` Web 仪表盘与 SSE 监听器**、**Cognitive Retrieval v2 经验库**（代码锚定召回、漂移检测、`auto-link`、一键升级、图谱导出、同步与 git 提炼）、**实时反思钩子**、**6 项 `doctor` 诊断**、**多 IDE SARIF 审计器**与**受监督外部 MCP 微插件宿主**（旧版 Python 包已移除）。
 - **第三方声明：** 上游 Runner Overlay、补丁与许可证位于 [`third_party/`](third_party/README.md) 及 [`third_party/licenses/`](third_party/licenses/)（Harvey Labs、JobBench Eval、OpenCode、WorkBuddy-Bench）。
 - **开源许可证：** 采用 **[Apache License, Version 2.0](LICENSE)** 许可协议。
 

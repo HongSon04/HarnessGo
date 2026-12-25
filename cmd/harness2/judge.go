@@ -416,18 +416,11 @@ func parseCellArgsChecked(args []string) (cellOptions, error) {
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("%s requires a value", args[i])
 			}
-			opts.modes = nil
-			for _, part := range strings.Split(args[i+1], ",") {
-				tokStr := strings.TrimSpace(part)
-				tok, err := schedule.ModeToken(tokStr)
-				if err != nil {
-					return opts, fmt.Errorf("invalid mode %q: %w", tokStr, err)
-				}
-				opts.modes = append(opts.modes, tok)
+			modes, err := parseModes(args[i+1])
+			if err != nil {
+				return opts, err
 			}
-			if len(opts.modes) == 0 {
-				return opts, fmt.Errorf("%s must specify at least one mode", args[i])
-			}
+			opts.modes = modes
 			i++
 		case "--bases":
 			opts.bases = true

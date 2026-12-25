@@ -4,7 +4,7 @@
 
 # Harness² MCP 服务器（通用版 — Stdio、Streamable HTTP 与 Web 仪表盘）
 
-`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` 是零依赖原生 Go **MCP `2025-11-25`** 服务器（自动协商 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），同时支持 **stdio**（换行分隔 JSON-RPC 2.0）与 **Streamable HTTP**（`/mcp`、`/healthz`、内嵌 Web 仪表盘 `/ui/`、`/api/*` 及实时 SSE 监听器）。兼容**所有支持 MCP 的 IDE 与 AI 客户端**，不仅限于 Antigravity。
+`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]` 是零依赖原生 Go **MCP `2025-11-25`** 服务器（自动协商 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），同时支持 **stdio**（换行分隔 JSON-RPC 2.0）、**Streamable HTTP/HTTPS**（`/mcp`、`/healthz`、内嵌 Web 仪表盘 `/ui/`、`/api/*` 及实时 SSE 监听器）与后台守护进程（`harness2 daemon`）。兼容**所有支持 MCP 的 IDE 与 AI 客户端**，不仅限于 Antigravity。
 
 ---
 
@@ -19,7 +19,7 @@ harness2 install --with-hooks
 # 或接入共享本机 HTTP 服务器，通过环境变量引用 Bearer 令牌
 harness2 install --http http://127.0.0.1:8787 --token-env HARNESS2_MCP_TOKEN
 
-# 全面诊断二进制、经验库、9 款 IDE 配置、插件与 Embedding
+# 全面诊断 6 项指标：二进制、经验库、9 款 IDE 配置、插件、Embedding 与 code_drift
 harness2 doctor --fix
 ```
 
@@ -99,9 +99,16 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\path\to\harness2\.harness2" -- "C:\
 # 可选只读模式与并发上限
 ./harness2 mcp --http 127.0.0.1:8787 --read-only --max-concurrency 16
 
-# 非回环绑定必须同时指定 --allow-remote 与令牌（环境变量回退：HARNESS2_MCP_TOKEN）
+# 非回环绑定必须同时指定 --allow-remote 与令牌（环境变量回退：HARNESS2_MCP_TOKEN）。
+# 可传入 --tls-cert/--tls-key 启用原生 TLS 1.2+（屏蔽明文告警），或置于 TLS 反向代理之后。
 HARNESS2_MCP_TOKEN="替换为强随机令牌" \
-  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
+  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote \
+  --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+
+# 后台守护进程（daemon.json / daemon.log 权限 0o600；令牌仅经 HARNESS2_MCP_TOKEN 传递）
+./harness2 daemon start --http 127.0.0.1:8787 [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]
+./harness2 daemon status [--json]
+./harness2 daemon stop [--json]
 ```
 
 - **端点：**
@@ -132,26 +139,32 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
   - `MCP-Protocol-Version` 请求头校验。
   - `Mcp-Session-Id` 会话生命周期：上限 **256** 个并发会话，空闲 TTL **30 分钟**。
   - 请求体大小上限：`/mcp` **4 MiB**，`/api/*` **1 MiB**。
-  - **远程绑定保护：** 缺少 `--allow-remote` 或令牌时拒绝绑定非回环地址。内置服务为明文 HTTP，如需跨主机访问**请务必置于 TLS 反向代理之后**（如 Caddy、nginx）。
+  - **远程绑定与原生 TLS 保护：** 缺少 `--allow-remote` 或令牌时拒绝绑定非回环地址。传入 `--tls-cert FILE --tls-key FILE` 即可启用 **TLS 1.2+**（须成对指定且校验为可读常规文件，开启后抑制明文告警），也可置于 TLS 反向代理之后（如 Caddy、nginx）。
+  - **守护进程凭据隔离：** `harness2 daemon` 将元数据写入 `daemon.json`（`0o600`）、日志写入 `daemon.log`（`0o600`），鉴权令牌仅通过 `HARNESS2_MCP_TOKEN` 环境变量传递（绝不写入磁盘或子进程命令行）。
 
 ---
 
-## 24 个内置工具（+ 动态插件代理）
+## 27 个内置工具（+ 动态插件代理）
 
-### Experience Library（认知检索引擎 v2）
+### Experience Library（认知检索引擎 v2 + 代码锚点）
 
 检索融合 **BM25F + 压缩字符三元组 + 保守英文词干还原 + 26 组双向工程同义词簇（`exact=1.0`、`stem=0.70`、`synonym=0.55`）+ A-MEM 激活扩散（1 跳 `0.35`、2 跳 `0.12`，出边 `1.0x` / 入边 `0.7x`，封顶 `< 0.85 * seedScore`）+ ACT-R 衰减**，并支持越南语 `Đ/đ` 折叠与 CJK 单字/双字分词。配置 `HARNESS2_EMBED_URL`（可选 `HARNESS2_EMBED_MODEL`、`HARNESS2_EMBED_API_KEY`、`HARNESS2_EMBED_ALLOW_PRIVATE=1`）后启用零依赖 3-Way RRF 稠密向量融合：内置防 SSRF `net/http` 客户端、`int8` 量化 `.vectors.json` 缓存（`0o600`），离线时静默回退至 2-Way RRF。
+
+所有 `v0.1.0`–`v2.0.0` 旧版 `records.json` 无需迁移即可直接加载（`files`、`symbols`、`valid_from`、`valid_to`、`status`、`supersedes`、`superseded_by` 均为 `omitempty`）。HarnessGo 坚持纯标准库（`CGO_ENABLED=0`），维持轻量**经验/记忆图谱**而不重复引入重型 CGO AST 解析——可通过 `files`/`symbols` 与 `codebase-memory-mcp` 等 AST 服务无缝衔接。
 
 | 工具 | 必填参数 | 可选参数 | 返回 |
 |---|---|---|---|
 | `harness2_exp_search` | — | `query`、`domain`、`project`、`tag`、`min_confidence`、`limit`（`1..50`，默认 `10`）、`compact`、`include_score_details`、`budget_chars`、`max_tokens`、`include_superseded`、`as_of`（RFC3339）、`spread_hops`（`-1..2`） | `{store_root, compact, results}` |
-| `harness2_exp_get` | `id` | `domain` | 完整记录，含 `evidence`、`edits`、`links`、双时态字段与召回统计 |
-| `harness2_exp_add` | `domain`、`cue`、`lesson`、`evidence` | `project`、`task`、`confidence`、`tags`、`links`、`supersedes`、`auto_link`、`edits`、`id` | 扁平记录 + `upserted` + `similar_hints` + `conflicts`（密钥拦截） |
+| `harness2_exp_for_files` | — | `files`（string[]）、`symbols`（string[]）、`domain`、`project`、`limit`（`1..50`，默认 `10`）、`budget_chars`（`1..200000`）、`spread_hops`（`-1..2`）、`compact` | 只读：`{store_root, compact, results}`，按相对路径与符号召回 |
+| `harness2_exp_get` | `id` | `domain` | 完整记录，含 `evidence`、`edits`、`links`、`files`、`symbols`、双时态字段与召回统计 |
+| `harness2_exp_add` | `domain`、`cue`、`lesson`、`evidence` | `project`、`task`、`confidence`、`tags`、`links`、`files`（string[]）、`symbols`（string[]）、`supersedes`、`auto_link`、`edits`、`id` | 扁平记录 + `upserted` + `similar_hints` + `conflicts`（密钥拦截） |
 | `harness2_exp_list` | — | `domain`、`project` | 领域摘要或单个领域的全部记录 |
 | `harness2_exp_forget` | `domain`、`id` | — | `{removed, domain, id}` |
 | `harness2_exp_feedback` | `id`、`outcome`（`helpful\|stale\|recalled`） | `domain`、`note` | 更新 ACT-R 计数后的记录（连续 `stale` 自动降级） |
 | `harness2_exp_merge` | `from_domain`、`to_domain` | — | `{from, to, moved, merged, skipped}` |
 | `harness2_exp_consolidate` | — | `apply`（默认 `false` = 干跑）、`project`、`domain`、`min_similarity`（`0.1..1.0`）、`max_lesson_runes`（`100..8192`）、`stale_threshold`（`1..100`） | 近似重复簇（SimHash + Jaccard）、碎片化项目、过长经验、陈旧候选及归并/归档统计（绝不硬删除） |
+| `harness2_exp_auto_link` | — | `apply`（默认 `false` = 干跑；`false` 时支持 `--read-only`）、`min_similarity`（默认 `0.14`，范围 `0.05..1.0`）、`max_links_per_record`（默认 `4`，范围 `1..20`）、`same_domain_only`、`domain`、`project` | `{dry_run, scanned_records, records_updated, edges_added, proposed_edges}` |
+| `harness2_exp_upgrade` | — | `apply`（默认 `false` = 干跑；`false` 时支持 `--read-only`）、`include_consolidate`、`min_similarity`（`0.05..1.0`）、`domain`、`project` | 无损升级旧库报告（`valid_from_backfilled`、`anchors_backfilled`、`links_added`、`boms_stripped`、`domains_rewritten`） |
 | `harness2_exp_graph` | — | `format`（`json\|mermaid\|dot`，默认 `json`）、`domain`、`project`、`include_superseded`、`max_nodes`（`1..1000`，默认 `200`） | 只读导出：`json` 返回 `GraphData`（`nodes`、`edges`、`domains`、`total_records`）；`mermaid`/`dot` 返回 `{format, nodes, edges, diagram}` |
 | `harness2_exp_distill_git` | — | `rev`（默认 `HEAD`）、`repo_dir`（按允许根目录校验）、`domain`、`project` | 只读脱敏提炼：`GitDistillDraft`（含 `suggested_*`、`record` 与 `secrets_scrubbed`） |
 | `harness2_exp_capture_failure` | `error_output` | `command`、`domain`、`project`、`budget_chars`（`256..200000`，默认 `4000`） | 只读脱敏分析（抹除凭据/临时路径/行号）→ `{extracted_query, matched_lessons, is_repeat_failure, suggested_cue, distill_hint}` |
@@ -187,8 +200,8 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
 - **自动补全（`completion/complete`）：** 为 Prompt 与 `harness2://experience/{domain}` 提供 `domain` 和 `project` 前缀补全（最多返回 100 项，带 `hasMore`）。
 - **日志（`logging/setLevel`）：** 支持 RFC 5424 级别（`debug` 至 `emergency`），通过 `notifications/message` 推送。
 - **通知机制：** `notifications/progress`、`notifications/resources/list_changed`（含实时 SSE 监听器推送）、`notifications/tools/list_changed` 与 `notifications/cancelled`。
-- **结构化输出与标注：** 全部 24 个内置工具提供 `annotations`；`2025-06-18`+ 同时返回 `outputSchema` 与 `structuredContent`。
-- **运行参数：** `--read-only`（禁用写操作工具、写 API 并跳过向量缓存写入）、`--max-concurrency N`（`1..128`，默认 `16`）。
+- **结构化输出与标注：** 全部 27 个内置工具提供 `annotations`；`2025-06-18`+ 同时返回 `outputSchema` 与 `structuredContent`。
+- **运行参数：** `--read-only`（禁用写操作工具、`consolidate`/`auto_link`/`upgrade` 的 `apply=true`、写 API 并跳过向量缓存写入）、`--max-concurrency N`（`1..128`，默认 `16`）、`--tls-cert FILE --tls-key FILE`（TLS 1.2+）。
 
 ---
 

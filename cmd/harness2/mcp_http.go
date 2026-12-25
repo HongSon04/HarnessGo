@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +56,22 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func validateRegularReadableFile(flagName, path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%s %q: %w", flagName, path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s %q is not a regular file", flagName, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("%s %q is not readable: %w", flagName, path, err)
+	}
+	_ = f.Close()
+	return nil
+}
+
 func validateMCPHTTPConfig(cfg mcpConfig) error {
 	if strings.TrimSpace(cfg.httpAddr) == "" {
 		return fmt.Errorf("--http requires a host:port address")
@@ -71,6 +89,19 @@ func validateMCPHTTPConfig(cfg mcpConfig) error {
 		}
 		if strings.TrimSpace(cfg.authToken) == "" {
 			return fmt.Errorf("refusing to bind non-loopback address %q without --auth-token or HARNESS2_MCP_TOKEN", cfg.httpAddr)
+		}
+	}
+	certPath := strings.TrimSpace(cfg.tlsCert)
+	keyPath := strings.TrimSpace(cfg.tlsKey)
+	if (certPath != "") != (keyPath != "") {
+		return fmt.Errorf("--tls-cert and --tls-key must both be specified together")
+	}
+	if certPath != "" {
+		if err := validateRegularReadableFile("--tls-cert", certPath); err != nil {
+			return err
+		}
+		if err := validateRegularReadableFile("--tls-key", keyPath); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -936,8 +967,9 @@ func serveMCPHTTP(ctx context.Context, reg *plugin.Registry, cfg mcpConfig, errO
 		fmt.Fprintf(errOut, "error: %v\n", err)
 		return 1
 	}
-	if host, _, err := net.SplitHostPort(cfg.httpAddr); err == nil && cfg.allowRemote && !isLoopbackHost(host) {
-		fmt.Fprintf(errOut, "warning: serving MCP over cleartext HTTP on non-loopback address %s; place it behind a TLS reverse proxy (Caddy, nginx, or WireGuard)\n", cfg.httpAddr)
+	useTLS := strings.TrimSpace(cfg.tlsCert) != "" && strings.TrimSpace(cfg.tlsKey) != ""
+	if host, _, err := net.SplitHostPort(cfg.httpAddr); err == nil && cfg.allowRemote && !isLoopbackHost(host) && !useTLS {
+		fmt.Fprintf(errOut, "warning: serving MCP over cleartext HTTP on non-loopback address %s; place it behind a TLS reverse proxy (Caddy, nginx, or WireGuard) or pass --tls-cert/--tls-key\n", cfg.httpAddr)
 	}
 	handler := newMCPHTTPHandler(reg, cfg, errOut)
 	janitorCtx, stopJanitor := context.WithCancel(ctx)
@@ -968,12 +1000,25 @@ func serveMCPHTTP(ctx context.Context, reg *plugin.Registry, cfg mcpConfig, errO
 		ReadTimeout:       httpReadTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
+	scheme := "http"
+	if useTLS {
+		scheme = "https"
+		srv.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(errOut, "harness2 MCP Streamable HTTP listening on http://%s/mcp (dashboard: http://%s/ui/)\n", ln.Addr().String(), ln.Addr().String())
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		fmt.Fprintf(errOut, "harness2 MCP Streamable HTTP listening on %s://%s/mcp (dashboard: %s://%s/ui/)\n", scheme, ln.Addr().String(), scheme, ln.Addr().String())
+		var serveErr error
+		if useTLS {
+			serveErr = srv.ServeTLS(ln, cfg.tlsCert, cfg.tlsKey)
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
 		close(errCh)
 	}()

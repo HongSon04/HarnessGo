@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong>Recursive Agent Harnessing · Universal MCP <code>2025-11-25</code> Server &amp; Web Dashboard · Native Go (Zero External Dependencies)</strong><br>
-  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping <code>v2.0.0</code> as a single ~15 MB pure-stdlib binary with Cognitive Retrieval v2 memory, an embedded <code>/ui/</code> workbench, real-time SSE watcher, live reflexion hooks, unified <code>doctor</code>, multi-IDE SARIF auditor, and a supervised MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
+  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping <code>v2.1.0</code> as a single ~15 MB pure-stdlib binary (0 external Go dependencies, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) with code-anchored Cognitive Retrieval v2 memory, native TLS, a background <code>daemon</code>, an embedded <code>/ui/</code> workbench, real-time SSE watcher, live reflexion hooks, 6-check <code>doctor</code>, multi-IDE SARIF auditor, and a supervised MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
 </p>
 
 <p align="center">
@@ -37,7 +37,54 @@ A **harness** is everything around an AI model that makes it an effective agent:
 
 ---
 
-## What's New in `v2.0.0`
+## What's New in `v2.1.0`
+
+### Backward Compatibility & One-Command Legacy Store Upgrade (`v0.1.0`–`v2.0.0`)
+
+All older `records.json` files from `v0.1.0`–`v2.0.0` **load seamlessly with zero migration** because new fields (`files`, `symbols`, `valid_from`, `valid_to`, `status`, `supersedes`, `superseded_by`) are `omitempty`. When you want to enrich an existing store:
+
+```bash
+./harness2 exp upgrade --dry-run    # preview changes (safe default; no writes)
+./harness2 exp upgrade --apply      # non-destructively backfill, anchor & link
+```
+
+- **`harness2 exp upgrade [--dry-run|--apply] [--consolidate] [--min-similarity F] [--domain D] [--project P]`** — strips UTF-8 BOMs, backfills `valid_from = created_at`, extracts and validates `files`/`symbols` anchors, runs `auto-link` (`default min_similarity = 0.14`), rewrites clean `EXPERIENCE.md`/`INDEX.md`, and optionally runs `consolidate`. Strictly idempotent with zero record loss.
+- **Verified on a temp copy of a real 96-record / 29-domain store:** `0` → `32` real cross-linked edges, `96/96` `valid_from` & anchors backfilled, `0` records lost, and the 2nd run reports `0` changes.
+
+### Code-Anchored Recall & Drift Detector
+
+HarnessGo stays pure stdlib (`CGO_ENABLED=0`, 0 external deps) with a lightweight **Experience/Memory Graph** instead of duplicating heavy CGO AST parsing: AST servers like `codebase-memory-mcp` handle call graphs and code navigation, while HarnessGo tracks verified engineering lessons—linking both cleanly via `files` and `symbols`.
+
+- **`harness2 exp for-files [--files f1,f2] [--symbols s1,s2] [--domain D] [--project P] [--limit N] [--budget-chars N] [--spread-hops -1..2] [--compact] [--include-superseded] [file1 file2...]`** — recalls lessons anchored to relative source files and symbols (with 1-hop spreading activation). `harness2 hooks run` also runs file-anchored recall on `PreToolUse` (`Edit`/`Write`/`Read`).
+- **`harness2 exp drift [--repo DIR] [--domain D] [--project P]`** — symlink-safe detector reporting active records whose anchored `files` or `symbols` are missing (`missing_file` / `missing_symbol`).
+- **`harness2 doctor` (now 6 checks):** adds a read-only `code_drift` check (skipped when no `.git` repository is detected) alongside `binary`, `experience_store`, `ide_configs`, `plugins`, and `embeddings`.
+
+### 3 New MCP Tools (Total: 27 Built-in)
+
+- **`harness2_exp_for_files`** (read-only) — `files`, `symbols`, `domain`, `project`, `limit`, `budget_chars`, `spread_hops`, `compact`.
+- **`harness2_exp_auto_link`** — `apply` (default `false` = dry-run), `min_similarity` (default `0.14`, range `0.05..1.0`), `max_links_per_record` (default `4`, range `1..20`), `same_domain_only`, `domain`, `project`.
+- **`harness2_exp_upgrade`** — `apply` (default `false` = dry-run), `include_consolidate`, `min_similarity` (`0.05..1.0`), `domain`, `project`.
+- **`harness2_exp_add`** now accepts optional `files` and `symbols` string arrays.
+
+### Native TLS & Background Daemon
+
+- **Native TLS (TLS 1.2+):** `harness2 mcp --http ADDR --tls-cert FILE --tls-key FILE` validates both files together, serves HTTPS directly, and suppresses the cleartext remote-bind warning when enabled.
+- **Background Daemon (18th CLI subcommand):** `harness2 daemon <start|stop|status> [--http ADDR] [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]` (default `--http 127.0.0.1:8787`). Writes `daemon.json` and `daemon.log` with `0o600` permissions; passes the auth token strictly via `HARNESS2_MCP_TOKEN` env var (never persisted to disk or child argv).
+
+### Test Coverage & Bug Fixes (`v2.1.0`)
+
+Fixed `DeliverableImages` dropping `[]string` from `rawExtract` and the `renderDir` temp leak in `launchOpencode` (`jobbench`), `splitFields` preserving spaces in domain names, and `parseCellArgsChecked` deduplicating `--modes` (`cmd/harness2`).
+
+| Package | Before | `v2.1.0` |
+|---|---:|---:|
+| `internal/benchmarks/lab` | `40.4%` | **`92.6%`** |
+| `internal/benchmarks/jobbench` | `32.6%` | **`89.4%`** |
+| `internal/exp` | — | **`80.6%`** |
+| `cmd/harness2` | `53.7%` | **`69.7%`** |
+
+---
+
+## Foundation from `v2.0.0`
 
 ### Embedded Web Dashboard & Real-Time SSE Watcher
 
@@ -53,24 +100,24 @@ Served directly by `harness2 mcp --http 127.0.0.1:8787` with **zero CDN assets**
 - **9 JSON API Routes:** `/api/overview`, `/api/search`, `/api/record`, `/api/graph`, `/api/consolidate`, `/api/consolidate/apply`, `/api/feedback`, `/api/audit`, `/api/plugins`.
 - **Real-Time SSE Watcher (`mcp_watcher.go`):** polls the experience store fingerprint (default `1s`) and broadcasts `notifications/resources/list_changed` to open SSE sessions when external edits occur.
 
-### Experience Power Tools & 24 Built-in MCP Tools
+### Experience Power Tools
 
 - **`harness2 exp graph [--format json|mermaid|dot] [--domain D] [--project P] [--include-superseded] [--max-nodes N]`** (`1..1000`, default `200`) — deterministic export of `link` and `supersedes` relationships as JSON, Mermaid flowchart, or Graphviz DOT.
 - **`harness2 exp sync --remote PATH [--direction both|pull|push] [--dry-run|--apply]`** — idempotent CRDT/union merge across store directories (newest `UpdatedAt`, earliest `CreatedAt`/`ValidFrom`, max counters, secret rejection; defaults to `--dry-run`).
 - **`harness2 exp distill-git [--rev HEAD] [--repo DIR] [--domain D] [--project P] [--save]`** — safe rev validation, secret scrubbing, and heuristic `cue`/`lesson`/`evidence`/`tags` drafting from a single git commit.
-- **2 New Read-Only MCP Tools** (total **24 built-in tools**): `harness2_exp_graph` (`json|mermaid|dot`) and `harness2_exp_distill_git` (secret scrubbing + `repo_dir` scoping).
+- **`harness2 exp auto-link [--dry-run|--apply] [--min-similarity F] [--max-links N] [--same-domain-only] [--domain D] [--project P]`** — proposes or adds bidirectional related links (`default min_similarity = 0.14`, `max_links = 4`).
 
 ### Live Active Reflexion Hooks (`harness2 hooks <init|run>`)
 
 - Fixed tool names (`harness2_exp_search` / `harness2_exp_add`) across all 3 IDE templates (`antigravity`, `claude-code`, `cursor`), wired to `harness2 hooks run`.
-- **`harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]`** — reads stdin JSON (256 KiB cap, **always exits `0`** so tool execution is never blocked) and injects matching verified lessons on failures (`hookSpecificOutput.additionalContext` for Claude Code; compact JSON for Cursor and Antigravity).
+- **`harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]`** — reads stdin JSON (256 KiB cap, **always exits `0`** so tool execution is never blocked), injects file-anchored lessons on `PreToolUse` (`Edit`/`Write`/`Read`), and injects matching verified lessons on failures (`hookSpecificOutput.additionalContext` for Claude Code; compact JSON for Cursor and Antigravity).
 
 ### Upgraded Installer & Unified Doctor
 
 - **`harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project] [--http URL] [--token-env VARNAME] [--with-hooks]`** — supports Streamable HTTP entries (loopback `http://` or `https://`), emits `Authorization: Bearer ${VARNAME}` headers without hardcoding tokens, and optionally invokes `hooks init`.
-- **`harness2 doctor [--fix] [--json] [--profile NAME]`** — checks binary metadata, experience store health (stale `.store.lock` reclaim, UTF-8 BOM strip, consolidation hygiene), all **9 IDE configs**, non-spawning plugin doctor, and optional embedding endpoint without leaking API keys.
+- **`harness2 doctor [--fix] [--json] [--profile NAME]`** — runs 6 checks: binary metadata, experience store health (stale `.store.lock` reclaim, UTF-8 BOM strip, consolidation hygiene), all **9 IDE configs**, non-spawning plugin doctor, optional embedding endpoint (without leaking API keys), and read-only `code_drift`.
 
-### Core Bug Fixes & Test Coverage Boost
+### Earlier Bug Fixes & Coverage (`v2.0.0`)
 
 Fixed **19 real bugs**, including the `selection.distil` leak-tripwire JSON-escaping bypass, `install/extras.go` `hfAllowed` path traversal, `workbuddy` tar slip & empty `RunIDs` panic, `schedule` `[]string` error drop & lock spin, `judge` `NaN`/`Inf` & atomic write, `context` unclosed `[`, and `recursion` untyped-nil ledger.
 
@@ -198,9 +245,15 @@ Auto-detect and wire `harness2 mcp` into **9 supported IDEs & AI clients** (**An
 # Loopback only (recommended for local multi-client sharing + Web Dashboard at /ui/)
 ./harness2 mcp --http 127.0.0.1:8787
 
-# Remote bind requires --allow-remote AND a token (place behind a TLS reverse proxy)
+# Remote bind requires --allow-remote AND a token (pass --tls-cert/--tls-key or place behind a TLS proxy)
 HARNESS2_MCP_TOKEN="replace-with-strong-token" \
-  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
+  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote \
+  --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+
+# Or manage it as a background daemon (token passed strictly via HARNESS2_MCP_TOKEN env var)
+./harness2 daemon start --http 127.0.0.1:8787
+./harness2 daemon status --json
+./harness2 daemon stop
 ```
 
 Exposes `/ui/` (5-tab Web Dashboard), `/api/*` (9 JSON routes), `/mcp` (`POST` / `GET` SSE / `DELETE`), and `/healthz` with CSRF (`Host`/`Origin`/`Content-Type`), constant-time Bearer auth, `MCP-Protocol-Version` checks, `Mcp-Session-Id` lifecycle (256 sessions, 30m idle TTL), real-time SSE store watcher, and body caps (4 MiB `/mcp`, 1 MiB `/api/*`).
@@ -233,7 +286,7 @@ Full setup snippets for **Antigravity (`agy`), Cursor, Windsurf, VS Code (Copilo
 
 ---
 
-## Built-in MCP Tools (24 + Dynamic Plugins)
+## Built-in MCP Tools (27 + Dynamic Plugins)
 
 Full MCP `2025-11-25` primitives: tool `annotations`, `outputSchema` + `structuredContent`, `completion/complete` (for prompt/resource `domain` & `project`), `logging/setLevel` + `notifications/message`, `notifications/progress`, `notifications/resources/list_changed` (also pushed by the SSE watcher), `notifications/tools/list_changed`, `--read-only`, and `--max-concurrency`.
 
@@ -242,21 +295,22 @@ Full MCP `2025-11-25` primitives: tool `annotations`, `outputSchema` + `structur
 
 | Category | Tools |
 |---|---|
-| **Experience Memory (12)** | `harness2_exp_search`, `harness2_exp_get`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget`, `harness2_exp_feedback`, `harness2_exp_merge`, `harness2_exp_consolidate`, `harness2_exp_graph`, `harness2_exp_distill_git`, `harness2_exp_capture_failure`, `harness2_exp_stats` |
+| **Experience Memory (15)** | `harness2_exp_search`, `harness2_exp_for_files`, `harness2_exp_get`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget`, `harness2_exp_feedback`, `harness2_exp_merge`, `harness2_exp_consolidate`, `harness2_exp_auto_link`, `harness2_exp_upgrade`, `harness2_exp_graph`, `harness2_exp_distill_git`, `harness2_exp_capture_failure`, `harness2_exp_stats` |
 | **Harness Auditor (1)** | `harness2_audit_harness` (`json` or `sarif` 2.1.0) |
 | **Plugin Host (4 + dynamic)** | `harness2_plugin_list`, `harness2_plugin_call`, `harness2_plugin_doctor`, `harness2_plugin_reload`, plus dynamic `plugin__<name>__<tool>` |
 | **Benchmarks & Demo (7)** | `harness2_demo`, `harness2_tasks`, `harness2_version`, `harness2_check`, `harness2_run`, `harness2_judge`, `harness2_report` |
 
 ---
 
-## CLI Commands (17 Subcommands in One Binary)
+## CLI Commands (18 Subcommands in One Binary)
 
 | Command | Description |
 |---|---|
-| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` | Start stdio or Streamable HTTP MCP `2025-11-25` server (also serves `/ui/`, `/api/*`, and SSE watcher) |
+| `harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]` | Start stdio or Streamable HTTP/HTTPS MCP `2025-11-25` server (also serves `/ui/`, `/api/*`, and SSE watcher) |
+| `harness2 daemon <start\|stop\|status> [--http ADDR] [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]` | Manage background Streamable HTTP/HTTPS MCP daemon (`daemon.json` `0o600`; token via `HARNESS2_MCP_TOKEN` only) |
 | `harness2 install [target] [--list] [--dry-run] [--uninstall] [--profile NAME] [--scope user\|project] [--http URL] [--token-env VARNAME] [--with-hooks]` | Auto-detect and wire `harness2 mcp` (stdio or HTTP) & optional hooks into 9 IDEs & AI clients |
-| `harness2 doctor [--fix] [--json] [--profile NAME]` | Check binary, experience store (+ lock reclaim, BOM strip, hygiene), 9 IDE configs, plugins & embeddings |
-| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|graph\|sync\|distill-git\|stats\|export\|import>` | Cognitive Retrieval v2 library, graph export (`json\|mermaid\|dot`), CRDT/union `sync`, and secret-scrubbed `distill-git` |
+| `harness2 doctor [--fix] [--json] [--profile NAME]` | 6 checks: binary, experience store (+ lock reclaim, BOM strip, hygiene), 9 IDE configs, plugins, embeddings & read-only `code_drift` |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|consolidate\|graph\|sync\|distill-git\|for-files\|drift\|auto-link\|upgrade\|stats\|export\|import>` | Cognitive Retrieval v2 library, code-anchored recall, drift detection, `auto-link`, 1-command `upgrade`, graph export, `sync` & `distill-git` |
 | `harness2 audit [path] [--ide LIST] [--strict] [--fix] [--format json\|text\|sarif]` | Multi-IDE harness auditor (Antigravity, Cursor, Claude Code, Windsurf, Copilot) + SARIF 2.1.0 |
 | `harness2 hooks <init\|run> ...` | Generate static reflexion templates (`init <antigravity\|claude-code\|cursor> [--output DIR] [--dry-run] [--force]`) or run live stdin hook handler (`run [--ide ...] --event NAME [--budget-chars N] [--domain D] [--project P]`) |
 | `harness2 plugin [--profile NAME] <list\|info\|add\|remove\|doctor\|health\|profile\|call [--timeout DUR]>` | Manage supervised builtin & external MCP stdio plugins, profiles, and bundles |
@@ -277,11 +331,11 @@ Full MCP `2025-11-25` primitives: tool `annotations`, `outputSchema` + `structur
 
 ```text
 cmd/
-  harness2/            CLI, stdio/HTTP MCP server, /ui/ dashboard (ui/*), SSE watcher, doctor, hooks init/run, installer, exp & audit
+  harness2/            CLI, stdio/HTTPS MCP server, daemon, /ui/ dashboard (ui/*), SSE watcher, 6-check doctor, hooks init/run, installer, exp & audit
   harness2-jb-runner/  Native Go JobBench OpenCode launcher
   harness2-gif/        Pure Go typing GIF generator
 internal/
-  exp/                 Cognitive Retrieval v2, graph export (json/mermaid/dot), CRDT sync, git commit distiller, consolidate & vectors
+  exp/                 Cognitive Retrieval v2, code anchors & drift, auto-link & legacy upgrade, graph export (json/mermaid/dot), CRDT sync, git distiller & vectors
   tree/                Multi-IDE harness auditor, token budgets, conflict checks & SARIF 2.1.0 formatter
   plugin/              Registry, lazy MCP client, crash supervisor, TTL cache, typed hooks, profiles/bundles
   recursion/           Parallel & sequential Propose–Probe–Compose engine
@@ -312,7 +366,7 @@ third_party/           Upstream overlays, patches & license files
 ## Upstream Source, Attribution & License
 
 - **Original research & Python reference:** **Harness²: Recursive Agent Harnessing for an Open World** by **Google LLC** — [arXiv:2610.14224](https://arxiv.org/pdf/2610.14224) · [harness2.github.io](https://harness2.github.io).
-- **This repository:** A standalone **native Go port** (`go.mod`, zero external deps) extended with a **universal stdio/HTTP MCP server**, **embedded `/ui/` Web Dashboard & SSE watcher**, **Cognitive Retrieval v2 Experience Library** (graph export, sync, git distillation), **live reflexion hooks**, **unified `doctor`**, **multi-IDE SARIF Harness Auditor**, and **supervised external MCP micro-plugin host** (the legacy Python package has been removed).
+- **This repository:** A standalone **native Go port** (`go.mod`, zero external deps) extended with a **universal stdio/HTTPS MCP server & background daemon**, **embedded `/ui/` Web Dashboard & SSE watcher**, **Cognitive Retrieval v2 Experience Library** (code-anchored recall, drift detection, auto-link, 1-command legacy upgrade, graph export, sync, git distillation), **live reflexion hooks**, **6-check `doctor`**, **multi-IDE SARIF Harness Auditor**, and **supervised external MCP micro-plugin host** (the legacy Python package has been removed).
 - **Third-party notices:** Upstream runner overlays, patches, and licenses live under [`third_party/`](third_party/README.md) and [`third_party/licenses/`](third_party/licenses/) (Harvey Labs, JobBench Eval, OpenCode, WorkBuddy-Bench).
 - **License:** Licensed under the **[Apache License, Version 2.0](LICENSE)**.
 

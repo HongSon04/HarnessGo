@@ -79,7 +79,7 @@ A complete working example is in `examples/plugins/wordcount/main.go`.
 Save `plugin.json`, `bundle.json`, and profile JSON files as **BOM-free UTF-8**
 (a leading `\uFEFF` breaks strict JSON parsers).
 
-## Resilient Supervisor (`v1.0.0` / `v2.0.0`)
+## Resilient Supervisor (`v1.0.0+`)
 
 External plugins are supervised in `internal/plugin/supervisor.go`:
 
@@ -110,8 +110,11 @@ harness2 plugin [--profile NAME] doctor
 harness2 plugin [--profile NAME] health
 harness2 plugin profile [name]
 harness2 plugin [--profile NAME] call [--timeout DUR] <plugin> <tool> [json-args]
+harness2 daemon <start|stop|status> [--http ADDR] [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]
+harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]
 harness2 doctor [--fix] [--json] [--profile NAME]
 harness2 install [target] [--http URL] [--token-env VARNAME] [--with-hooks] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project]
+harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|graph|sync|distill-git|for-files|drift|auto-link|upgrade|stats|export|import>
 harness2 hooks init <antigravity|claude-code|cursor> [--output DIR] [--dry-run] [--force]
 harness2 hooks run [--ide antigravity|claude-code|cursor|generic] --event NAME [--budget-chars N] [--domain D] [--project P]
 harness2 audit [path] [--ide auto|all|antigravity|cursor|claude-code|windsurf|copilot] [--strict] [--fix] [--format json|text|sarif]
@@ -119,28 +122,36 @@ harness2 audit [path] [--ide auto|all|antigravity|cursor|claude-code|windsurf|co
 
 Built-in plugins registered by the CLI: `harness2-demo` (local recursion demo),
 `harness2-hooks` (lifecycle hook bus), and `harness2-exp` (Cognitive Retrieval
-v2 Experience Library with graph export, sync, git commit distillation, and
+v2 Experience Library with code-anchored recall, drift detection, `auto-link`,
+1-command legacy `upgrade`, graph export, sync, git commit distillation, and
 multi-IDE harness auditor).
 
-`harness2 plugin list`, `doctor`, `health`, and `harness2 doctor` are
-**non-spawning**: they inspect manifests and supervision state without launching
-external MCP subprocesses.
+`harness2 plugin list`, `doctor`, `health`, and `harness2 doctor` (6 checks:
+`binary`, `experience_store`, `ide_configs`, `plugins`, `embeddings`, and
+read-only `code_drift`) are **non-spawning**: they inspect manifests and
+supervision state without launching external MCP subprocesses.
 
 ## Antigravity Plugin, Live Reflexion Hooks & Multi-IDE Audit
 
 `~/.gemini/config/plugins/harness2/` packages harness2 as a native Antigravity
-plugin backed by `harness2.exe mcp` (24 built-in tools), with plain-markdown
-rules and slash skills.
+plugin backed by `harness2.exe mcp` (27 built-in tools, optional native TLS 1.2+
+via `--tls-cert`/`--tls-key`, and background `harness2 daemon`), with
+plain-markdown rules and slash skills.
 
 - **Static templates (`hooks init`):** generates BOM-free, injection-safe hook
   configs and rule templates referencing `harness2_exp_search` and
   `harness2_exp_add` for Antigravity, Claude Code, and Cursor (or pass
   `--with-hooks` to `harness2 install`).
 - **Live hook handler (`hooks run`):** reads stdin JSON (capped at 256 KiB,
-  **always exits `0`** so IDE tool execution is never blocked), scrubs failure
+  **always exits `0`** so IDE tool execution is never blocked), runs
+  file-anchored recall on `PreToolUse` (`Edit`/`Write`/`Read`), scrubs failure
   output, and injects matching verified lessons (`hookSpecificOutput.additionalContext`
   for Claude Code; compact JSON for Cursor and Antigravity). `Stop` events emit
   a brief distill reminder.
+- **Complement to AST MCP servers:** HarnessGo keeps a pure-stdlib, zero-CGO
+  **Experience/Memory Graph** rather than duplicating heavy AST call-graph
+  parsing; pair it with tools like `codebase-memory-mcp` by anchoring verified
+  lessons via `files` and `symbols`.
 
 Validate any plugin or workspace harness with:
 

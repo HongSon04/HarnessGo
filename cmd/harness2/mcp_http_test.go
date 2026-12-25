@@ -4,14 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,7 +98,7 @@ func TestMCPHTTPSessionLifecycle(t *testing.T) {
 
 	hdrs := map[string]string{httpHeaderSession: sid}
 
-	// tools/list returns 24 built-in tools.
+	// tools/list returns 27 built-in tools.
 	listResp := doMCPHTTP(t, http.MethodPost, ts.URL+"/mcp",
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
 		hdrs,
@@ -97,8 +108,8 @@ func TestMCPHTTPSessionLifecycle(t *testing.T) {
 	}
 	listRPC := readJSONBody(t, listResp)
 	rawTools, _ := listRPC.Result["tools"].([]any)
-	if len(rawTools) != 24 {
-		t.Fatalf("expected 24 tools, got %d", len(rawTools))
+	if len(rawTools) != 27 {
+		t.Fatalf("expected 27 tools, got %d", len(rawTools))
 	}
 
 	// tools/call harness2_version.
@@ -780,5 +791,271 @@ func TestMCPHTTPExperienceWatcherBroadcastsSSE(t *testing.T) {
 	cancelSSE()
 	_ = sseResp.Body.Close()
 	for range eventCh {
+	}
+}
+
+func generateTestLocalhostTLS(t *testing.T, dir string) (certPath, keyPath string, certPEM []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		t.Fatalf("rand.Int: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("x509.MarshalECPrivateKey: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	certPath = filepath.Join(dir, "localhost.crt")
+	keyPath = filepath.Join(dir, "localhost.key")
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certPath, keyPath, certPEM
+}
+
+type syncLogBuffer struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	updated chan struct{}
+}
+
+func newSyncLogBuffer() *syncLogBuffer {
+	return &syncLogBuffer{updated: make(chan struct{}, 1)}
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	select {
+	case b.updated <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestParseMCPConfigTLSValidation(t *testing.T) {
+	t.Setenv("HARNESS2_MCP_TOKEN", "")
+
+	// Valid space and = forms with --http.
+	cfg1, err := parseMCPConfig([]string{"--http", "127.0.0.1:8787", "--tls-cert", "/a/cert.pem", "--tls-key", "/a/key.pem"})
+	if err != nil || cfg1.tlsCert != "/a/cert.pem" || cfg1.tlsKey != "/a/key.pem" {
+		t.Fatalf("valid space TLS flags failed: cfg=%+v err=%v", cfg1, err)
+	}
+	cfg2, err := parseMCPConfig([]string{"--http=127.0.0.1:8787", "--tls-cert=/b/cert.pem", "--tls-key=/b/key.pem"})
+	if err != nil || cfg2.tlsCert != "/b/cert.pem" || cfg2.tlsKey != "/b/key.pem" {
+		t.Fatalf("valid = TLS flags failed: cfg=%+v err=%v", cfg2, err)
+	}
+
+	// Reject mismatched pair, empty values, or TLS without --http.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"cert without key", []string{"--http", "127.0.0.1:8787", "--tls-cert", "cert.pem"}},
+		{"key without cert", []string{"--http", "127.0.0.1:8787", "--tls-key", "key.pem"}},
+		{"tls without http", []string{"--tls-cert", "cert.pem", "--tls-key", "key.pem"}},
+		{"empty tls-cert", []string{"--http", "127.0.0.1:8787", "--tls-cert", "   ", "--tls-key", "key.pem"}},
+		{"empty tls-cert=", []string{"--http", "127.0.0.1:8787", "--tls-cert=", "--tls-key=key.pem"}},
+		{"empty tls-key", []string{"--http", "127.0.0.1:8787", "--tls-cert", "cert.pem", "--tls-key", ""}},
+		{"empty tls-key=", []string{"--http", "127.0.0.1:8787", "--tls-cert=cert.pem", "--tls-key="}},
+	} {
+		if _, err := parseMCPConfig(tc.args); err == nil {
+			t.Errorf("%s: expected error for %v", tc.name, tc.args)
+		}
+	}
+}
+
+func TestMCPHTTPTLSValidationAndRemoteWarningSuppression(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath, _ := generateTestLocalhostTLS(t, dir)
+	missing := filepath.Join(dir, "does-not-exist.pem")
+
+	// Missing cert or key or non-regular directory must fail before binding.
+	for _, tc := range []struct {
+		name string
+		cfg  mcpConfig
+	}{
+		{"cert without key", mcpConfig{httpAddr: "127.0.0.1:0", tlsCert: certPath}},
+		{"key without cert", mcpConfig{httpAddr: "127.0.0.1:0", tlsKey: keyPath}},
+		{"missing cert file", mcpConfig{httpAddr: "127.0.0.1:0", tlsCert: missing, tlsKey: keyPath}},
+		{"missing key file", mcpConfig{httpAddr: "127.0.0.1:0", tlsCert: certPath, tlsKey: missing}},
+		{"dir as cert file", mcpConfig{httpAddr: "127.0.0.1:0", tlsCert: dir, tlsKey: keyPath}},
+		{"dir as key file", mcpConfig{httpAddr: "127.0.0.1:0", tlsCert: certPath, tlsKey: dir}},
+	} {
+		if err := validateMCPHTTPConfig(tc.cfg); err == nil {
+			t.Errorf("%s: expected validateMCPHTTPConfig error", tc.name)
+		}
+	}
+
+	// Remote bind WITH TLS suppresses the cleartext HTTP warning.
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.httpAddr = "192.0.2.1:0" // TEST-NET-1: fails bind cleanly after warning check
+	cfg.allowRemote = true
+	cfg.authToken = "tok_" + strings.Repeat("t", 20)
+	cfg.tlsCert = certPath
+	cfg.tlsKey = keyPath
+
+	var errBuf bytes.Buffer
+	rc := serveMCPHTTP(t.Context(), reg, cfg, &errBuf)
+	if rc == 0 {
+		t.Fatalf("expected bind failure on TEST-NET-1, got rc=0")
+	}
+	if strings.Contains(errBuf.String(), "cleartext HTTP") {
+		t.Fatalf("expected cleartext HTTP warning suppressed when TLS is configured, got %q", errBuf.String())
+	}
+}
+
+func TestMCPHTTPTLSServeEndToEnd(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	certPath, keyPath, certPEM := generateTestLocalhostTLS(t, t.TempDir())
+
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.httpAddr = "127.0.0.1:0"
+	cfg.tlsCert = certPath
+	cfg.tlsKey = keyPath
+
+	ctx, cancel := context.WithCancel(context.Background())
+	logBuf := newSyncLogBuffer()
+	doneCh := make(chan int, 1)
+	go func() {
+		doneCh <- serveMCPHTTP(ctx, reg, cfg, logBuf)
+	}()
+	defer func() {
+		cancel()
+		<-doneCh
+	}()
+
+	var baseURL string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if m := daemonListenRe.FindStringSubmatch(logBuf.String()); len(m) == 2 {
+			baseURL = "https://" + m[1]
+			break
+		}
+		select {
+		case rc := <-doneCh:
+			t.Fatalf("serveMCPHTTP exited early with rc=%d log=%q", rc, logBuf.String())
+		case <-logBuf.updated:
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if baseURL == "" {
+		t.Fatalf("timed out waiting for HTTPS listener; log=%q", logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "https://") {
+		t.Fatalf("expected https:// startup log, got %q", logBuf.String())
+	}
+
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatalf("failed to load generated cert into CertPool")
+	}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    pool,
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+
+	// Verify TLS < 1.2 is rejected by server MinVersion=TLS1.2.
+	oldTr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			RootCAs:    pool,
+			MaxVersion: tls.VersionTLS11,
+		},
+	}
+	defer oldTr.CloseIdleConnections()
+	oldClient := &http.Client{Transport: oldTr, Timeout: 2 * time.Second}
+	if resp, err := oldClient.Get(baseURL + "/healthz"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected TLS 1.1 handshake rejected, but succeeded with status %d", resp.StatusCode)
+	}
+
+	// 1. POST /mcp initialize over HTTPS.
+	initReq, err := http.NewRequest(http.MethodPost, baseURL+"/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`))
+	if err != nil {
+		t.Fatalf("NewRequest initialize: %v", err)
+	}
+	initReq.Header.Set("Content-Type", "application/json")
+	initResp, err := client.Do(initReq)
+	if err != nil {
+		t.Fatalf("HTTPS initialize: %v", err)
+	}
+	if initResp.TLS == nil || initResp.TLS.Version < tls.VersionTLS12 {
+		_ = initResp.Body.Close()
+		t.Fatalf("expected TLS 1.2+, got %+v", initResp.TLS)
+	}
+	sid := initResp.Header.Get(httpHeaderSession)
+	initRPC := readJSONBody(t, initResp)
+	if initResp.StatusCode != http.StatusOK || len(sid) != 64 || initRPC.Error != nil {
+		t.Fatalf("HTTPS initialize failed: status=%d sid=%q rpc=%+v", initResp.StatusCode, sid, initRPC)
+	}
+
+	// 2. POST /mcp tools/call harness2_version over HTTPS.
+	callReq, err := http.NewRequest(http.MethodPost, baseURL+"/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_version"}}`))
+	if err != nil {
+		t.Fatalf("NewRequest tools/call: %v", err)
+	}
+	callReq.Header.Set("Content-Type", "application/json")
+	callReq.Header.Set(httpHeaderSession, sid)
+	callResp, err := client.Do(callReq)
+	if err != nil {
+		t.Fatalf("HTTPS tools/call: %v", err)
+	}
+	if callResp.StatusCode != http.StatusOK {
+		_ = callResp.Body.Close()
+		t.Fatalf("HTTPS tools/call status=%d", callResp.StatusCode)
+	}
+	if txt, isErr := toolResultText(t, readJSONBody(t, callResp)); isErr || !strings.Contains(txt, version) {
+		t.Fatalf("HTTPS harness2_version unexpected: isErr=%v txt=%q", isErr, txt)
+	}
+
+	// 3. GET /ui/ over HTTPS.
+	uiResp, err := client.Get(baseURL + "/ui/")
+	if err != nil {
+		t.Fatalf("HTTPS GET /ui/: %v", err)
+	}
+	uiBody, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || !strings.Contains(uiResp.Header.Get("Content-Type"), "text/html") || len(uiBody) == 0 {
+		t.Fatalf("HTTPS GET /ui/ failed: status=%d ct=%q len=%d", uiResp.StatusCode, uiResp.Header.Get("Content-Type"), len(uiBody))
 	}
 }

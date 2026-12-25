@@ -4,7 +4,7 @@
 
 # Harness² MCP Server (Universal — Stdio, Streamable HTTP & Web Dashboard)
 
-`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` is a zero-dependency **MCP `2025-11-25`** server (`protocolVersion` negotiation: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) supporting **stdio** (newline-delimited JSON-RPC 2.0) and **Streamable HTTP** (`/mcp`, `/healthz`, embedded Web Dashboard `/ui/`, `/api/*`, and real-time SSE watcher). It works with **every IDE and AI client that speaks MCP**, not just Antigravity.
+`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]` is a zero-dependency **MCP `2025-11-25`** server (`protocolVersion` negotiation: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) supporting **stdio** (newline-delimited JSON-RPC 2.0), **Streamable HTTP/HTTPS** (`/mcp`, `/healthz`, embedded Web Dashboard `/ui/`, `/api/*`, and real-time SSE watcher), and a managed background daemon (`harness2 daemon`). It works with **every IDE and AI client that speaks MCP**, not just Antigravity.
 
 ---
 
@@ -19,7 +19,7 @@ harness2 install --with-hooks
 # Or wire clients to a shared local HTTP server with Bearer token from env
 harness2 install --http http://127.0.0.1:8787 --token-env HARNESS2_MCP_TOKEN
 
-# Verify binary, store health, 9 IDE configs, plugins, and embeddings
+# Verify binary, store health, 9 IDE configs, plugins, embeddings, and code drift (6 checks)
 harness2 doctor --fix
 ```
 
@@ -119,9 +119,16 @@ Merge `docs/dsh-harness2.cordis.yml` into `~/.dsh/profiles/desktop/cordis.patch.
 # Optional read-only & concurrency tuning
 ./harness2 mcp --http 127.0.0.1:8787 --read-only --max-concurrency 16
 
-# Non-loopback bind requires BOTH --allow-remote AND a token (env fallback: HARNESS2_MCP_TOKEN)
+# Non-loopback bind requires BOTH --allow-remote AND a token (env fallback: HARNESS2_MCP_TOKEN).
+# Pass --tls-cert and --tls-key for native TLS 1.2+ (suppresses cleartext warning), or terminate TLS at a reverse proxy.
 HARNESS2_MCP_TOKEN="replace-with-strong-token" \
-  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
+  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote \
+  --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
+
+# Background daemon (writes daemon.json / daemon.log with 0o600; auth token via HARNESS2_MCP_TOKEN only)
+./harness2 daemon start --http 127.0.0.1:8787 [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]
+./harness2 daemon status [--json]
+./harness2 daemon stop [--json]
 ```
 
 - **Endpoints:**
@@ -152,26 +159,32 @@ HARNESS2_MCP_TOKEN="replace-with-strong-token" \
   - `MCP-Protocol-Version` header validation against negotiated versions.
   - `Mcp-Session-Id` lifecycle: max **256** concurrent sessions, **30-minute** idle TTL.
   - Body caps: **4 MiB** on `/mcp`, **1 MiB** on `/api/*` (`413` on oversized payloads).
-  - **Remote-bind guard:** refuses non-loopback addresses without `--allow-remote` and a non-empty auth token. The built-in listener serves plain HTTP, so **terminate TLS at a reverse proxy** (Caddy, nginx, etc.) before exposing it beyond loopback.
+  - **Remote-bind & TLS guard:** refuses non-loopback addresses without `--allow-remote` and a non-empty auth token. Pass `--tls-cert FILE --tls-key FILE` for **native TLS 1.2+** (both flags required together, validated as regular readable files; suppresses the cleartext warning), or terminate TLS at a reverse proxy (Caddy, nginx, etc.).
+  - **Daemon secret hygiene:** `harness2 daemon` stores metadata in `daemon.json` (`0o600`) and logs in `daemon.log` (`0o600`), passing the auth token strictly via `HARNESS2_MCP_TOKEN` env var (never persisted to disk or child argv).
 
 ---
 
-## Tool Reference (24 Built-in + Dynamic Plugins)
+## Tool Reference (27 Built-in + Dynamic Plugins)
 
-### Experience Library (Cognitive Retrieval v2)
+### Experience Library (Cognitive Retrieval v2 + Code Anchors)
 
 Search combines **BM25F + packed character trigrams + conservative English stemming + 26 bidirectional synonym clusters (`exact=1.0`, `stem=0.70`, `synonym=0.55`) + A-MEM spreading activation (1-hop `0.35`, 2-hop `0.12`, outgoing `1.0x` / incoming `0.7x`, capped `< 0.85 * seedScore`) + ACT-R decay**, with Vietnamese `Đ/đ` folding and CJK unigrams/bigrams. Optional 3-Way RRF dense vector fusion activates when `HARNESS2_EMBED_URL` is configured (with `HARNESS2_EMBED_MODEL`, optional `HARNESS2_EMBED_API_KEY`, and `HARNESS2_EMBED_ALLOW_PRIVATE=1` for private/local endpoints); uses an SSRF-guarded `net/http` client, quantized `int8` `.vectors.json` cache (`0o600`), and silent 2-Way RRF fallback offline.
+
+All older `v0.1.0`–`v2.0.0` `records.json` files load seamlessly without migration (`files`, `symbols`, `valid_from`, `valid_to`, `status`, `supersedes`, `superseded_by` are `omitempty`). HarnessGo stays pure stdlib (`CGO_ENABLED=0`) with a lightweight **Experience/Memory Graph** instead of duplicating heavy CGO AST parsing—pair it with AST servers like `codebase-memory-mcp` by anchoring verified lessons via `files`/`symbols`.
 
 | Tool | Required | Optional | Returns |
 |---|---|---|---|
 | `harness2_exp_search` | — | `query`, `domain`, `project`, `tag`, `min_confidence`, `limit` (`1..50`, default `10`), `compact`, `include_score_details`, `budget_chars`, `max_tokens`, `include_superseded`, `as_of` (RFC3339), `spread_hops` (`-1..2`) | `{store_root, compact, results}` |
-| `harness2_exp_get` | `id` | `domain` | Full record incl. `evidence`, `edits`, `links`, bi-temporal fields, and recall telemetry |
-| `harness2_exp_add` | `domain`, `cue`, `lesson`, `evidence` | `project`, `task`, `confidence` (`high\|medium\|low`), `tags`, `links`, `supersedes`, `auto_link`, `edits`, `id` | Flattened record + `upserted` + `similar_hints` + `conflicts` (secret guard) |
+| `harness2_exp_for_files` | — | `files` (string[]), `symbols` (string[]), `domain`, `project`, `limit` (`1..50`, default `10`), `budget_chars` (`1..200000`), `spread_hops` (`-1..2`), `compact` | Read-only `{store_root, compact, results}` anchored to relative file paths and/or symbols |
+| `harness2_exp_get` | `id` | `domain` | Full record incl. `evidence`, `edits`, `links`, `files`, `symbols`, bi-temporal fields, and recall telemetry |
+| `harness2_exp_add` | `domain`, `cue`, `lesson`, `evidence` | `project`, `task`, `confidence` (`high\|medium\|low`), `tags`, `links`, `files` (string[]), `symbols` (string[]), `supersedes`, `auto_link`, `edits`, `id` | Flattened record + `upserted` + `similar_hints` + `conflicts` (secret guard) |
 | `harness2_exp_list` | — | `domain`, `project` | Domain summaries or records in one domain |
 | `harness2_exp_forget` | `domain`, `id` | — | `{removed, domain, id}` |
 | `harness2_exp_feedback` | `id`, `outcome` (`helpful\|stale\|recalled`) | `domain`, `note` | Updated record with ACT-R counters (repeated `stale` auto-demotes confidence) |
 | `harness2_exp_merge` | `from_domain`, `to_domain` | — | `{from, to, moved, merged, skipped}` |
 | `harness2_exp_consolidate` | — | `apply` (default `false` = dry-run), `project`, `domain`, `min_similarity` (`0.1..1.0`), `max_lesson_runes` (`100..8192`), `stale_threshold` (`1..100`) | Duplicate clusters (SimHash + Jaccard), fragmented projects, oversized lessons, stale candidates, merge/archive counts (never hard-deletes) |
+| `harness2_exp_auto_link` | — | `apply` (default `false` = dry-run; allowed in `--read-only` when `false`), `min_similarity` (default `0.14`, range `0.05..1.0`), `max_links_per_record` (default `4`, range `1..20`), `same_domain_only`, `domain`, `project` | `{dry_run, scanned_records, records_updated, edges_added, proposed_edges}` |
+| `harness2_exp_upgrade` | — | `apply` (default `false` = dry-run; allowed in `--read-only` when `false`), `include_consolidate`, `min_similarity` (`0.05..1.0`), `domain`, `project` | Non-destructive legacy store upgrade report (`valid_from_backfilled`, `anchors_backfilled`, `links_added`, `boms_stripped`, `domains_rewritten`) |
 | `harness2_exp_graph` | — | `format` (`json\|mermaid\|dot`, default `json`), `domain`, `project`, `include_superseded`, `max_nodes` (`1..1000`, default `200`) | Read-only `GraphData` (`nodes`, `edges`, `domains`, `total_records`) for `json`, or `{format, nodes, edges, diagram}` for `mermaid`/`dot` |
 | `harness2_exp_distill_git` | — | `rev` (default `HEAD`), `repo_dir` (validated against allowed roots), `domain`, `project` | Read-only secret-scrubbed `GitDistillDraft` incl. `suggested_*`, `record`, and `secrets_scrubbed` |
 | `harness2_exp_capture_failure` | `error_output` | `command`, `domain`, `project`, `budget_chars` (`256..200000`, default `4000`) | Read-only scrub of secrets/temp paths/line numbers → `{extracted_query, matched_lessons, is_repeat_failure, suggested_cue, distill_hint}` |
@@ -214,8 +227,8 @@ Search combines **BM25F + packed character trigrams + conservative English stemm
 - **Completions (`completion/complete`):** Prefix completions for `domain` and `project` on prompts and `harness2://experience/{domain}` (capped at 100 values with `hasMore`).
 - **Logging (`logging/setLevel`):** RFC 5424 levels (`debug` through `emergency`) emitting `notifications/message`.
 - **Notifications:** `notifications/progress`, `notifications/resources/list_changed` (including real-time SSE watcher broadcasts), `notifications/tools/list_changed`, and `notifications/cancelled`.
-- **Structured outputs & annotations:** Tool `annotations` on all 24 built-in tools; `outputSchema` and `structuredContent` alongside `content` for `2025-06-18`+.
-- **Operational flags:** `--read-only` (blocks mutating tools, API writes, and vector-cache writes), `--max-concurrency N` (`1..128`, default `16`).
+- **Structured outputs & annotations:** Tool `annotations` on all 27 built-in tools; `outputSchema` and `structuredContent` alongside `content` for `2025-06-18`+.
+- **Operational flags:** `--read-only` (blocks mutating tools, `apply=true` on `consolidate`/`auto_link`/`upgrade`, API writes, and vector-cache writes), `--max-concurrency N` (`1..128`, default `16`), `--tls-cert FILE --tls-key FILE` (TLS 1.2+).
 
 ---
 

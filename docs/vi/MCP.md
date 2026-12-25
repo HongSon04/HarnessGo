@@ -4,7 +4,7 @@
 
 # Harness² MCP Server (Đa IDE — Stdio, Streamable HTTP & Web Dashboard)
 
-`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote]` là **MCP `2025-11-25` server** thuần Go không dependency (tự thương lượng `protocolVersion`: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`), hỗ trợ cả **stdio** (JSON-RPC 2.0 phân tách dòng) lẫn **Streamable HTTP** (`/mcp`, `/healthz`, Web Dashboard nhúng `/ui/`, `/api/*` và SSE watcher thời gian thực). Hoạt động với **mọi IDE và AI client hỗ trợ MCP**, không riêng gì Antigravity.
+`harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N] [--http ADDR] [--auth-token TOKEN] [--allow-remote] [--tls-cert FILE --tls-key FILE]` là **MCP `2025-11-25` server** thuần Go không dependency (tự thương lượng `protocolVersion`: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`), hỗ trợ **stdio** (JSON-RPC 2.0 phân tách dòng), **Streamable HTTP/HTTPS** (`/mcp`, `/healthz`, Web Dashboard nhúng `/ui/`, `/api/*` và SSE watcher thời gian thực), cùng daemon chạy nền (`harness2 daemon`). Hoạt động với **mọi IDE và AI client hỗ trợ MCP**, không riêng gì Antigravity.
 
 ---
 
@@ -19,7 +19,7 @@ harness2 install --with-hooks
 # Hoặc trỏ các client về HTTP server dùng chung với Bearer token từ biến môi trường
 harness2 install --http http://127.0.0.1:8787 --token-env HARNESS2_MCP_TOKEN
 
-# Kiểm tra binary, kho kinh nghiệm, 9 config IDE, plugin và embedding
+# Kiểm tra 6 hạng mục: binary, kho kinh nghiệm, 9 config IDE, plugin, embedding và code_drift
 harness2 doctor --fix
 ```
 
@@ -99,9 +99,16 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\duong-dan\toi\harness2\.harness2" -
 # Chế độ chỉ đọc & giới hạn đồng thời
 ./harness2 mcp --http 127.0.0.1:8787 --read-only --max-concurrency 16
 
-# Mở ngoài loopback BẮT BUỘC có --allow-remote VÀ token (fallback env: HARNESS2_MCP_TOKEN)
+# Mở ngoài loopback BẮT BUỘC có --allow-remote VÀ token (fallback env: HARNESS2_MCP_TOKEN).
+# Truyền --tls-cert/--tls-key để bật TLS 1.2+ gốc (tự tắt cảnh báo HTTP thường), hoặc đặt sau reverse proxy TLS.
 HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
-  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote
+  ./harness2 mcp --http 0.0.0.0:8787 --allow-remote \
+  --tls-cert /duong-dan/cert.pem --tls-key /duong-dan/key.pem
+
+# Daemon chạy nền (daemon.json / daemon.log quyền 0o600; token chỉ truyền qua HARNESS2_MCP_TOKEN)
+./harness2 daemon start --http 127.0.0.1:8787 [--auth-token TOK] [--allow-remote] [--tls-cert F --tls-key F] [--profile NAME] [--read-only] [--json]
+./harness2 daemon status [--json]
+./harness2 daemon stop [--json]
 ```
 
 - **Endpoint:**
@@ -132,26 +139,32 @@ HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
   - Xác thực header `MCP-Protocol-Version`.
   - Quản lý phiên `Mcp-Session-Id`: tối đa **256** phiên, hết hạn nhàn rỗi sau **30 phút**.
   - Giới hạn request body: **4 MiB** trên `/mcp`, **1 MiB** trên `/api/*`.
-  - **Chặn mở remote:** từ chối bind địa chỉ ngoài loopback nếu thiếu `--allow-remote` hoặc token. Server chạy HTTP thuần — hãy **đặt sau reverse proxy kết thúc TLS** (Caddy, nginx…) trước khi expose ra mạng ngoài.
+  - **Chặn mở remote & TLS gốc:** từ chối bind địa chỉ ngoài loopback nếu thiếu `--allow-remote` hoặc token. Truyền `--tls-cert FILE --tls-key FILE` để bật **TLS 1.2+** gốc (bắt buộc đủ cặp file, kiểm tra file thường đọc được; tắt cảnh báo HTTP thường), hoặc đặt sau reverse proxy kết thúc TLS (Caddy, nginx…).
+  - **Bảo mật daemon:** `harness2 daemon` ghi `daemon.json` (`0o600`) và `daemon.log` (`0o600`), truyền token xác thực chỉ qua biến môi trường `HARNESS2_MCP_TOKEN` (không lưu ra đĩa hay argv tiến trình con).
 
 ---
 
-## Danh sách 24 Tool tích hợp sẵn (+ Proxy plugin động)
+## Danh sách 27 Tool tích hợp sẵn (+ Proxy plugin động)
 
-### Experience Library (Cognitive Retrieval v2)
+### Experience Library (Cognitive Retrieval v2 + Neo mã nguồn)
 
 Kết hợp **BM25F + trigram ký tự nén + stemmer tiếng Anh bảo thủ + 26 cụm từ đồng nghĩa kỹ thuật hai chiều (`exact=1.0`, `stem=0.70`, `synonym=0.55`) + lan truyền kích hoạt A-MEM (1-hop `0.35`, 2-hop `0.12`, chiều đi `1.0x` / chiều về `0.7x`, trần `< 0.85 * seedScore`) + suy giảm ACT-R**, kèm gập dấu tiếng Việt (`Đ/đ`) và unigram/bigram CJK. Bật tùy chọn 3-Way RRF dense vector khi đặt `HARNESS2_EMBED_URL` (cùng `HARNESS2_EMBED_MODEL`, `HARNESS2_EMBED_API_KEY` và `HARNESS2_EMBED_ALLOW_PRIVATE=1` cho endpoint nội bộ) — client `net/http` chống SSRF, cache `.vectors.json` lượng tử hóa `int8` (`0o600`), tự lùi về 2-Way RRF khi offline.
+
+Mọi file `records.json` cũ (`v0.1.0`–`v2.0.0`) đều nạp mượt mà không cần migrate (`files`, `symbols`, `valid_from`, `valid_to`, `status`, `supersedes`, `superseded_by` dùng `omitempty`). HarnessGo giữ thuần stdlib (`CGO_ENABLED=0`) với **Đồ thị Kinh nghiệm/Bộ nhớ** gọn nhẹ thay vì lặp lại bộ phân tích AST dùng CGO — phối hợp mượt với các AST server như `codebase-memory-mcp` thông qua neo `files`/`symbols`.
 
 | Tool | Bắt buộc | Tùy chọn | Trả về |
 |---|---|---|---|
 | `harness2_exp_search` | — | `query`, `domain`, `project`, `tag`, `min_confidence`, `limit` (`1..50`, mặc định `10`), `compact`, `include_score_details`, `budget_chars`, `max_tokens`, `include_superseded`, `as_of` (RFC3339), `spread_hops` (`-1..2`) | `{store_root, compact, results}` |
-| `harness2_exp_get` | `id` | `domain` | Toàn bộ bản ghi gồm `evidence`, `edits`, `links`, trường song thời gian và telemetry recall |
-| `harness2_exp_add` | `domain`, `cue`, `lesson`, `evidence` | `project`, `task`, `confidence`, `tags`, `links`, `supersedes`, `auto_link`, `edits`, `id` | Bản ghi phẳng + `upserted` + `similar_hints` + `conflicts` (chặn lộ secret) |
+| `harness2_exp_for_files` | — | `files` (string[]), `symbols` (string[]), `domain`, `project`, `limit` (`1..50`, mặc định `10`), `budget_chars` (`1..200000`), `spread_hops` (`-1..2`), `compact` | Chỉ đọc: `{store_root, compact, results}` neo theo đường dẫn tương đối và/hoặc symbol |
+| `harness2_exp_get` | `id` | `domain` | Toàn bộ bản ghi gồm `evidence`, `edits`, `links`, `files`, `symbols`, trường song thời gian và telemetry recall |
+| `harness2_exp_add` | `domain`, `cue`, `lesson`, `evidence` | `project`, `task`, `confidence`, `tags`, `links`, `files` (string[]), `symbols` (string[]), `supersedes`, `auto_link`, `edits`, `id` | Bản ghi phẳng + `upserted` + `similar_hints` + `conflicts` (chặn lộ secret) |
 | `harness2_exp_list` | — | `domain`, `project` | Tóm tắt tất cả domain hoặc danh sách trong 1 domain |
 | `harness2_exp_forget` | `domain`, `id` | — | `{removed, domain, id}` |
 | `harness2_exp_feedback` | `id`, `outcome` (`helpful\|stale\|recalled`) | `domain`, `note` | Bản ghi đã cập nhật ACT-R (tự hạ confidence nếu `stale` lặp lại) |
 | `harness2_exp_merge` | `from_domain`, `to_domain` | — | `{from, to, moved, merged, skipped}` |
 | `harness2_exp_consolidate` | — | `apply` (mặc định `false` = dry-run), `project`, `domain`, `min_similarity` (`0.1..1.0`), `max_lesson_runes` (`100..8192`), `stale_threshold` (`1..100`) | Cụm trùng lặp (SimHash + Jaccard), project phân mảnh, bài học quá dài, ứng viên cũ, số lượng gộp/lưu trữ (không xóa cứng) |
+| `harness2_exp_auto_link` | — | `apply` (mặc định `false` = dry-run; dùng được trong `--read-only` khi `false`), `min_similarity` (mặc định `0.14`, miền `0.05..1.0`), `max_links_per_record` (mặc định `4`, miền `1..20`), `same_domain_only`, `domain`, `project` | `{dry_run, scanned_records, records_updated, edges_added, proposed_edges}` |
+| `harness2_exp_upgrade` | — | `apply` (mặc định `false` = dry-run; dùng được trong `--read-only` khi `false`), `include_consolidate`, `min_similarity` (`0.05..1.0`), `domain`, `project` | Báo cáo nâng cấp kho cũ không mất dữ liệu (`valid_from_backfilled`, `anchors_backfilled`, `links_added`, `boms_stripped`, `domains_rewritten`) |
 | `harness2_exp_graph` | — | `format` (`json\|mermaid\|dot`, mặc định `json`), `domain`, `project`, `include_superseded`, `max_nodes` (`1..1000`, mặc định `200`) | Công cụ chỉ đọc: `GraphData` (`nodes`, `edges`, `domains`, `total_records`) cho `json`, hoặc `{format, nodes, edges, diagram}` cho `mermaid`/`dot` |
 | `harness2_exp_distill_git` | — | `rev` (mặc định `HEAD`), `repo_dir` (kiểm tra theo thư mục gốc cho phép), `domain`, `project` | Công cụ chỉ đọc đã lọc secret: `GitDistillDraft` gồm `suggested_*`, `record` và `secrets_scrubbed` |
 | `harness2_exp_capture_failure` | `error_output` | `command`, `domain`, `project`, `budget_chars` (`256..200000`, mặc định `4000`) | Công cụ chỉ đọc: lọc secret/đường dẫn tạm/số dòng → `{extracted_query, matched_lessons, is_repeat_failure, suggested_cue, distill_hint}` |
@@ -187,8 +200,8 @@ Kết hợp **BM25F + trigram ký tự nén + stemmer tiếng Anh bảo thủ + 
 - **Gợi ý tự động (`completion/complete`):** Gợi ý theo tiền tố cho `domain` và `project` trên prompt và `harness2://experience/{domain}` (tối đa 100 giá trị kèm `hasMore`).
 - **Logging (`logging/setLevel`):** Các mức RFC 5424 (`debug` đến `emergency`) phát qua `notifications/message`.
 - **Notifications:** `notifications/progress`, `notifications/resources/list_changed` (bao gồm thông báo từ SSE watcher thời gian thực), `notifications/tools/list_changed` và `notifications/cancelled`.
-- **Structured output & annotations:** Có đủ `annotations` trên cả 24 tool tích hợp sẵn; `outputSchema` và `structuredContent` song song với `content` từ `2025-06-18` trở lên.
-- **Cờ vận hành:** `--read-only` (chặn tool ghi, API ghi và bỏ qua ghi cache vector), `--max-concurrency N` (`1..128`, mặc định `16`).
+- **Structured output & annotations:** Có đủ `annotations` trên cả 27 tool tích hợp sẵn; `outputSchema` và `structuredContent` song song với `content` từ `2025-06-18` trở lên.
+- **Cờ vận hành:** `--read-only` (chặn tool ghi, `apply=true` trên `consolidate`/`auto_link`/`upgrade`, API ghi và bỏ qua ghi cache vector), `--max-concurrency N` (`1..128`, mặc định `16`), `--tls-cert FILE --tls-key FILE` (TLS 1.2+).
 
 ---
 

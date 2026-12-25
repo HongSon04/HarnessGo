@@ -502,6 +502,8 @@ func cloneStrings(src []string) []string {
 func cloneRecord(rec ExperienceRecord) ExperienceRecord {
 	rec.Tags = cloneStrings(rec.Tags)
 	rec.Links = cloneStrings(rec.Links)
+	rec.Files = cloneStrings(rec.Files)
+	rec.Symbols = cloneStrings(rec.Symbols)
 	rec.Supersedes = cloneStrings(rec.Supersedes)
 	return rec
 }

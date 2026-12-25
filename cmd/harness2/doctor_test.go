@@ -62,8 +62,11 @@ func TestDoctorHealthyTempEnvAndJSON(t *testing.T) {
 	if !report.OK || report.Errors != 0 {
 		t.Fatalf("expected healthy doctor report, got errors=%d warnings=%d checks=%+v", report.Errors, report.Warnings, report.Checks)
 	}
-	if len(report.Checks) != 5 {
-		t.Fatalf("expected 5 doctor checks, got %d", len(report.Checks))
+	if len(report.Checks) != 6 {
+		t.Fatalf("expected 6 doctor checks, got %d", len(report.Checks))
+	}
+	if report.Checks[5].Name != "code_drift" {
+		t.Fatalf("expected 6th check to be code_drift, got %q", report.Checks[5].Name)
 	}
 	var parsed doctorReport
 	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
@@ -218,5 +221,81 @@ func TestDoctorDetectsBrokenIDEConfigAndRedactsEmbedSecret(t *testing.T) {
 	}
 	if rc := cmdDoctor([]string{"--profile", "definitely-missing-profile"}); rc != 1 {
 		t.Fatalf("cmdDoctor missing profile exit=%d, want 1", rc)
+	}
+}
+
+func TestDoctorCodeDriftCheck(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(repo, "internal", "auth", "verify.go")
+	if err := os.MkdirAll(filepath.Dir(srcFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcFile, []byte("package auth\nfunc VerifyToken() bool { return true }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	storeRoot := filepath.Join(home, ".harness2", "experience")
+	t.Setenv("HARNESS2_HOME", filepath.Join(home, ".harness2"))
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("HARNESS2_EMBED_URL", "")
+	t.Setenv("HARNESS2_EMBED_API_KEY", "")
+
+	store := exp.NewStore(storeRoot)
+	if _, err := store.Add(exp.ExperienceRecord{
+		Domain:     "auth",
+		Cue:        "verify bearer token in constant time",
+		Lesson:     "Use subtle.ConstantTimeCompare inside VerifyToken.",
+		Evidence:   "go test ./internal/auth",
+		Confidence: "high",
+		Files:      []string{"internal/auth/verify.go"},
+		Symbols:    []string{"VerifyToken"},
+	}); err != nil {
+		t.Fatalf("seed anchored record: %v", err)
+	}
+
+	// Clean repo: code_drift reports ok with anchored_records=1, drifted_count=0.
+	cleanRep := runDoctor(doctorOptions{
+		homeDir:   home,
+		cwd:       repo,
+		storeRoot: storeRoot,
+	}, nil)
+	if !cleanRep.OK || cleanRep.Errors != 0 || cleanRep.Warnings != 0 {
+		t.Fatalf("expected clean doctor report, got errors=%d warnings=%d checks=%+v", cleanRep.Errors, cleanRep.Warnings, cleanRep.Checks)
+	}
+	driftCheck := cleanRep.Checks[5]
+	if driftCheck.Name != "code_drift" || driftCheck.Status != "ok" {
+		t.Fatalf("expected code_drift ok, got %+v", driftCheck)
+	}
+	if driftCheck.Details["anchored_records"] != 1 || driftCheck.Details["drifted_count"] != 0 {
+		t.Fatalf("unexpected clean code_drift details: %+v", driftCheck.Details)
+	}
+
+	// Remove anchored source file -> code_drift warns (never errors!), OK stays true.
+	if err := os.Remove(srcFile); err != nil {
+		t.Fatal(err)
+	}
+	var jsonBuf bytes.Buffer
+	driftedRep := runDoctor(doctorOptions{
+		jsonOut:   true,
+		homeDir:   home,
+		cwd:       repo,
+		storeRoot: storeRoot,
+	}, &jsonBuf)
+	if !driftedRep.OK || driftedRep.Errors != 0 || driftedRep.Warnings != 1 {
+		t.Fatalf("expected OK=true errors=0 warnings=1 on code drift, got %+v", driftedRep)
+	}
+	driftCheck = driftedRep.Checks[5]
+	if driftCheck.Name != "code_drift" || driftCheck.Status != "warn" {
+		t.Fatalf("expected code_drift warn, got %+v", driftCheck)
+	}
+	if driftCheck.Details["anchored_records"] != 1 || driftCheck.Details["drifted_count"] != 1 {
+		t.Fatalf("unexpected drifted code_drift details: %+v", driftCheck.Details)
+	}
+	if len(driftCheck.Issues) == 0 || !strings.Contains(driftCheck.Issues[0], "internal/auth/verify.go") {
+		t.Fatalf("expected missing file issue in code_drift, got %+v", driftCheck.Issues)
 	}
 }

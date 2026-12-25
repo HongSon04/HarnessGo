@@ -223,19 +223,11 @@ func splitCSV(raw string) []string {
 }
 
 func splitFields(raw string) []string {
-	var out []string
-	cur := ""
-	for _, r := range raw {
-		if r == ',' {
-			out = append(out, cur)
-			cur = ""
-			continue
-		}
-		if r != ' ' && r != '\t' {
-			cur += string(r)
-		}
+	parts := strings.Split(raw, ",")
+	out := make([]string, len(parts))
+	for i, part := range parts {
+		out[i] = strings.TrimSpace(part)
 	}
-	out = append(out, cur)
 	return out
 }
 

@@ -491,6 +491,8 @@ func mergeSyncRecord(dst, src ExperienceRecord) ExperienceRecord {
 
 	merged.Tags = unionSortedCapped(dst.Tags, src.Tags, maxTagsCount)
 	merged.Links = unionSortedCapped(dst.Links, src.Links, maxLinksCount)
+	merged.Files = unionSortedExactCapped(filterSafeFiles(dst.Files), filterSafeFiles(src.Files), maxFilesCount)
+	merged.Symbols = unionSortedExactCapped(filterSafeSymbols(dst.Symbols), filterSafeSymbols(src.Symbols), maxSymbolsCount)
 	merged.Supersedes = unionSortedCapped(dst.Supersedes, src.Supersedes, maxLinksCount)
 	return merged
 }
@@ -577,6 +579,40 @@ func unionSortedCapped(a, b []string, capN int) []string {
 	return uniq
 }
 
+func unionSortedExactCapped(a, b []string, capN int) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	uniq := make([]string, 0, len(a)+len(b))
+	for _, src := range [][]string{a, b} {
+		for _, raw := range src {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				continue
+			}
+			if _, exists := seen[item]; exists {
+				continue
+			}
+			seen[item] = struct{}{}
+			uniq = append(uniq, item)
+		}
+	}
+	if len(uniq) == 0 {
+		return nil
+	}
+	slices.SortFunc(uniq, func(x, y string) int {
+		if c := cmp.Compare(strings.ToLower(x), strings.ToLower(y)); c != 0 {
+			return c
+		}
+		return cmp.Compare(x, y)
+	})
+	if len(uniq) > capN {
+		uniq = uniq[:capN]
+	}
+	return uniq
+}
+
 func syncRecordsEqual(a, b ExperienceRecord) bool {
 	return a.ID == b.ID &&
 		a.Domain == b.Domain &&
@@ -599,5 +635,7 @@ func syncRecordsEqual(a, b ExperienceRecord) bool {
 		a.UpdatedAt == b.UpdatedAt &&
 		slices.Equal(a.Tags, b.Tags) &&
 		slices.Equal(a.Links, b.Links) &&
+		slices.Equal(a.Files, b.Files) &&
+		slices.Equal(a.Symbols, b.Symbols) &&
 		slices.Equal(a.Supersedes, b.Supersedes)
 }

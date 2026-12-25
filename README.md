@@ -117,7 +117,7 @@ Auto-detect and wire `harness2 mcp` into **9 supported IDEs & AI clients** (**An
 <details>
 <summary>Manual JSON / CLI setup</summary>
 
-`harness2 mcp` speaks **newline-delimited JSON-RPC 2.0** over stdio (`protocolVersion` negotiated: `2025-06-18`, `2025-03-26`, `2024-11-05`). Set `HARNESS2_HOME` so your plugins and Experience Library resolve consistently regardless of working directory.
+`harness2 mcp` speaks **newline-delimited JSON-RPC 2.0** over stdio (`protocolVersion` negotiated: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) with `annotations`, `structuredContent`, `prompts/*`, `resources/*`, and `notifications/tools/list_changed`. Set `HARNESS2_HOME` so your plugins and Experience Library resolve consistently regardless of working directory.
 
 ### Standard JSON (`Cursor`, `Windsurf`, `VS Code`, `Claude Desktop`, `Antigravity`)
 
@@ -146,13 +146,16 @@ Full setup snippets for **Antigravity (`agy`), Cursor, Windsurf, VS Code (Copilo
 
 ---
 
-## Built-in MCP Tools (14 + Dynamic Plugins)
+## Built-in MCP Tools (20 + Dynamic Plugins)
+
+- **Hybrid Cognitive Memory:** **BM25F + packed character-trigram RRF + ACT-R decay** ranking with code-identifier splitting, Vietnamese `Đ/đ` folding, CJK unigrams/bigrams, near-duplicate hints, and an mtime-invalidated domain cache.
+- **MCP `2025-11-25` Native:** Tool `annotations`, `structuredContent` output (negotiated for `2025-06-18`+), MCP **Prompts** (`harness2_recall`, `harness2_distill`, `harness2_evolve`), MCP **Resources** (`harness2://experience/index`, `harness2://experience/stats`, `harness2://experience/{domain}`, `harness2://plugins`), and `notifications/tools/list_changed` on hot-reload.
 
 | Category | Tools |
 |---|---|
-| **Experience Memory** | `harness2_exp_search`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget` |
+| **Experience Memory** | `harness2_exp_search`, `harness2_exp_get`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget`, `harness2_exp_feedback`, `harness2_exp_merge`, `harness2_exp_stats` |
 | **Harness Auditor** | `harness2_audit_harness` |
-| **Plugin Host** | `harness2_plugin_list`, `harness2_plugin_call`, plus dynamic `plugin__<name>__<tool>` |
+| **Plugin Host** | `harness2_plugin_list`, `harness2_plugin_call`, `harness2_plugin_doctor`, `harness2_plugin_reload`, plus dynamic `plugin__<name>__<tool>` |
 | **Benchmarks & Demo** | `harness2_demo`, `harness2_tasks`, `harness2_version`, `harness2_check`, `harness2_run`, `harness2_judge`, `harness2_report` |
 
 ---
@@ -161,10 +164,10 @@ Full setup snippets for **Antigravity (`agy`), Cursor, Windsurf, VS Code (Copilo
 
 | Command | Description |
 |---|---|
-| `harness2 mcp [--profile NAME]` | Start stdio MCP server & dynamic plugin host |
-| `harness2 exp <search\|add\|list\|forget>` | Cross-session Experience Library (CJK/Unicode search, secret guard) |
+| `harness2 mcp [--profile NAME]` | Start stdio MCP `2025-11-25` server & dynamic plugin host |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|stats\|export\|import>` | Experience Library: hybrid BM25F + trigram RRF + ACT-R search (`--project`, `--compact`, `--details`), feedback, merge, JSON/JSONL import/export, secret guard |
 | `harness2 audit [path]` | Audit an IDE plugin, `.agents/` folder, rules, skills, and MCP config |
-| `harness2 plugin <list\|info\|add\|profile\|call>` | Manage builtin & external MCP stdio plugins, profiles, bundles |
+| `harness2 plugin <list\|info\|add\|remove\|doctor\|profile\|call>` | Manage builtin & external MCP stdio plugins, profiles, bundles |
 | `harness2 demo [--output] [--k] [--mode]` | Deterministic local recursion demo |
 | `harness2 setup <jb\|lab\|wb>` | Install benchmark repositories & overlays |
 | `harness2 check --bench <b>` | Preflight readiness checks |

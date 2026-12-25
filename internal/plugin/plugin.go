@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -666,6 +667,238 @@ func (r *Registry) Close() error {
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// ReloadResult summarizes what ReloadProfile changed in the registry.
+type ReloadResult struct {
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
+	Kept    []string `json:"kept"`
+	Errors  []string `json:"errors,omitempty"`
+}
+
+// DoctorEntry reports health checks for a single discovered plugin manifest.
+type DoctorEntry struct {
+	Name   string   `json:"name"`
+	Kind   Kind     `json:"kind"`
+	Dir    string   `json:"dir,omitempty"`
+	Entry  string   `json:"entry,omitempty"`
+	OK     bool     `json:"ok"`
+	Issues []string `json:"issues"`
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedStringSlicesEqual(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	if len(a) != len(b) {
+		return false
+	}
+	ca := append([]string(nil), a...)
+	cb := append([]string(nil), b...)
+	sort.Strings(ca)
+	sort.Strings(cb)
+	return stringSlicesEqual(ca, cb)
+}
+
+func configMapsEqual(a, b map[string]any) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	ba, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA == nil && errB == nil {
+		return bytes.Equal(ba, bb)
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func cleanDir(d string) string {
+	if d == "" {
+		return ""
+	}
+	return filepath.Clean(d)
+}
+
+func externalManifestsEqual(a, b Manifest) bool {
+	return cleanDir(a.Dir) == cleanDir(b.Dir) &&
+		a.Entry == b.Entry &&
+		a.Kind == b.Kind &&
+		a.Version == b.Version &&
+		stringSlicesEqual(a.Args, b.Args) &&
+		sortedStringSlicesEqual(a.Hooks, b.Hooks) &&
+		configMapsEqual(a.Config, b.Config)
+}
+
+// ReloadProfile re-reads manifests for profile p from disk without spawning
+// subprocesses and reconciles currently registered external plugins. Builtin
+// plugins (entry == "") are never modified. Unchanged external plugins keep
+// their live MCPClient intact; removed plugins are closed and deregistered;
+// added and changed plugins are registered lazily with p.Env and per-plugin
+// config overrides applied.
+func (r *Registry) ReloadProfile(p Profile) (ReloadResult, error) {
+	res := ReloadResult{
+		Added:   []string{},
+		Removed: []string{},
+		Kept:    []string{},
+	}
+
+	manifests, discoverErr := DiscoverProfile(p)
+	if discoverErr != nil {
+		res.Errors = append(res.Errors, discoverErr.Error())
+	}
+
+	want := make(map[string]Manifest, len(manifests))
+	for _, m := range manifests {
+		if _, dup := want[m.Name]; !dup {
+			want[m.Name] = m
+		}
+	}
+
+	type closeItem struct {
+		name    string
+		loaded  *loaded
+		removed bool
+	}
+	var toClose []closeItem
+	var toRegister []Manifest
+	changedSet := map[string]bool{}
+
+	r.mu.Lock()
+	for name, l := range r.plugins {
+		if !l.external || l.manifest.Entry == "" {
+			// Never touch builtin plugins.
+			continue
+		}
+		if next, ok := want[name]; ok {
+			if externalManifestsEqual(l.manifest, next) {
+				res.Kept = append(res.Kept, name)
+			} else {
+				toClose = append(toClose, closeItem{name: name, loaded: l, removed: false})
+				toRegister = append(toRegister, next)
+				changedSet[name] = true
+				delete(r.plugins, name)
+				r.removeOrderLocked(name)
+			}
+			delete(want, name)
+			continue
+		}
+		if discoverErr != nil {
+			// Do not tear down valid plugins when discovery encountered an error.
+			res.Kept = append(res.Kept, name)
+			continue
+		}
+		toClose = append(toClose, closeItem{name: name, loaded: l, removed: true})
+		delete(r.plugins, name)
+		r.removeOrderLocked(name)
+	}
+	for name, next := range want {
+		if _, dup := r.plugins[name]; dup {
+			res.Errors = append(res.Errors, fmt.Sprintf("plugin %q: conflicts with registered builtin plugin", name))
+			continue
+		}
+		toRegister = append(toRegister, next)
+	}
+	r.mu.Unlock()
+
+	sort.Slice(toClose, func(i, j int) bool { return toClose[i].name < toClose[j].name })
+	for _, item := range toClose {
+		r.bus.OffPlugin(item.name)
+		item.loaded.startMu.Lock()
+		item.loaded.closed = true
+		client := item.loaded.client
+		item.loaded.client = nil
+		item.loaded.startMu.Unlock()
+		if client != nil {
+			if err := client.Close(); err != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("plugin %q close: %v", item.name, err))
+			}
+		}
+		if item.removed {
+			res.Removed = append(res.Removed, item.name)
+		}
+	}
+
+	sort.Slice(toRegister, func(i, j int) bool { return toRegister[i].Name < toRegister[j].Name })
+	for _, m := range toRegister {
+		if err := r.registerExternalLazy(m, p.Env); err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("plugin %q: %v", m.Name, err))
+			if changedSet[m.Name] {
+				if _, stillThere := r.Get(m.Name); !stillThere {
+					res.Removed = append(res.Removed, m.Name)
+				}
+			}
+			continue
+		}
+		res.Added = append(res.Added, m.Name)
+	}
+
+	sort.Strings(res.Added)
+	sort.Strings(res.Removed)
+	sort.Strings(res.Kept)
+	return res, nil
+}
+
+// DoctorProfile discovers the manifests referenced by profile p and validates
+// each manifest's required fields and entry resolution without spawning any
+// plugin subprocesses. Entries are returned sorted by plugin name.
+func DoctorProfile(p Profile) ([]DoctorEntry, error) {
+	manifests, discoverErr := DiscoverProfile(p)
+	sort.Slice(manifests, func(i, j int) bool { return manifests[i].Name < manifests[j].Name })
+	entries := make([]DoctorEntry, 0, len(manifests))
+	for _, m := range manifests {
+		e := DoctorEntry{
+			Name:   m.Name,
+			Kind:   m.Kind,
+			Dir:    m.Dir,
+			Entry:  m.Entry,
+			Issues: []string{},
+		}
+		if strings.TrimSpace(m.Name) == "" {
+			e.Issues = append(e.Issues, "missing plugin name")
+		}
+		if strings.TrimSpace(string(m.Kind)) == "" {
+			e.Issues = append(e.Issues, "missing plugin kind")
+		}
+		if strings.TrimSpace(m.Entry) == "" {
+			e.Issues = append(e.Issues, "missing plugin entry")
+		} else if resolved, err := resolveEntry(m); err != nil {
+			e.Issues = append(e.Issues, err.Error())
+		} else {
+			checkPath := resolved
+			if !filepath.IsAbs(checkPath) && strings.ContainsAny(checkPath, `/\`) && m.Dir != "" {
+				checkPath = filepath.Join(m.Dir, filepath.FromSlash(checkPath))
+			}
+			if filepath.IsAbs(checkPath) || strings.ContainsAny(resolved, `/\`) {
+				info, statErr := os.Stat(checkPath)
+				if statErr != nil {
+					e.Issues = append(e.Issues, fmt.Sprintf("plugin entry %q not accessible: %v", m.Entry, statErr))
+				} else if info.IsDir() {
+					e.Issues = append(e.Issues, fmt.Sprintf("plugin entry %q is a directory", m.Entry))
+				}
+			} else if _, lookErr := exec.LookPath(resolved); lookErr != nil {
+				e.Issues = append(e.Issues, fmt.Sprintf("plugin entry %q not found in PATH: %v", m.Entry, lookErr))
+			}
+		}
+		e.OK = len(e.Issues) == 0
+		entries = append(entries, e)
+	}
+	return entries, discoverErr
 }
 
 // --- MCP client for external plugins ---

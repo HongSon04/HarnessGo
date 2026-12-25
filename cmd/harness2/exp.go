@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -81,14 +82,22 @@ func cmdExp(args []string) int {
 		return cmdExpSearch(args[1:])
 	case "add":
 		return cmdExpAdd(args[1:])
+	case "get":
+		return cmdExpGet(args[1:])
 	case "list":
 		return cmdExpList(args[1:])
 	case "forget":
 		return cmdExpForget(args[1:])
+	case "feedback":
+		return cmdExpFeedback(args[1:])
+	case "merge":
+		return cmdExpMerge(args[1:])
 	case "stats":
 		return cmdExpStats(args[1:])
 	case "export":
 		return cmdExpExport(args[1:])
+	case "import":
+		return cmdExpImport(args[1:])
 	case "help", "--help", "-h":
 		expUsage()
 		return 0
@@ -100,20 +109,28 @@ func cmdExp(args []string) int {
 }
 
 func expUsage() {
-	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|list|forget|stats|export> ...
+	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|stats|export|import> ...
 
-  search [--query Q] [--domain D] [--tag T] [--min-confidence high|medium|low] [--limit N] [--json] [query]
+  search [--query Q] [--domain D] [--project P] [--tag T] [--min-confidence high|medium|low] [--limit N] [--compact] [--details] [--json] [query]
       search experience records across domains (or within one domain)
-  add --domain D --cue C --lesson L --evidence E [--task T] [--confidence high|medium|low] [--tags t1,t2] [--edits S] [--id ID]
+  add --domain D --cue C --lesson L --evidence E [--project P] [--task T] [--confidence high|medium|low] [--tags t1,t2] [--links id1,id2] [--edits S] [--id ID]
       save or upsert one experience record (rejects secret-shaped values)
+  get --id ID [--domain D]
+      fetch one experience record by id (searches all domains if --domain is omitted)
   list [--domain D]
       list domain summaries, or all records in one domain
   forget --domain D (--id ID | --all)
       remove one experience record by domain and id, or all records in a domain
+  feedback --id ID --outcome helpful|stale|recalled [--domain D] [--note S]
+      record recall or utility feedback for a lesson (auto-demotes repeated stale entries)
+  merge --from D1 --to D2
+      merge records from domain D1 into D2, removing D1 when empty
   stats
       print JSON summary statistics for the experience store
   export [--domain D] [--format json|jsonl]
       export experience records as a JSON array or JSONL stream
+  import --file PATH [--overwrite]
+      bulk import records from a JSON array or JSONL file (exits 1 if any record is rejected)
 `)
 }
 
@@ -135,16 +152,27 @@ func nextFlagValue(args []string, i int, name string) (string, int, bool, error)
 
 func cmdExpSearch(args []string) int {
 	var (
-		query         string
-		hasQuery      bool
-		domain        string
-		tag           string
-		minConfidence string
-		limit         = expDefaultSearchLimit
-		pos           []string
+		query               string
+		hasQuery            bool
+		domain              string
+		project             string
+		tag                 string
+		minConfidence       string
+		compact             bool
+		includeScoreDetails bool
+		limit               = expDefaultSearchLimit
+		pos                 []string
 	)
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--json" {
+			continue
+		}
+		if args[i] == "--compact" {
+			compact = true
+			continue
+		}
+		if args[i] == "--details" {
+			includeScoreDetails = true
 			continue
 		}
 		if args[i] == "--help" || args[i] == "-h" {
@@ -165,6 +193,14 @@ func cmdExpSearch(args []string) int {
 				return 1
 			}
 			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--project"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			project, i = val, ni
 			continue
 		}
 		if val, ni, ok, err := nextFlagValue(args, i, "--tag"); ok {
@@ -220,11 +256,14 @@ func cmdExpSearch(args []string) int {
 
 	store := expStore()
 	results, err := store.SearchWithOptions(exp.SearchOptions{
-		Query:         query,
-		Domain:        domain,
-		Tag:           tag,
-		MinConfidence: minConfidence,
-		Limit:         limit,
+		Query:               query,
+		Domain:              domain,
+		Project:             project,
+		Tag:                 tag,
+		MinConfidence:       minConfidence,
+		Limit:               limit,
+		Compact:             compact,
+		IncludeScoreDetails: includeScoreDetails,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -232,6 +271,13 @@ func cmdExpSearch(args []string) int {
 	}
 	if results == nil {
 		results = []exp.SearchResult{}
+	}
+	if compact {
+		return printJSON(map[string]any{
+			"store_root": store.Root,
+			"compact":    true,
+			"results":    exp.ToCompact(results),
+		})
 	}
 	return printJSON(map[string]any{
 		"store_root": store.Root,
@@ -241,8 +287,9 @@ func cmdExpSearch(args []string) int {
 
 func cmdExpAdd(args []string) int {
 	var (
-		rec     exp.ExperienceRecord
-		rawTags string
+		rec      exp.ExperienceRecord
+		rawTags  string
+		rawLinks string
 	)
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--help" || args[i] == "-h" {
@@ -254,12 +301,14 @@ func cmdExpAdd(args []string) int {
 			dst  *string
 		}{
 			{"--domain", &rec.Domain},
+			{"--project", &rec.Project},
 			{"--cue", &rec.Cue},
 			{"--lesson", &rec.Lesson},
 			{"--evidence", &rec.Evidence},
 			{"--task", &rec.Task},
 			{"--confidence", &rec.Confidence},
 			{"--tags", &rawTags},
+			{"--links", &rawLinks},
 			{"--edits", &rec.Edits},
 			{"--id", &rec.ID},
 		}
@@ -287,13 +336,234 @@ func cmdExpAdd(args []string) int {
 			}
 		}
 	}
+	if rawLinks != "" {
+		for _, part := range strings.Split(rawLinks, ",") {
+			if link := strings.TrimSpace(part); link != "" {
+				rec.Links = append(rec.Links, link)
+			}
+		}
+	}
 
-	saved, err := expStore().Add(rec)
+	res, err := expStore().AddWithOptions(rec, exp.AddRecordOptions{})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	return printJSON(saved)
+	out := map[string]any{}
+	raw, err := json.Marshal(res.Record)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: encoding record: %v\n", err)
+		return 1
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		fmt.Fprintf(os.Stderr, "error: decoding record: %v\n", err)
+		return 1
+	}
+	out["upserted"] = res.Upserted
+	if len(res.Similar) > 0 {
+		out["similar_hints"] = res.Similar
+	}
+	return printJSON(out)
+}
+
+func cmdExpGet(args []string) int {
+	var (
+		id     string
+		domain string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--id"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			id, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	rec, found, err := expStore().Get(domain, id)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if !found {
+		if strings.TrimSpace(domain) != "" {
+			fmt.Fprintf(os.Stderr, "error: record %q not found in domain %q\n", strings.TrimSpace(id), strings.TrimSpace(domain))
+		} else {
+			fmt.Fprintf(os.Stderr, "error: record %q not found\n", strings.TrimSpace(id))
+		}
+		return 1
+	}
+	return printJSON(rec)
+}
+
+func cmdExpFeedback(args []string) int {
+	var (
+		id      string
+		domain  string
+		outcome string
+		note    string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		flags := []struct {
+			name string
+			dst  *string
+		}{
+			{"--id", &id},
+			{"--domain", &domain},
+			{"--outcome", &outcome},
+			{"--note", &note},
+		}
+		matched := false
+		for _, f := range flags {
+			if val, ni, ok, err := nextFlagValue(args, i, f.name); ok {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				*f.dst, i, matched = val, ni, true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	rec, err := expStore().Feedback(domain, id, outcome, note)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(rec)
+}
+
+func cmdExpMerge(args []string) int {
+	var (
+		from string
+		to   string
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--from"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			from, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--to"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			to, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	report, err := expStore().MergeDomain(from, to)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(report)
+}
+
+func cmdExpImport(args []string) int {
+	var (
+		filePath  string
+		overwrite bool
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--overwrite" {
+			overwrite = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--file"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			filePath, i = val, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	filePath = strings.TrimSpace(filePath)
+	if filePath == "" {
+		fmt.Fprintln(os.Stderr, "error: --file is required")
+		return 1
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: reading %s: %v\n", filePath, err)
+		return 1
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	var records []exp.ExperienceRecord
+	if len(trimmed) > 0 {
+		if trimmed[0] == '[' {
+			if err := json.Unmarshal(trimmed, &records); err != nil {
+				fmt.Fprintf(os.Stderr, "error: parsing JSON array in %s: %v\n", filePath, err)
+				return 1
+			}
+		} else {
+			for idx, line := range strings.Split(string(trimmed), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" {
+					continue
+				}
+				var rec exp.ExperienceRecord
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					fmt.Fprintf(os.Stderr, "error: parsing JSONL line %d in %s: %v\n", idx+1, filePath, err)
+					return 1
+				}
+				records = append(records, rec)
+			}
+		}
+	}
+	report, err := expStore().Import(records, overwrite)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if rc := printJSON(report); rc != 0 {
+		return rc
+	}
+	if report.Rejected > 0 {
+		return 1
+	}
+	return 0
 }
 
 func cmdExpList(args []string) int {

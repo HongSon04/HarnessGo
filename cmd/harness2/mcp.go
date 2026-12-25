@@ -20,7 +20,7 @@ import (
 	"harness2/internal/schedule"
 )
 
-var supportedMCPVersions = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+var supportedMCPVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
 const (
 	defaultMCPVersion         = "2024-11-05"
@@ -139,7 +139,8 @@ func isMutatingTool(name string) bool {
 	}
 	switch name {
 	case "harness2_run", "harness2_judge", "harness2_demo",
-		"harness2_exp_add", "harness2_exp_forget", "harness2_plugin_call":
+		"harness2_exp_add", "harness2_exp_feedback", "harness2_exp_merge", "harness2_exp_forget",
+		"harness2_plugin_call", "harness2_plugin_reload":
 		return true
 	}
 	return false
@@ -151,10 +152,12 @@ type inflightEntry struct {
 }
 
 type mcpServer struct {
-	reg      *plugin.Registry
-	errOut   io.Writer
-	readOnly bool
-	sem      chan struct{}
+	reg               *plugin.Registry
+	errOut            io.Writer
+	profileName       string
+	readOnly          bool
+	sem               chan struct{}
+	negotiatedVersion atomic.Value
 
 	writeMu sync.Mutex
 	out     *bufio.Writer
@@ -163,6 +166,29 @@ type mcpServer struct {
 	inflightMu sync.Mutex
 	nextGen    atomic.Uint64
 	inflight   map[string]inflightEntry
+}
+
+func (s *mcpServer) protocolVersion() string {
+	if v, ok := s.negotiatedVersion.Load().(string); ok && v != "" {
+		return v
+	}
+	return defaultMCPVersion
+}
+
+func supportsStructuredContent(ver string) bool {
+	return ver >= "2025-06-18"
+}
+
+func parseJSONObject(text string) map[string]any {
+	trimmed := bytes.TrimSpace([]byte(text))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil
+	}
+	return obj
 }
 
 func serveMCP(in io.Reader, out io.Writer, errOut io.Writer, reg *plugin.Registry) int {
@@ -178,13 +204,15 @@ func serveMCPWithConfig(in io.Reader, out io.Writer, errOut io.Writer, reg *plug
 		maxConc = defaultMCPMaxConcurrency
 	}
 	srv := &mcpServer{
-		reg:      reg,
-		errOut:   errOut,
-		readOnly: cfg.readOnly,
-		sem:      make(chan struct{}, maxConc),
-		out:      bufio.NewWriter(out),
-		inflight: map[string]inflightEntry{},
+		reg:         reg,
+		errOut:      errOut,
+		profileName: cfg.profileName,
+		readOnly:    cfg.readOnly,
+		sem:         make(chan struct{}, maxConc),
+		out:         bufio.NewWriter(out),
+		inflight:    map[string]inflightEntry{},
 	}
+	srv.negotiatedVersion.Store(defaultMCPVersion)
 
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 1024*1024), 16*1024*1024)
@@ -206,19 +234,22 @@ func serveMCPWithConfig(in io.Reader, out io.Writer, errOut io.Writer, reg *plug
 	return exitCode
 }
 
-func (s *mcpServer) writeResponse(resp *mcpResponse) {
-	if resp == nil {
-		return
-	}
-	data, err := json.Marshal(resp)
+type mcpNotification struct {
+	JSONRPC string `json:"jsonrpc"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+func (s *mcpServer) writeJSONLine(v any, label string) {
+	data, err := json.Marshal(v)
 	if err != nil {
-		fmt.Fprintf(s.errOut, "error: marshaling MCP response: %v\n", err)
+		fmt.Fprintf(s.errOut, "error: marshaling MCP %s: %v\n", label, err)
 		return
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if _, err := s.out.Write(data); err != nil {
-		fmt.Fprintf(s.errOut, "error: writing MCP response: %v\n", err)
+		fmt.Fprintf(s.errOut, "error: writing MCP %s: %v\n", label, err)
 		return
 	}
 	if err := s.out.WriteByte('\n'); err != nil {
@@ -226,8 +257,26 @@ func (s *mcpServer) writeResponse(resp *mcpResponse) {
 		return
 	}
 	if err := s.out.Flush(); err != nil {
-		fmt.Fprintf(s.errOut, "error: flushing MCP response: %v\n", err)
+		fmt.Fprintf(s.errOut, "error: flushing MCP %s: %v\n", label, err)
 	}
+}
+
+func (s *mcpServer) writeResponse(resp *mcpResponse) {
+	if resp == nil {
+		return
+	}
+	s.writeJSONLine(resp, "response")
+}
+
+func (s *mcpServer) writeNotification(method string, params any) {
+	if strings.TrimSpace(method) == "" {
+		return
+	}
+	s.writeJSONLine(&mcpNotification{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  params,
+	}, "notification")
 }
 
 func (s *mcpServer) writeError(id json.RawMessage, code int, msg string) {
@@ -279,11 +328,17 @@ func (s *mcpServer) handleLine(line []byte) {
 
 	switch req.Method {
 	case "initialize":
+		ver := negotiateMCPVersion(req.Params)
+		s.negotiatedVersion.Store(ver)
 		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
-			"protocolVersion": negotiateMCPVersion(req.Params),
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "harness2", "version": version},
-			"instructions":    "harness2: recursive agent harnessing. Experience Library: harness2_exp_search, harness2_exp_add, harness2_exp_list, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report.",
+			"protocolVersion": ver,
+			"capabilities": map[string]any{
+				"tools":     map[string]any{"listChanged": true},
+				"prompts":   map[string]any{"listChanged": false},
+				"resources": map[string]any{"listChanged": false},
+			},
+			"serverInfo":   map[string]any{"name": "harness2", "version": version},
+			"instructions": "harness2: recursive agent harnessing (20 built-in tools, MCP 2025-11-25). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search, compact: true, feedback/merge): harness2_exp_search, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
 		}})
 
 	case "tools/list":
@@ -300,10 +355,34 @@ func (s *mcpServer) handleLine(line []byte) {
 		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 
 	case "resources/list":
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resources": []any{}}})
+		res, errCode, errMsg := mcpResourcesList()
+		if errCode != 0 {
+			s.writeError(req.ID, errCode, errMsg)
+			return
+		}
+		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
+
+	case "resources/templates/list":
+		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resourceTemplates": mcpResourceTemplatesList()}})
+
+	case "resources/read":
+		res, errCode, errMsg := mcpResourcesRead(s.reg, req.Params)
+		if errCode != 0 {
+			s.writeError(req.ID, errCode, errMsg)
+			return
+		}
+		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 
 	case "prompts/list":
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": []any{}}})
+		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": mcpPromptsList()}})
+
+	case "prompts/get":
+		res, errCode, errMsg := mcpPromptsGet(req.Params)
+		if errCode != 0 {
+			s.writeError(req.ID, errCode, errMsg)
+			return
+		}
+		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res})
 
 	default:
 		s.writeError(req.ID, -32601, "method not found: "+req.Method)
@@ -414,6 +493,14 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 		s.inflightMu.Unlock()
 	}
 
+	protoVer := s.protocolVersion()
+	extraEnv := mcpExtraEnv{
+		profileName: s.profileName,
+		notifyToolsChange: func() {
+			s.writeNotification("notifications/tools/list_changed", nil)
+		},
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -437,7 +524,7 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 			text, err = s.callPluginToolSafe(ctx, pluginName, pluginTool, callArgs)
 		} else {
 			var handled bool
-			text, handled, err = mcpCallExtraSafe(ctx, s.reg, p.Name, callArgs)
+			text, handled, err = mcpCallExtraSafe(ctx, s.reg, extraEnv, p.Name, callArgs)
 			if !handled {
 				text, err = callToolSafe(ctx, p.Name, callArgs)
 			}
@@ -453,9 +540,15 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 			}})
 			return
 		}
-		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+		result := map[string]any{
 			"content": []map[string]any{{"type": "text", "text": text}},
-		}})
+		}
+		if supportsStructuredContent(protoVer) {
+			if obj := parseJSONObject(text); obj != nil {
+				result["structuredContent"] = obj
+			}
+		}
+		s.writeResponse(&mcpResponse{JSONRPC: "2.0", ID: id, Result: result})
 	}()
 }
 
@@ -484,11 +577,15 @@ func (s *mcpServer) listAllTools() []map[string]any {
 			if !ok || schema == nil {
 				schema = map[string]any{"type": "object"}
 			}
-			out = append(out, map[string]any{
+			entry := map[string]any{
 				"name":        "plugin__" + m.Name + "__" + tname,
 				"description": desc,
 				"inputSchema": schema,
-			})
+			}
+			if ann, ok := t["annotations"].(map[string]any); ok && ann != nil {
+				entry["annotations"] = ann
+			}
+			out = append(out, entry)
 		}
 	}
 	return out
@@ -567,13 +664,13 @@ func callToolSafe(ctx context.Context, name string, args map[string]any) (text s
 	return callTool(ctx, name, args)
 }
 
-func mcpCallExtraSafe(ctx context.Context, reg *plugin.Registry, name string, args map[string]any) (text string, handled bool, err error) {
+func mcpCallExtraSafe(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, name string, args map[string]any) (text string, handled bool, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			handled, err = true, fmt.Errorf("tool %s panicked: %v", name, r)
 		}
 	}()
-	return mcpCallExtra(ctx, reg, name, args)
+	return mcpCallExtra(ctx, reg, env, name, args)
 }
 
 func isStaticTool(name string) bool {
@@ -589,6 +686,7 @@ func tools() []map[string]any {
 		{
 			"name":        "harness2_demo",
 			"description": "Run the deterministic local demo of the Harness² recursion workflow (no model credentials needed).",
+			"annotations": toolAnnotations("Run Local Demo", false, false, false, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -601,11 +699,13 @@ func tools() []map[string]any {
 		{
 			"name":        "harness2_tasks",
 			"description": "List the demo tasks and their domain.",
+			"annotations": toolAnnotations("List Demo Tasks", true, false, true, false),
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			"name":        "harness2_version",
 			"description": "Return the harness2 build version.",
+			"annotations": toolAnnotations("Get Version", true, false, true, false),
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}

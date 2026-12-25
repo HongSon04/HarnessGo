@@ -2,6 +2,7 @@ package exp
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,14 +25,19 @@ const (
 	experienceFileName = "EXPERIENCE.md"
 	indexFileName      = "INDEX.md"
 
-	defaultSearchLimit  = 10
-	maxSearchLimit      = 50
-	maxCueRunes         = 500
-	maxBodyRunes        = 8192
-	maxTaskRunes        = 200
-	maxTagsCount        = 20
-	maxTagRunes         = 64
-	maxRecordsPerDomain = 1000
+	defaultSearchLimit      = 10
+	maxSearchLimit          = 50
+	defaultSimilarThreshold = 0.65
+	defaultSimilarLimit     = 5
+	maxCueRunes             = 500
+	maxBodyRunes            = 8192
+	maxTaskRunes            = 200
+	maxProjectRunes         = 100
+	maxTagsCount            = 20
+	maxTagRunes             = 64
+	maxLinksCount           = 20
+	maxLinkRunes            = 120
+	maxRecordsPerDomain     = 1000
 )
 
 var (
@@ -56,32 +63,118 @@ var (
 // ExperienceRecord is one persistent, cross-session lesson stored in the
 // experience library.
 type ExperienceRecord struct {
-	ID         string   `json:"id"`
-	Domain     string   `json:"domain"`
-	Task       string   `json:"task,omitempty"`
-	Cue        string   `json:"cue"`
-	Lesson     string   `json:"lesson"`
-	Evidence   string   `json:"evidence"`
-	Confidence string   `json:"confidence"`
-	Tags       []string `json:"tags,omitempty"`
-	Edits      string   `json:"edits,omitempty"`
-	CreatedAt  string   `json:"created_at"`
-	UpdatedAt  string   `json:"updated_at"`
+	ID             string   `json:"id"`
+	Domain         string   `json:"domain"`
+	Project        string   `json:"project,omitempty"`
+	Task           string   `json:"task,omitempty"`
+	Cue            string   `json:"cue"`
+	Lesson         string   `json:"lesson"`
+	Evidence       string   `json:"evidence"`
+	Confidence     string   `json:"confidence"`
+	Tags           []string `json:"tags,omitempty"`
+	Links          []string `json:"links,omitempty"`
+	Edits          string   `json:"edits,omitempty"`
+	Hits           int      `json:"hits,omitempty"`
+	HelpfulCount   int      `json:"helpful_count,omitempty"`
+	StaleCount     int      `json:"stale_count,omitempty"`
+	LastRecalledAt string   `json:"last_recalled_at,omitempty"`
+	CreatedAt      string   `json:"created_at"`
+	UpdatedAt      string   `json:"updated_at"`
 }
 
 // SearchResult pairs a matched ExperienceRecord with its relevance score.
 type SearchResult struct {
-	Record ExperienceRecord `json:"record"`
-	Score  float64          `json:"score"`
+	Record  ExperienceRecord `json:"record"`
+	Score   float64          `json:"score"`
+	Details *ScoreDetails    `json:"details,omitempty"`
+}
+
+// CompactSearchResult is a token-efficient projection of SearchResult.
+type CompactSearchResult struct {
+	ID           string   `json:"id"`
+	Domain       string   `json:"domain"`
+	Project      string   `json:"project,omitempty"`
+	Cue          string   `json:"cue"`
+	Lesson       string   `json:"lesson"`
+	Confidence   string   `json:"confidence"`
+	Tags         []string `json:"tags,omitempty"`
+	Score        float64  `json:"score"`
+	Hits         int      `json:"hits,omitempty"`
+	HelpfulCount int      `json:"helpful_count,omitempty"`
+	StaleCount   int      `json:"stale_count,omitempty"`
+	UpdatedAt    string   `json:"updated_at"`
+}
+
+// ToCompact converts full search results into compact projections.
+func ToCompact(results []SearchResult) []CompactSearchResult {
+	out := make([]CompactSearchResult, 0, len(results))
+	for _, r := range results {
+		out = append(out, CompactSearchResult{
+			ID:           r.Record.ID,
+			Domain:       r.Record.Domain,
+			Project:      r.Record.Project,
+			Cue:          r.Record.Cue,
+			Lesson:       r.Record.Lesson,
+			Confidence:   r.Record.Confidence,
+			Tags:         cloneStrings(r.Record.Tags),
+			Score:        r.Score,
+			Hits:         r.Record.Hits,
+			HelpfulCount: r.Record.HelpfulCount,
+			StaleCount:   r.Record.StaleCount,
+			UpdatedAt:    r.Record.UpdatedAt,
+		})
+	}
+	return out
 }
 
 // SearchOptions configures filtered searching across the experience library.
 type SearchOptions struct {
-	Query         string `json:"query,omitempty"`
-	Domain        string `json:"domain,omitempty"`
-	Tag           string `json:"tag,omitempty"`
-	MinConfidence string `json:"min_confidence,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
+	Query               string `json:"query,omitempty"`
+	Domain              string `json:"domain,omitempty"`
+	Project             string `json:"project,omitempty"`
+	Tag                 string `json:"tag,omitempty"`
+	MinConfidence       string `json:"min_confidence,omitempty"`
+	Limit               int    `json:"limit,omitempty"`
+	Compact             bool   `json:"compact,omitempty"`
+	IncludeScoreDetails bool   `json:"include_score_details,omitempty"`
+}
+
+// AddRecordOptions configures AddWithOptions behavior.
+type AddRecordOptions struct {
+	SkipSimilarCheck bool `json:"skip_similar_check,omitempty"`
+}
+
+// SimilarHint reports a potential near-duplicate record detected on write.
+type SimilarHint struct {
+	ID         string  `json:"id"`
+	Domain     string  `json:"domain"`
+	Cue        string  `json:"cue"`
+	Similarity float64 `json:"similarity"`
+}
+
+// AddResult summarizes the outcome of AddWithOptions.
+type AddResult struct {
+	Record   ExperienceRecord `json:"record"`
+	Upserted bool             `json:"upserted"`
+	Similar  []SimilarHint    `json:"similar,omitempty"`
+}
+
+// MergeReport summarizes a MergeDomain operation.
+type MergeReport struct {
+	From    string `json:"from"`
+	To      string `json:"to"`
+	Moved   int    `json:"moved"`
+	Merged  int    `json:"merged"`
+	Skipped int    `json:"skipped"`
+}
+
+// ImportReport summarizes a bulk Import operation.
+type ImportReport struct {
+	Added    int      `json:"added"`
+	Updated  int      `json:"updated"`
+	Skipped  int      `json:"skipped"`
+	Rejected int      `json:"rejected"`
+	Errors   []string `json:"errors,omitempty"`
 }
 
 // StoreStats summarizes overall counts and domain metadata for a Store.
@@ -89,6 +182,10 @@ type StoreStats struct {
 	DomainCount  int             `json:"domain_count"`
 	TotalRecords int             `json:"total_records"`
 	ByConfidence map[string]int  `json:"by_confidence"`
+	Projects     map[string]int  `json:"projects,omitempty"`
+	TotalHits    int             `json:"total_hits"`
+	TotalHelpful int             `json:"total_helpful"`
+	TotalStale   int             `json:"total_stale"`
 	Domains      []DomainSummary `json:"domains"`
 }
 
@@ -109,8 +206,10 @@ type DomainSummary struct {
 //	<root>/<domainDir>/records.json
 //	<root>/<domainDir>/EXPERIENCE.md
 type Store struct {
-	Root string
-	mu   sync.Mutex
+	Root    string
+	mu      sync.RWMutex
+	cacheMu sync.Mutex // always acquired after mu, never before
+	cache   map[string]*cachedDomain
 }
 
 // NewStore creates a Store backed by root.
@@ -122,127 +221,90 @@ func NewStore(root string) *Store {
 // within the domain), and persists rec. It regenerates both the domain's
 // EXPERIENCE.md and the root INDEX.md.
 func (s *Store) Add(rec ExperienceRecord) (ExperienceRecord, error) {
+	res, err := s.AddWithOptions(rec, AddRecordOptions{})
+	return res.Record, err
+}
+
+// AddWithOptions validates, upserts, and persists rec under both in-process
+// and cross-process locks, optionally returning near-duplicate hints.
+func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (AddResult, error) {
+	normRec, dirName, dirPath, err := s.validateAndNormalizeRecord(rec)
+	if err != nil {
+		return AddResult{}, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	rec.ID = strings.TrimSpace(rec.ID)
-	rec.Domain = strings.TrimSpace(rec.Domain)
-	rec.Task = strings.TrimSpace(rec.Task)
-	rec.Cue = strings.TrimSpace(rec.Cue)
-	rec.Lesson = strings.TrimSpace(rec.Lesson)
-	rec.Evidence = strings.TrimSpace(rec.Evidence)
-	rec.Edits = strings.TrimSpace(rec.Edits)
-
-	dirName, dirPath, err := s.resolveDomainDir(rec.Domain)
+	fl, err := s.acquireFileLock()
 	if err != nil {
-		return ExperienceRecord{}, err
+		return AddResult{}, err
 	}
-	if rec.Cue == "" {
-		return ExperienceRecord{}, errors.New("cue is required")
-	}
-	if rec.Lesson == "" {
-		return ExperienceRecord{}, errors.New("lesson is required")
-	}
-	if rec.Evidence == "" {
-		return ExperienceRecord{}, errors.New("evidence is required")
-	}
+	defer fl.unlock()
 
-	if utf8.RuneCountInString(rec.Cue) > maxCueRunes {
-		return ExperienceRecord{}, fmt.Errorf("cue exceeds maximum length of %d characters", maxCueRunes)
-	}
-	if utf8.RuneCountInString(rec.Lesson) > maxBodyRunes {
-		return ExperienceRecord{}, fmt.Errorf("lesson exceeds maximum length of %d characters", maxBodyRunes)
-	}
-	if utf8.RuneCountInString(rec.Evidence) > maxBodyRunes {
-		return ExperienceRecord{}, fmt.Errorf("evidence exceeds maximum length of %d characters", maxBodyRunes)
-	}
-	if utf8.RuneCountInString(rec.Edits) > maxBodyRunes {
-		return ExperienceRecord{}, fmt.Errorf("edits exceeds maximum length of %d characters", maxBodyRunes)
-	}
-	if utf8.RuneCountInString(rec.Task) > maxTaskRunes {
-		return ExperienceRecord{}, fmt.Errorf("task exceeds maximum length of %d characters", maxTaskRunes)
-	}
-
-	if err := rejectSecrets("task", rec.Task); err != nil {
-		return ExperienceRecord{}, err
-	}
-	if err := rejectSecrets("cue", rec.Cue); err != nil {
-		return ExperienceRecord{}, err
-	}
-	if err := rejectSecrets("lesson", rec.Lesson); err != nil {
-		return ExperienceRecord{}, err
-	}
-	if err := rejectSecrets("evidence", rec.Evidence); err != nil {
-		return ExperienceRecord{}, err
-	}
-	if err := rejectSecrets("edits", rec.Edits); err != nil {
-		return ExperienceRecord{}, err
-	}
-
-	conf, err := normalizeConfidence(rec.Confidence)
+	recPath := filepath.Join(dirPath, recordsFileName)
+	records, snap, err := readRecordsFileWithStat(recPath)
 	if err != nil {
-		return ExperienceRecord{}, err
-	}
-	rec.Confidence = conf
-	rec.Tags = normalizeTags(rec.Tags)
-	if len(rec.Tags) > maxTagsCount {
-		return ExperienceRecord{}, fmt.Errorf("tags exceeds maximum count of %d items", maxTagsCount)
-	}
-	for _, tag := range rec.Tags {
-		if utf8.RuneCountInString(tag) > maxTagRunes {
-			return ExperienceRecord{}, fmt.Errorf("tag exceeds maximum length of %d characters", maxTagRunes)
-		}
-		if err := rejectSecrets("tag", tag); err != nil {
-			return ExperienceRecord{}, err
-		}
-	}
-
-	if rec.ID == "" {
-		rec.ID = generateRecordID(rec.Domain, rec.Cue)
-	}
-
-	records, err := readRecordsFile(filepath.Join(dirPath, recordsFileName))
-	if err != nil {
-		return ExperienceRecord{}, err
+		return AddResult{}, err
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	matchIdx := -1
-	for i, existing := range records {
-		if existing.ID == rec.ID || strings.EqualFold(strings.TrimSpace(existing.Cue), rec.Cue) {
-			matchIdx = i
-			break
-		}
-	}
+	matchIdx := findMatchingRecord(records, normRec.ID, normRec.Cue)
+	upserted := matchIdx >= 0
 
-	if matchIdx >= 0 {
+	if upserted {
 		existing := records[matchIdx]
-		rec.ID = existing.ID
+		normRec.ID = existing.ID
 		if strings.TrimSpace(existing.CreatedAt) != "" {
-			rec.CreatedAt = existing.CreatedAt
+			normRec.CreatedAt = existing.CreatedAt
 		} else {
-			rec.CreatedAt = now
+			normRec.CreatedAt = now
 		}
-		rec.UpdatedAt = now
-		records[matchIdx] = rec
+		normRec.UpdatedAt = now
+		if normRec.Project == "" {
+			normRec.Project = existing.Project
+		}
+		if len(normRec.Links) == 0 && len(existing.Links) > 0 {
+			normRec.Links = cloneStrings(existing.Links)
+		}
+		normRec.Hits = maxInt(normRec.Hits, existing.Hits)
+		normRec.HelpfulCount = maxInt(normRec.HelpfulCount, existing.HelpfulCount)
+		normRec.StaleCount = maxInt(normRec.StaleCount, existing.StaleCount)
+		if normRec.LastRecalledAt == "" {
+			normRec.LastRecalledAt = existing.LastRecalledAt
+		}
+		records[matchIdx] = normRec
 	} else {
 		if len(records) >= maxRecordsPerDomain {
-			return ExperienceRecord{}, fmt.Errorf("domain %q exceeds maximum limit of %d records", rec.Domain, maxRecordsPerDomain)
+			return AddResult{}, fmt.Errorf("domain %q exceeds maximum limit of %d records", normRec.Domain, maxRecordsPerDomain)
 		}
-		rec.CreatedAt = now
-		rec.UpdatedAt = now
-		records = append(records, rec)
+		normRec.CreatedAt = now
+		normRec.UpdatedAt = now
+		records = append(records, normRec)
 	}
 
 	sortRecordsByUpdatedDesc(records)
 
-	if err := s.writeDomainFiles(dirName, dirPath, rec.Domain, records); err != nil {
-		return ExperienceRecord{}, err
+	if err := s.writeDomainFiles(dirName, dirPath, normRec.Domain, records, &snap); err != nil {
+		return AddResult{}, err
 	}
+	s.setCachedDomain(dirName, records, recPath)
 	if err := s.rebuildIndexLocked(); err != nil {
-		return ExperienceRecord{}, err
+		return AddResult{}, err
 	}
-	return rec, nil
+
+	res := AddResult{
+		Record:   cloneRecord(normRec),
+		Upserted: upserted,
+	}
+	if !opts.SkipSimilarCheck {
+		hints, err := s.findSimilarHintsLocked(dirName, normRec.ID, normRec.Cue, defaultSimilarThreshold, defaultSimilarLimit)
+		if err != nil {
+			return AddResult{}, err
+		}
+		res.Similar = hints
+	}
+	return res, nil
 }
 
 // Search searches records in domain (or across all domains if domain is empty)
@@ -255,11 +317,11 @@ func (s *Store) Search(query, domain string, limit int) ([]SearchResult, error) 
 	})
 }
 
-// SearchWithOptions searches records applying optional domain, tag, and
-// minimum confidence filters.
+// SearchWithOptions searches records applying optional domain, project, tag,
+// and minimum confidence filters using hybrid BM25F + trigram RRF + ACT-R.
 func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
 	limit := opts.Limit
 	if limit <= 0 {
@@ -277,10 +339,11 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 		minConfRank = confidenceRank(normConf)
 	}
 	filterTag := strings.ToLower(strings.TrimSpace(opts.Tag))
+	filterProject := strings.TrimSpace(opts.Project)
 
 	trimmedDomain := strings.TrimSpace(opts.Domain)
 	var targetDirName string
-	var records []ExperienceRecord
+	var entries []*cachedDomain
 
 	if trimmedDomain != "" {
 		dirName, dirPath, err := s.resolveDomainDir(trimmedDomain)
@@ -288,60 +351,437 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 			return nil, err
 		}
 		targetDirName = dirName
-		recs, err := readRecordsFile(filepath.Join(dirPath, recordsFileName))
+		entry, err := s.loadDomainCachedEntry(dirName, filepath.Join(dirPath, recordsFileName))
 		if err != nil {
 			return nil, err
 		}
-		records = recs
+		if entry == nil || len(entry.docs) == 0 {
+			return []SearchResult{}, nil
+		}
+		entries = []*cachedDomain{entry}
 	} else {
-		all, err := s.readAllDomainRecordsLocked()
+		var err error
+		entries, err = s.readAllDomainEntriesCachedLocked()
 		if err != nil {
 			return nil, err
 		}
-		for _, entry := range all {
-			records = append(records, entry.records...)
+		if len(entries) == 0 {
+			return []SearchResult{}, nil
 		}
 	}
 
-	if filterTag != "" || minConfRank > 0 {
-		filtered := make([]ExperienceRecord, 0, len(records))
-		for _, rec := range records {
-			if minConfRank > 0 && confidenceRank(rec.Confidence) < minConfRank {
-				continue
-			}
-			if filterTag != "" && !recordHasTag(rec, filterTag) {
-				continue
-			}
-			filtered = append(filtered, rec)
+	hasFilter := filterTag != "" || filterProject != "" || minConfRank > 0
+	var filtered []*indexedRecord
+	if hasFilter {
+		total := 0
+		for _, e := range entries {
+			total += len(e.docs)
 		}
-		records = filtered
+		filtered = make([]*indexedRecord, 0, total)
+		for _, e := range entries {
+			for i := range e.docs {
+				d := &e.docs[i]
+				if minConfRank > 0 && d.confRank < minConfRank {
+					continue
+				}
+				if filterProject != "" && !strings.EqualFold(d.projectTrim, filterProject) {
+					continue
+				}
+				if filterTag != "" && !d.hasTagLower(filterTag) {
+					continue
+				}
+				filtered = append(filtered, d)
+			}
+		}
+		if len(filtered) == 0 {
+			return []SearchResult{}, nil
+		}
 	}
 
-	qNorm := strings.ToLower(strings.TrimSpace(opts.Query))
-	if qNorm == "" {
-		sortRecordsByUpdatedDesc(records)
-		results := make([]SearchResult, 0, minInt(limit, len(records)))
-		for i := 0; i < len(records) && i < limit; i++ {
-			results = append(results, SearchResult{
-				Record: records[i],
+	qTrim := strings.TrimSpace(opts.Query)
+	if qTrim == "" {
+		if !hasFilter && len(entries) == 1 {
+			docs := entries[0].docs
+			outN := minInt(limit, len(docs))
+			results := make([]SearchResult, outN)
+			for i := 0; i < outN; i++ {
+				results[i] = SearchResult{
+					Record: cloneRecord(docs[i].rec),
+					Score:  1.0,
+				}
+			}
+			return results, nil
+		}
+		docs := filtered
+		if !hasFilter {
+			total := 0
+			for _, e := range entries {
+				total += len(e.docs)
+			}
+			docs = make([]*indexedRecord, 0, total)
+			for _, e := range entries {
+				for i := range e.docs {
+					docs = append(docs, &e.docs[i])
+				}
+			}
+		}
+		slices.SortStableFunc(docs, func(a, b *indexedRecord) int {
+			if c := compareIndexedTimestampsDesc(a, b); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.rec.ID, b.rec.ID)
+		})
+		outN := minInt(limit, len(docs))
+		results := make([]SearchResult, outN)
+		for i := 0; i < outN; i++ {
+			results[i] = SearchResult{
+				Record: cloneRecord(docs[i].rec),
 				Score:  1.0,
-			})
+			}
 		}
 		return results, nil
 	}
 
-	tokens := tokenize(qNorm)
-	results := make([]SearchResult, 0)
-	for _, rec := range records {
-		score := scoreRecord(rec, qNorm, tokens, targetDirName)
-		if score > 0 {
-			results = append(results, SearchResult{
-				Record: rec,
-				Score:  score,
-			})
+	return rankIndexedHybrid(entries, filtered, hasFilter, qTrim, targetDirName, limit, opts.IncludeScoreDetails), nil
+}
+
+// Get retrieves a single record by id within domain (or across all domains
+// when domain is empty).
+func (s *Store) Get(domain, id string) (ExperienceRecord, bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ExperienceRecord{}, false, errors.New("id is required")
+	}
+	trimmedDomain := strings.TrimSpace(domain)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if trimmedDomain != "" {
+		dirName, dirPath, err := s.resolveDomainDir(trimmedDomain)
+		if err != nil {
+			return ExperienceRecord{}, false, err
+		}
+		entry, err := s.loadDomainCachedEntry(dirName, filepath.Join(dirPath, recordsFileName))
+		if err != nil {
+			return ExperienceRecord{}, false, err
+		}
+		if entry != nil {
+			for i := range entry.docs {
+				if entry.docs[i].rec.ID == id {
+					return cloneRecord(entry.docs[i].rec), true, nil
+				}
+			}
+		}
+		return ExperienceRecord{}, false, nil
+	}
+
+	entries, err := s.readAllDomainEntriesCachedLocked()
+	if err != nil {
+		return ExperienceRecord{}, false, err
+	}
+	for _, e := range entries {
+		for i := range e.docs {
+			if e.docs[i].rec.ID == id {
+				return cloneRecord(e.docs[i].rec), true, nil
+			}
+		}
+	}
+	return ExperienceRecord{}, false, nil
+}
+
+// Feedback records recall/utility feedback ("helpful", "stale", or "recalled")
+// for a record, adjusting ACT-R usage counters and auto-demoting confidence on
+// repeated stale feedback.
+func (s *Store) Feedback(domain, id, outcome, note string) (ExperienceRecord, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ExperienceRecord{}, errors.New("id is required")
+	}
+	outcome = strings.ToLower(strings.TrimSpace(outcome))
+	switch outcome {
+	case "helpful", "stale", "recalled":
+	default:
+		return ExperienceRecord{}, fmt.Errorf("invalid feedback outcome %q: must be helpful, stale, or recalled", outcome)
+	}
+	note = strings.TrimSpace(note)
+	if err := rejectSecrets("note", note); err != nil {
+		return ExperienceRecord{}, err
+	}
+
+	trimmedDomain := strings.TrimSpace(domain)
+	var preDirName, preDirPath string
+	if trimmedDomain != "" {
+		var err error
+		preDirName, preDirPath, err = s.resolveDomainDir(trimmedDomain)
+		if err != nil {
+			return ExperienceRecord{}, err
 		}
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if trimmedDomain != "" {
+		if _, err := os.Stat(filepath.Join(preDirPath, recordsFileName)); os.IsNotExist(err) {
+			return ExperienceRecord{}, fmt.Errorf("record %q not found in domain %q", id, trimmedDomain)
+		}
+	} else {
+		if _, err := os.Stat(s.Root); os.IsNotExist(err) {
+			return ExperienceRecord{}, fmt.Errorf("record %q not found", id)
+		}
+	}
+
+	fl, err := s.acquireFileLock()
+	if err != nil {
+		return ExperienceRecord{}, err
+	}
+	defer fl.unlock()
+
+	var targetDirName, targetDirPath string
+	var records []ExperienceRecord
+	var snap diskSnapshot
+	matchIdx := -1
+
+	if trimmedDomain != "" {
+		targetDirName, targetDirPath = preDirName, preDirPath
+		records, snap, err = readRecordsFileWithStat(filepath.Join(targetDirPath, recordsFileName))
+		if err != nil {
+			return ExperienceRecord{}, err
+		}
+		for i, rec := range records {
+			if rec.ID == id {
+				matchIdx = i
+				break
+			}
+		}
+	} else {
+		entries, readErr := os.ReadDir(s.Root)
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
+				return ExperienceRecord{}, fmt.Errorf("record %q not found", id)
+			}
+			return ExperienceRecord{}, readErr
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			dName := entry.Name()
+			dPath := filepath.Join(s.Root, dName)
+			recs, dSnap, loadErr := readRecordsFileWithStat(filepath.Join(dPath, recordsFileName))
+			if loadErr != nil {
+				return ExperienceRecord{}, loadErr
+			}
+			for i, rec := range recs {
+				if rec.ID == id {
+					targetDirName, targetDirPath = dName, dPath
+					records, snap, matchIdx = recs, dSnap, i
+					break
+				}
+			}
+			if matchIdx >= 0 {
+				break
+			}
+		}
+	}
+
+	if matchIdx < 0 {
+		if trimmedDomain != "" {
+			return ExperienceRecord{}, fmt.Errorf("record %q not found in domain %q", id, trimmedDomain)
+		}
+		return ExperienceRecord{}, fmt.Errorf("record %q not found", id)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	rec := records[matchIdx]
+	rec.Hits++
+	rec.LastRecalledAt = now
+	switch outcome {
+	case "helpful":
+		rec.HelpfulCount++
+	case "stale":
+		rec.StaleCount++
+		if rec.StaleCount >= 3 {
+			rec.Confidence = "low"
+		} else if rec.StaleCount >= 2 && strings.EqualFold(strings.TrimSpace(rec.Confidence), "high") {
+			rec.Confidence = "medium"
+		}
+	}
+
+	if note != "" {
+		appended := rec.Evidence + "\n[feedback:" + outcome + "] " + singleLine(note)
+		if utf8.RuneCountInString(appended) <= maxBodyRunes {
+			rec.Evidence = appended
+		}
+	}
+	records[matchIdx] = rec
+
+	displayDomain := strings.TrimSpace(records[0].Domain)
+	if displayDomain == "" {
+		displayDomain = strings.TrimSpace(rec.Domain)
+	}
+	if displayDomain == "" {
+		displayDomain = targetDirName
+	}
+
+	recPath := filepath.Join(targetDirPath, recordsFileName)
+	if err := s.writeDomainFiles(targetDirName, targetDirPath, displayDomain, records, &snap); err != nil {
+		return ExperienceRecord{}, err
+	}
+	s.setCachedDomain(targetDirName, records, recPath)
+	if err := s.rebuildIndexLocked(); err != nil {
+		return ExperienceRecord{}, err
+	}
+	return cloneRecord(rec), nil
+}
+
+// MergeDomain merges records from fromDomain into toDomain, consolidating
+// matching ID or case-insensitive Cue entries and removing fromDomain if empty.
+func (s *Store) MergeDomain(fromDomain, toDomain string) (MergeReport, error) {
+	fromClean := strings.TrimSpace(fromDomain)
+	toClean := strings.TrimSpace(toDomain)
+	fromDir, fromPath, err := s.resolveDomainDir(fromClean)
+	if err != nil {
+		return MergeReport{}, err
+	}
+	toDir, toPath, err := s.resolveDomainDir(toClean)
+	if err != nil {
+		return MergeReport{}, err
+	}
+	if fromDir == toDir {
+		return MergeReport{}, fmt.Errorf("cannot merge domain %q into itself", fromClean)
+	}
+
+	report := MergeReport{From: fromClean, To: toClean}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fromRecPath := filepath.Join(fromPath, recordsFileName)
+	if _, err := os.Stat(fromRecPath); os.IsNotExist(err) {
+		return report, nil
+	}
+
+	fl, err := s.acquireFileLock()
+	if err != nil {
+		return MergeReport{}, err
+	}
+	defer fl.unlock()
+
+	fromRecs, fromSnap, err := readRecordsFileWithStat(fromRecPath)
+	if err != nil {
+		return MergeReport{}, err
+	}
+	if len(fromRecs) == 0 {
+		return report, nil
+	}
+
+	toRecPath := filepath.Join(toPath, recordsFileName)
+	toRecs, toSnap, err := readRecordsFileWithStat(toRecPath)
+	if err != nil {
+		return MergeReport{}, err
+	}
+
+	keptFrom := make([]ExperienceRecord, 0)
+	for _, src := range fromRecs {
+		matchIdx := findMatchingRecord(toRecs, src.ID, src.Cue)
+		if matchIdx >= 0 {
+			toRecs[matchIdx] = mergeRecord(toRecs[matchIdx], src, toClean)
+			report.Merged++
+			continue
+		}
+		if len(toRecs) >= maxRecordsPerDomain {
+			keptFrom = append(keptFrom, src)
+			report.Skipped++
+			continue
+		}
+		moved := cloneRecord(src)
+		moved.Domain = toClean
+		toRecs = append(toRecs, moved)
+		report.Moved++
+	}
+
+	if report.Moved > 0 || report.Merged > 0 {
+		sortRecordsByUpdatedDesc(toRecs)
+		if err := s.writeDomainFiles(toDir, toPath, toClean, toRecs, &toSnap); err != nil {
+			return MergeReport{}, err
+		}
+		s.setCachedDomain(toDir, toRecs, toRecPath)
+	}
+
+	if len(keptFrom) == 0 {
+		if err := verifyDiskSnapshot(fromRecPath, fromSnap); err != nil {
+			return MergeReport{}, err
+		}
+		if err := s.removeDomainFiles(fromDir, fromPath); err != nil {
+			return MergeReport{}, err
+		}
+	} else if len(keptFrom) != len(fromRecs) {
+		sortRecordsByUpdatedDesc(keptFrom)
+		if err := s.writeDomainFiles(fromDir, fromPath, fromClean, keptFrom, &fromSnap); err != nil {
+			return MergeReport{}, err
+		}
+		s.setCachedDomain(fromDir, keptFrom, fromRecPath)
+	}
+
+	if err := s.rebuildIndexLocked(); err != nil {
+		return MergeReport{}, err
+	}
+	return report, nil
+}
+
+// FindSimilar finds records whose Cue has Jaccard token similarity >= threshold
+// against cue, using code-aware diacritic-folded tokens.
+func (s *Store) FindSimilar(domain, cue string, threshold float64, limit int) ([]SearchResult, error) {
+	if threshold <= 0 {
+		threshold = defaultSimilarThreshold
+	}
+	if limit <= 0 {
+		limit = defaultSimilarLimit
+	} else if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+	qSet := tokenSet(tokenizeCodeAware(cue))
+	if len(qSet) == 0 {
+		return []SearchResult{}, nil
+	}
+
+	trimmedDomain := strings.TrimSpace(domain)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var records []ExperienceRecord
+	if trimmedDomain != "" {
+		dirName, dirPath, err := s.resolveDomainDir(trimmedDomain)
+		if err != nil {
+			return nil, err
+		}
+		records, err = s.loadDomainCached(dirName, filepath.Join(dirPath, recordsFileName))
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		buckets, err := s.readAllDomainRecordsCachedLocked()
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range buckets {
+			records = append(records, b.records...)
+		}
+	}
+
+	results := make([]SearchResult, 0)
+	for _, rec := range records {
+		sim := jaccardSimilarity(qSet, tokenSet(tokenizeCodeAware(rec.Cue)))
+		if sim >= threshold {
+			results = append(results, SearchResult{
+				Record: cloneRecord(rec),
+				Score:  roundScore(sim),
+			})
+		}
+	}
 	sort.SliceStable(results, func(i, j int) bool {
 		if results[i].Score != results[j].Score {
 			return results[i].Score > results[j].Score
@@ -351,19 +791,153 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 		}
 		return results[i].Record.ID < results[j].Record.ID
 	})
-
 	if len(results) > limit {
 		results = results[:limit]
 	}
 	return results, nil
 }
 
-// Stats returns aggregate statistics across all domains in the store.
-func (s *Store) Stats() (StoreStats, error) {
+// Import validates and secret-checks records in bulk, inserting new entries and
+// skipping existing ID/Cue matches unless overwrite is true.
+func (s *Store) Import(records []ExperienceRecord, overwrite bool) (ImportReport, error) {
+	var report ImportReport
+	if len(records) == 0 {
+		return report, nil
+	}
+
+	type validatedEntry struct {
+		rec     ExperienceRecord
+		dirName string
+		dirPath string
+	}
+	grouped := make(map[string][]validatedEntry)
+	var dirOrder []string
+
+	for i, raw := range records {
+		normRec, dirName, dirPath, err := s.validateAndNormalizeRecord(raw)
+		if err != nil {
+			report.Rejected++
+			report.Errors = append(report.Errors, fmt.Sprintf("record %d: %v", i, err))
+			continue
+		}
+		if _, exists := grouped[dirName]; !exists {
+			dirOrder = append(dirOrder, dirName)
+		}
+		grouped[dirName] = append(grouped[dirName], validatedEntry{
+			rec:     normRec,
+			dirName: dirName,
+			dirPath: dirPath,
+		})
+	}
+
+	if len(dirOrder) == 0 {
+		return report, nil
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	buckets, err := s.readAllDomainRecordsLocked()
+	fl, err := s.acquireFileLock()
+	if err != nil {
+		return report, err
+	}
+	defer fl.unlock()
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	anyChanged := false
+
+	for _, dirName := range dirOrder {
+		entries := grouped[dirName]
+		dirPath := entries[0].dirPath
+		recPath := filepath.Join(dirPath, recordsFileName)
+		existing, snap, err := readRecordsFileWithStat(recPath)
+		if err != nil {
+			return report, err
+		}
+
+		domainChanged := false
+		for _, entry := range entries {
+			in := entry.rec
+			matchIdx := findMatchingRecord(existing, in.ID, in.Cue)
+			if matchIdx >= 0 {
+				if !overwrite {
+					report.Skipped++
+					continue
+				}
+				old := existing[matchIdx]
+				in.ID = old.ID
+				if strings.TrimSpace(in.CreatedAt) == "" {
+					if strings.TrimSpace(old.CreatedAt) != "" {
+						in.CreatedAt = old.CreatedAt
+					} else {
+						in.CreatedAt = now
+					}
+				}
+				if _, parseErr := parseTimestamp(in.UpdatedAt); parseErr != nil {
+					in.UpdatedAt = now
+				}
+				if in.Hits == 0 {
+					in.Hits = old.Hits
+				}
+				if in.HelpfulCount == 0 {
+					in.HelpfulCount = old.HelpfulCount
+				}
+				if in.StaleCount == 0 {
+					in.StaleCount = old.StaleCount
+				}
+				if in.LastRecalledAt == "" {
+					in.LastRecalledAt = old.LastRecalledAt
+				}
+				existing[matchIdx] = in
+				report.Updated++
+				domainChanged = true
+				continue
+			}
+
+			if len(existing) >= maxRecordsPerDomain {
+				report.Rejected++
+				report.Errors = append(report.Errors, fmt.Sprintf("domain %q exceeds maximum limit of %d records", in.Domain, maxRecordsPerDomain))
+				continue
+			}
+			if _, parseErr := parseTimestamp(in.CreatedAt); parseErr != nil {
+				in.CreatedAt = now
+			}
+			if _, parseErr := parseTimestamp(in.UpdatedAt); parseErr != nil {
+				in.UpdatedAt = now
+			}
+			existing = append(existing, in)
+			report.Added++
+			domainChanged = true
+		}
+
+		if domainChanged {
+			sortRecordsByUpdatedDesc(existing)
+			displayDomain := strings.TrimSpace(existing[0].Domain)
+			if displayDomain == "" {
+				displayDomain = dirName
+			}
+			if err := s.writeDomainFiles(dirName, dirPath, displayDomain, existing, &snap); err != nil {
+				return report, err
+			}
+			s.setCachedDomain(dirName, existing, recPath)
+			anyChanged = true
+		}
+	}
+
+	if anyChanged {
+		if err := s.rebuildIndexLocked(); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
+}
+
+// Stats returns aggregate statistics across all domains in the store.
+func (s *Store) Stats() (StoreStats, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	buckets, err := s.readAllDomainRecordsCachedLocked()
 	if err != nil {
 		return StoreStats{}, err
 	}
@@ -372,7 +946,12 @@ func (s *Store) Stats() (StoreStats, error) {
 		"medium": 0,
 		"low":    0,
 	}
+	var projects map[string]int
 	total := 0
+	totalHits := 0
+	totalHelpful := 0
+	totalStale := 0
+
 	for _, b := range buckets {
 		total += len(b.records)
 		for _, rec := range b.records {
@@ -383,12 +962,25 @@ func (s *Store) Stats() (StoreStats, error) {
 			default:
 				byConf["medium"]++
 			}
+			if p := strings.TrimSpace(rec.Project); p != "" {
+				if projects == nil {
+					projects = make(map[string]int)
+				}
+				projects[p]++
+			}
+			totalHits += rec.Hits
+			totalHelpful += rec.HelpfulCount
+			totalStale += rec.StaleCount
 		}
 	}
 	return StoreStats{
 		DomainCount:  len(buckets),
 		TotalRecords: total,
 		ByConfidence: byConf,
+		Projects:     projects,
+		TotalHits:    totalHits,
+		TotalHelpful: totalHelpful,
+		TotalStale:   totalStale,
 		Domains:      buildDomainSummaries(buckets),
 	}, nil
 }
@@ -396,28 +988,31 @@ func (s *Store) Stats() (StoreStats, error) {
 // ListDomains returns summaries for all non-empty domains, sorted by domain
 // name. It returns a non-nil empty slice when the store is empty or missing.
 func (s *Store) ListDomains() ([]DomainSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	return s.listDomainsLocked()
+	buckets, err := s.readAllDomainRecordsCachedLocked()
+	if err != nil {
+		return nil, err
+	}
+	return buildDomainSummaries(buckets), nil
 }
 
 // ListDomain returns all records in domain sorted by UpdatedAt descending. It
 // returns a non-nil empty slice when the domain has no records or does not
 // exist yet.
 func (s *Store) ListDomain(domain string) ([]ExperienceRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 
-	_, dirPath, err := s.resolveDomainDir(domain)
+	dirName, dirPath, err := s.resolveDomainDir(domain)
 	if err != nil {
 		return nil, err
 	}
-	records, err := readRecordsFile(filepath.Join(dirPath, recordsFileName))
+	records, err := s.loadDomainCached(dirName, filepath.Join(dirPath, recordsFileName))
 	if err != nil {
 		return nil, err
 	}
-	sortRecordsByUpdatedDesc(records)
 	if records == nil {
 		return []ExperienceRecord{}, nil
 	}
@@ -428,9 +1023,6 @@ func (s *Store) ListDomain(domain string) ([]ExperienceRecord, error) {
 // files (or removes the domain directory cleanly if empty), and regenerates
 // INDEX.md. It returns true when a record was removed.
 func (s *Store) Forget(domain, id string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	dirName, dirPath, err := s.resolveDomainDir(domain)
 	if err != nil {
 		return false, err
@@ -440,8 +1032,21 @@ func (s *Store) Forget(domain, id string) (bool, error) {
 		return false, errors.New("id is required")
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	recordsPath := filepath.Join(dirPath, recordsFileName)
-	records, err := readRecordsFile(recordsPath)
+	if _, err := os.Stat(recordsPath); os.IsNotExist(err) {
+		return false, nil
+	}
+
+	fl, err := s.acquireFileLock()
+	if err != nil {
+		return false, err
+	}
+	defer fl.unlock()
+
+	records, snap, err := readRecordsFileWithStat(recordsPath)
 	if err != nil {
 		return false, err
 	}
@@ -463,17 +1068,11 @@ func (s *Store) Forget(domain, id string) (bool, error) {
 	}
 
 	if len(kept) == 0 {
-		if err := removeIfExists(recordsPath); err != nil {
+		if err := verifyDiskSnapshot(recordsPath, snap); err != nil {
 			return false, err
 		}
-		if err := removeIfExists(filepath.Join(dirPath, experienceFileName)); err != nil {
+		if err := s.removeDomainFiles(dirName, dirPath); err != nil {
 			return false, err
-		}
-		if err := os.Remove(dirPath); err != nil && !os.IsNotExist(err) {
-			// Leave directory if it contains unrelated files (e.g. legacy Library entries).
-			if entries, readErr := os.ReadDir(dirPath); readErr != nil || len(entries) == 0 {
-				return false, err
-			}
 		}
 	} else {
 		sortRecordsByUpdatedDesc(kept)
@@ -481,9 +1080,10 @@ func (s *Store) Forget(domain, id string) (bool, error) {
 		if strings.TrimSpace(displayDomain) == "" {
 			displayDomain = strings.TrimSpace(domain)
 		}
-		if err := s.writeDomainFiles(dirName, dirPath, displayDomain, kept); err != nil {
+		if err := s.writeDomainFiles(dirName, dirPath, displayDomain, kept, &snap); err != nil {
 			return false, err
 		}
+		s.setCachedDomain(dirName, kept, recordsPath)
 	}
 
 	if err := s.rebuildIndexLocked(); err != nil {
@@ -496,16 +1096,26 @@ func (s *Store) Forget(domain, id string) (bool, error) {
 // when empty, and regenerates INDEX.md. It returns the number of removed
 // records.
 func (s *Store) ForgetDomain(domain string) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	_, dirPath, err := s.resolveDomainDir(domain)
+	dirName, dirPath, err := s.resolveDomainDir(domain)
 	if err != nil {
 		return 0, err
 	}
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	recordsPath := filepath.Join(dirPath, recordsFileName)
-	records, err := readRecordsFile(recordsPath)
+	if _, err := os.Stat(recordsPath); os.IsNotExist(err) {
+		return 0, nil
+	}
+
+	fl, err := s.acquireFileLock()
+	if err != nil {
+		return 0, err
+	}
+	defer fl.unlock()
+
+	records, snap, err := readRecordsFileWithStat(recordsPath)
 	if err != nil {
 		return 0, err
 	}
@@ -513,16 +1123,11 @@ func (s *Store) ForgetDomain(domain string) (int, error) {
 		return 0, nil
 	}
 
-	if err := removeIfExists(recordsPath); err != nil {
+	if err := verifyDiskSnapshot(recordsPath, snap); err != nil {
 		return 0, err
 	}
-	if err := removeIfExists(filepath.Join(dirPath, experienceFileName)); err != nil {
+	if err := s.removeDomainFiles(dirName, dirPath); err != nil {
 		return 0, err
-	}
-	if err := os.Remove(dirPath); err != nil && !os.IsNotExist(err) {
-		if entries, readErr := os.ReadDir(dirPath); readErr != nil || len(entries) == 0 {
-			return 0, err
-		}
 	}
 	if err := s.rebuildIndexLocked(); err != nil {
 		return 0, err
@@ -534,6 +1139,229 @@ type domainBucket struct {
 	dirName string
 	domain  string
 	records []ExperienceRecord
+}
+
+func (s *Store) validateAndNormalizeRecord(rec ExperienceRecord) (ExperienceRecord, string, string, error) {
+	rec.ID = strings.TrimSpace(rec.ID)
+	rec.Domain = strings.TrimSpace(rec.Domain)
+	rec.Project = strings.TrimSpace(rec.Project)
+	rec.Task = strings.TrimSpace(rec.Task)
+	rec.Cue = strings.TrimSpace(rec.Cue)
+	rec.Lesson = strings.TrimSpace(rec.Lesson)
+	rec.Evidence = strings.TrimSpace(rec.Evidence)
+	rec.Edits = strings.TrimSpace(rec.Edits)
+	rec.LastRecalledAt = strings.TrimSpace(rec.LastRecalledAt)
+	rec.Hits = maxInt(rec.Hits, 0)
+	rec.HelpfulCount = maxInt(rec.HelpfulCount, 0)
+	rec.StaleCount = maxInt(rec.StaleCount, 0)
+
+	dirName, dirPath, err := s.resolveDomainDir(rec.Domain)
+	if err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	if rec.Cue == "" {
+		return ExperienceRecord{}, "", "", errors.New("cue is required")
+	}
+	if rec.Lesson == "" {
+		return ExperienceRecord{}, "", "", errors.New("lesson is required")
+	}
+	if rec.Evidence == "" {
+		return ExperienceRecord{}, "", "", errors.New("evidence is required")
+	}
+
+	if utf8.RuneCountInString(rec.Cue) > maxCueRunes {
+		return ExperienceRecord{}, "", "", fmt.Errorf("cue exceeds maximum length of %d characters", maxCueRunes)
+	}
+	if utf8.RuneCountInString(rec.Lesson) > maxBodyRunes {
+		return ExperienceRecord{}, "", "", fmt.Errorf("lesson exceeds maximum length of %d characters", maxBodyRunes)
+	}
+	if utf8.RuneCountInString(rec.Evidence) > maxBodyRunes {
+		return ExperienceRecord{}, "", "", fmt.Errorf("evidence exceeds maximum length of %d characters", maxBodyRunes)
+	}
+	if utf8.RuneCountInString(rec.Edits) > maxBodyRunes {
+		return ExperienceRecord{}, "", "", fmt.Errorf("edits exceeds maximum length of %d characters", maxBodyRunes)
+	}
+	if utf8.RuneCountInString(rec.Task) > maxTaskRunes {
+		return ExperienceRecord{}, "", "", fmt.Errorf("task exceeds maximum length of %d characters", maxTaskRunes)
+	}
+	if utf8.RuneCountInString(rec.Project) > maxProjectRunes {
+		return ExperienceRecord{}, "", "", fmt.Errorf("project exceeds maximum length of %d characters", maxProjectRunes)
+	}
+
+	if err := rejectSecrets("project", rec.Project); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	if err := rejectSecrets("task", rec.Task); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	if err := rejectSecrets("cue", rec.Cue); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	if err := rejectSecrets("lesson", rec.Lesson); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	if err := rejectSecrets("evidence", rec.Evidence); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	if err := rejectSecrets("edits", rec.Edits); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+
+	conf, err := normalizeConfidence(rec.Confidence)
+	if err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	rec.Confidence = conf
+
+	rec.Tags = normalizeTags(rec.Tags)
+	if len(rec.Tags) > maxTagsCount {
+		return ExperienceRecord{}, "", "", fmt.Errorf("tags exceeds maximum count of %d items", maxTagsCount)
+	}
+	for _, tag := range rec.Tags {
+		if utf8.RuneCountInString(tag) > maxTagRunes {
+			return ExperienceRecord{}, "", "", fmt.Errorf("tag exceeds maximum length of %d characters", maxTagRunes)
+		}
+		if err := rejectSecrets("tag", tag); err != nil {
+			return ExperienceRecord{}, "", "", err
+		}
+	}
+
+	rec.Links = normalizeLinks(rec.Links)
+	if len(rec.Links) > maxLinksCount {
+		return ExperienceRecord{}, "", "", fmt.Errorf("links exceeds maximum count of %d items", maxLinksCount)
+	}
+	for _, link := range rec.Links {
+		if utf8.RuneCountInString(link) > maxLinkRunes {
+			return ExperienceRecord{}, "", "", fmt.Errorf("link exceeds maximum length of %d characters", maxLinkRunes)
+		}
+		if err := rejectSecrets("link", link); err != nil {
+			return ExperienceRecord{}, "", "", err
+		}
+	}
+
+	if rec.ID == "" {
+		rec.ID = generateRecordID(rec.Domain, rec.Cue)
+	}
+	return rec, dirName, dirPath, nil
+}
+
+func findMatchingRecord(records []ExperienceRecord, id, cue string) int {
+	trimmedCue := strings.TrimSpace(cue)
+	for i, existing := range records {
+		if existing.ID == id || strings.EqualFold(strings.TrimSpace(existing.Cue), trimmedCue) {
+			return i
+		}
+	}
+	return -1
+}
+
+func mergeRecord(dst, src ExperienceRecord, toDomain string) ExperienceRecord {
+	merged := cloneRecord(dst)
+	merged.Domain = toDomain
+	if src.CreatedAt != "" && (merged.CreatedAt == "" || compareTimestampsDesc(src.CreatedAt, merged.CreatedAt) > 0) {
+		merged.CreatedAt = src.CreatedAt
+	}
+	if src.UpdatedAt != "" && (merged.UpdatedAt == "" || compareTimestampsDesc(src.UpdatedAt, merged.UpdatedAt) < 0) {
+		merged.UpdatedAt = src.UpdatedAt
+	}
+	if src.LastRecalledAt != "" && (merged.LastRecalledAt == "" || compareTimestampsDesc(src.LastRecalledAt, merged.LastRecalledAt) < 0) {
+		merged.LastRecalledAt = src.LastRecalledAt
+	}
+	merged.Hits += maxInt(src.Hits, 0)
+	merged.HelpfulCount += maxInt(src.HelpfulCount, 0)
+	merged.StaleCount += maxInt(src.StaleCount, 0)
+
+	if confidenceRank(src.Confidence) > confidenceRank(merged.Confidence) {
+		merged.Confidence = src.Confidence
+	}
+	if merged.Project == "" && src.Project != "" {
+		merged.Project = src.Project
+	}
+	if merged.Task == "" && src.Task != "" {
+		merged.Task = src.Task
+	}
+	if utf8.RuneCountInString(src.Lesson) > utf8.RuneCountInString(merged.Lesson) {
+		merged.Lesson = src.Lesson
+	}
+	if utf8.RuneCountInString(src.Evidence) > utf8.RuneCountInString(merged.Evidence) {
+		merged.Evidence = src.Evidence
+	}
+	if utf8.RuneCountInString(src.Edits) > utf8.RuneCountInString(merged.Edits) {
+		merged.Edits = src.Edits
+	}
+	tags := normalizeTags(append(append([]string{}, merged.Tags...), src.Tags...))
+	if len(tags) > maxTagsCount {
+		tags = tags[:maxTagsCount]
+	}
+	merged.Tags = tags
+	links := normalizeLinks(append(append([]string{}, merged.Links...), src.Links...))
+	if len(links) > maxLinksCount {
+		links = links[:maxLinksCount]
+	}
+	merged.Links = links
+	return merged
+}
+
+func (s *Store) findSimilarHintsLocked(excludeDir, excludeID, cue string, threshold float64, limit int) ([]SimilarHint, error) {
+	qSet := tokenSet(tokenizeCodeAware(cue))
+	if len(qSet) == 0 {
+		return nil, nil
+	}
+	buckets, err := s.readAllDomainRecordsCachedLocked()
+	if err != nil {
+		return nil, err
+	}
+	hints := make([]SimilarHint, 0)
+	for _, b := range buckets {
+		for _, cand := range b.records {
+			if b.dirName == excludeDir && cand.ID == excludeID {
+				continue
+			}
+			sim := jaccardSimilarity(qSet, tokenSet(tokenizeCodeAware(cand.Cue)))
+			if sim >= threshold {
+				hints = append(hints, SimilarHint{
+					ID:         cand.ID,
+					Domain:     cand.Domain,
+					Cue:        cand.Cue,
+					Similarity: roundScore(sim),
+				})
+			}
+		}
+	}
+	if len(hints) == 0 {
+		return nil, nil
+	}
+	sort.SliceStable(hints, func(i, j int) bool {
+		if hints[i].Similarity != hints[j].Similarity {
+			return hints[i].Similarity > hints[j].Similarity
+		}
+		if hints[i].Domain != hints[j].Domain {
+			return hints[i].Domain < hints[j].Domain
+		}
+		return hints[i].ID < hints[j].ID
+	})
+	if len(hints) > limit {
+		hints = hints[:limit]
+	}
+	return hints, nil
+}
+
+func (s *Store) removeDomainFiles(dirName, dirPath string) error {
+	recordsPath := filepath.Join(dirPath, recordsFileName)
+	if err := removeIfExists(recordsPath); err != nil {
+		return err
+	}
+	if err := removeIfExists(filepath.Join(dirPath, experienceFileName)); err != nil {
+		return err
+	}
+	s.deleteCachedDomain(dirName)
+	if err := os.Remove(dirPath); err != nil && !os.IsNotExist(err) {
+		// Leave directory if it contains unrelated files (e.g. legacy Library entries).
+		if entries, readErr := os.ReadDir(dirPath); readErr != nil || len(entries) == 0 {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) resolveDomainDir(rawDomain string) (string, string, error) {
@@ -711,28 +1539,36 @@ func normalizeConfidence(raw string) (string, error) {
 	}
 }
 
-func normalizeTags(tags []string) []string {
-	if len(tags) == 0 {
+func normalizeUniqueStrings(items []string) []string {
+	if len(items) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(tags))
-	out := make([]string, 0, len(tags))
-	for _, raw := range tags {
-		tag := strings.TrimSpace(raw)
-		if tag == "" {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		item := strings.TrimSpace(raw)
+		if item == "" {
 			continue
 		}
-		key := strings.ToLower(tag)
+		key := strings.ToLower(item)
 		if _, exists := seen[key]; exists {
 			continue
 		}
 		seen[key] = struct{}{}
-		out = append(out, tag)
+		out = append(out, item)
 	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+func normalizeTags(tags []string) []string {
+	return normalizeUniqueStrings(tags)
+}
+
+func normalizeLinks(links []string) []string {
+	return normalizeUniqueStrings(links)
 }
 
 func generateRecordID(domain, cue string) string {
@@ -798,72 +1634,24 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-func (s *Store) writeDomainFiles(dirName, dirPath, domain string, records []ExperienceRecord) error {
+func (s *Store) writeDomainFiles(dirName, dirPath, domain string, records []ExperienceRecord, expected *diskSnapshot) error {
 	_ = dirName
+	recPath := filepath.Join(dirPath, recordsFileName)
+	if expected != nil {
+		if err := verifyDiskSnapshot(recPath, *expected); err != nil {
+			return err
+		}
+	}
 	payload, err := json.MarshalIndent(records, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode records: %w", err)
 	}
 	payload = append(payload, '\n')
-	if err := writeFileAtomic(filepath.Join(dirPath, recordsFileName), payload); err != nil {
+	if err := writeFileAtomic(recPath, payload); err != nil {
 		return err
 	}
 	md := renderExperienceMD(domain, records)
 	return writeFileAtomic(filepath.Join(dirPath, experienceFileName), []byte(md))
-}
-
-func (s *Store) readAllDomainRecordsLocked() ([]domainBucket, error) {
-	entries, err := os.ReadDir(s.Root)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return []domainBucket{}, nil
-		}
-		return nil, err
-	}
-
-	buckets := make([]domainBucket, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		dirName := entry.Name()
-		recPath := filepath.Join(s.Root, dirName, recordsFileName)
-		if _, err := os.Stat(recPath); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, err
-		}
-		records, err := readRecordsFile(recPath)
-		if err != nil {
-			return nil, err
-		}
-		if len(records) == 0 {
-			continue
-		}
-		sortRecordsByUpdatedDesc(records)
-		displayDomain := strings.TrimSpace(records[0].Domain)
-		if displayDomain == "" {
-			displayDomain = dirName
-		}
-		buckets = append(buckets, domainBucket{
-			dirName: dirName,
-			domain:  displayDomain,
-			records: records,
-		})
-	}
-	sort.Slice(buckets, func(i, j int) bool {
-		return buckets[i].domain < buckets[j].domain
-	})
-	return buckets, nil
-}
-
-func (s *Store) listDomainsLocked() ([]DomainSummary, error) {
-	buckets, err := s.readAllDomainRecordsLocked()
-	if err != nil {
-		return nil, err
-	}
-	return buildDomainSummaries(buckets), nil
 }
 
 func buildDomainSummaries(buckets []domainBucket) []DomainSummary {
@@ -894,7 +1682,7 @@ func (s *Store) rebuildIndexLocked() error {
 	if strings.TrimSpace(s.Root) == "" {
 		return errors.New("store root is required")
 	}
-	buckets, err := s.readAllDomainRecordsLocked()
+	buckets, err := s.readAllDomainRecordsCachedLocked()
 	if err != nil {
 		return err
 	}
@@ -921,11 +1709,28 @@ func renderExperienceMD(domain string, records []ExperienceRecord) string {
 		b.WriteString(fmt.Sprintf("- **id**: `%s`\n", rec.ID))
 		b.WriteString(fmt.Sprintf("- **confidence**: %s\n", rec.Confidence))
 		b.WriteString(fmt.Sprintf("- **updated_at**: %s\n", rec.UpdatedAt))
+		if rec.Project != "" {
+			b.WriteString(fmt.Sprintf("- **project**: %s\n", singleLine(rec.Project)))
+		}
 		if rec.Task != "" {
 			b.WriteString(fmt.Sprintf("- **task**: %s\n", singleLine(rec.Task)))
 		}
 		if len(rec.Tags) > 0 {
-			b.WriteString(fmt.Sprintf("- **tags**: %s\n", strings.Join(rec.Tags, ", ")))
+			safeTags := make([]string, len(rec.Tags))
+			for i, t := range rec.Tags {
+				safeTags[i] = singleLine(t)
+			}
+			b.WriteString(fmt.Sprintf("- **tags**: %s\n", strings.Join(safeTags, ", ")))
+		}
+		if len(rec.Links) > 0 {
+			safeLinks := make([]string, len(rec.Links))
+			for i, l := range rec.Links {
+				safeLinks[i] = singleLine(l)
+			}
+			b.WriteString(fmt.Sprintf("- **links**: %s\n", strings.Join(safeLinks, ", ")))
+		}
+		if rec.Hits > 0 || rec.HelpfulCount > 0 || rec.StaleCount > 0 {
+			b.WriteString(fmt.Sprintf("- **stats**: hits=%d, helpful=%d, stale=%d\n", rec.Hits, rec.HelpfulCount, rec.StaleCount))
 		}
 		b.WriteString(fmt.Sprintf("- **lesson**: %s\n", rec.Lesson))
 		b.WriteString(fmt.Sprintf("- **evidence**: %s\n", rec.Evidence))
@@ -960,6 +1765,30 @@ func renderIndexMD(buckets []domainBucket) string {
 		out.WriteString(fmt.Sprintf("- records: %d\n", len(b.records)))
 		out.WriteString(fmt.Sprintf("- updated_at: %s\n", b.records[0].UpdatedAt))
 		out.WriteString(fmt.Sprintf("- file: `%s/%s`\n", b.dirName, experienceFileName))
+
+		var hits, helpful, stale int
+		seenProj := make(map[string]struct{})
+		var projects []string
+		for _, rec := range b.records {
+			hits += rec.Hits
+			helpful += rec.HelpfulCount
+			stale += rec.StaleCount
+			if p := singleLine(rec.Project); p != "" {
+				key := strings.ToLower(p)
+				if _, ok := seenProj[key]; !ok {
+					seenProj[key] = struct{}{}
+					projects = append(projects, p)
+				}
+			}
+		}
+		if len(projects) > 0 {
+			sort.Strings(projects)
+			out.WriteString(fmt.Sprintf("- projects: %s\n", strings.Join(projects, ", ")))
+		}
+		if hits > 0 || helpful > 0 || stale > 0 {
+			out.WriteString(fmt.Sprintf("- stats: hits=%d, helpful=%d, stale=%d\n", hits, helpful, stale))
+		}
+
 		cues := make([]string, 0, 3)
 		for _, rec := range b.records {
 			if c := singleLine(rec.Cue); c != "" {
@@ -1041,122 +1870,6 @@ func containsMatch(text, tok string) bool {
 		_, size := utf8.DecodeRuneInString(text[start:])
 		offset = start + size
 	}
-}
-
-func tokenize(s string) []string {
-	s = strings.ToLower(s)
-	var tokens []string
-	seen := make(map[string]struct{})
-	var cur strings.Builder
-	var cjk []rune
-
-	add := func(tok string) {
-		if tok == "" {
-			return
-		}
-		if _, exists := seen[tok]; exists {
-			return
-		}
-		seen[tok] = struct{}{}
-		tokens = append(tokens, tok)
-	}
-
-	flushWord := func() {
-		if cur.Len() == 0 {
-			return
-		}
-		tok := strings.Trim(cur.String(), "_-")
-		cur.Reset()
-		if utf8.RuneCountInString(tok) < 2 {
-			return
-		}
-		add(tok)
-	}
-
-	flushCJK := func() {
-		if len(cjk) == 0 {
-			return
-		}
-		if len(cjk) == 1 {
-			add(string(cjk))
-		} else {
-			for i := 0; i < len(cjk)-1; i++ {
-				add(string(cjk[i : i+2]))
-			}
-		}
-		cjk = cjk[:0]
-	}
-
-	for _, r := range s {
-		if isCJKRune(r) {
-			flushWord()
-			cjk = append(cjk, r)
-		} else if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' {
-			flushCJK()
-			cur.WriteRune(r)
-		} else {
-			flushWord()
-			flushCJK()
-		}
-	}
-	flushWord()
-	flushCJK()
-	return tokens
-}
-
-func scoreRecord(rec ExperienceRecord, qNorm string, tokens []string, targetDirName string) float64 {
-	cueL := strings.ToLower(rec.Cue)
-	lessonL := strings.ToLower(rec.Lesson)
-	taskL := strings.ToLower(rec.Task)
-	evidenceL := strings.ToLower(rec.Evidence)
-	tagsL := strings.ToLower(strings.Join(rec.Tags, " "))
-	domainL := strings.ToLower(strings.TrimSpace(rec.Domain))
-
-	var score float64
-	for _, tok := range tokens {
-		if containsMatch(cueL, tok) {
-			score += 3.0
-		}
-		if tagsL != "" && containsMatch(tagsL, tok) {
-			score += 2.5
-		}
-		if containsMatch(lessonL, tok) {
-			score += 2.0
-		}
-		if taskL != "" && containsMatch(taskL, tok) {
-			score += 1.5
-		}
-		if containsMatch(evidenceL, tok) {
-			score += 1.0
-		}
-	}
-
-	if qNorm != "" {
-		if containsMatch(cueL, qNorm) {
-			score += 2.0
-		}
-		if containsMatch(lessonL, qNorm) {
-			score += 1.0
-		}
-	}
-
-	if targetDirName == "" && domainL != "" && qNorm != "" && (qNorm == domainL || containsMatch(qNorm, domainL)) {
-		score += 1.5
-	}
-
-	if score == 0 {
-		return 0
-	}
-
-	switch strings.ToLower(strings.TrimSpace(rec.Confidence)) {
-	case "high":
-		score *= 1.2
-	case "low":
-		score *= 0.85
-	default:
-		score *= 1.0
-	}
-	return score
 }
 
 func sortRecordsByUpdatedDesc(records []ExperienceRecord) {

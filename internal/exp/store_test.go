@@ -564,16 +564,34 @@ func TestStoreFixesCJKWordBoundaryDomainBonusTimestampsIDSecrets(t *testing.T) {
 		}
 
 		// Single filtered domain must NOT add the constant +1.5 domain bonus.
-		// goRec: cue token "go" (+3.0) + lesson token "go" (+2.0) + cue phrase "go" (+2.0) + lesson phrase "go" (+1.0) = 8.0.
-		filtered, err := s.Search("go", "go", 10)
+		filtered, err := s.SearchWithOptions(SearchOptions{
+			Query:               "go",
+			Domain:              "go",
+			IncludeScoreDetails: true,
+		})
 		if err != nil {
 			t.Fatalf("Search go in domain go: %v", err)
 		}
 		if len(filtered) != 1 {
 			t.Fatalf("expected 1 filtered result, got %d", len(filtered))
 		}
-		if filtered[0].Score != 8.0 {
-			t.Fatalf("filtered single-domain score = %.2f, want 8.00 (no +1.5 constant bonus)", filtered[0].Score)
+		if filtered[0].Details == nil || filtered[0].Details.DomainBonus != 0 {
+			t.Fatalf("expected zero DomainBonus for single-domain search, got details=%+v", filtered[0].Details)
+		}
+		if filtered[0].Score <= 0 {
+			t.Fatalf("expected positive score for single-domain 'go' search, got %.4f", filtered[0].Score)
+		}
+
+		// Cross-domain search MUST add the +1.5 domain bonus only when domain matches.
+		crossGo, err := s.SearchWithOptions(SearchOptions{
+			Query:               "go",
+			IncludeScoreDetails: true,
+		})
+		if err != nil {
+			t.Fatalf("cross-domain Search go: %v", err)
+		}
+		if len(crossGo) != 1 || crossGo[0].Details == nil || crossGo[0].Details.DomainBonus != 1.5 {
+			t.Fatalf("expected cross-domain DomainBonus=1.5 on goRec, got %+v", crossGo)
 		}
 	})
 
@@ -1046,5 +1064,723 @@ func setRecordTimestamps(t *testing.T, path string, updates map[string]string) {
 	}
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatalf("WriteFile %s: %v", path, err)
+	}
+}
+
+func TestCodeAwareTokenizerAndDiacriticFolding(t *testing.T) {
+	cases := []struct {
+		input string
+		want  []string
+	}{
+		{"speaker_confidence", []string{"speaker_confidence", "speaker", "confidence"}},
+		{"re-engine", []string{"re-engine", "re", "engine"}},
+		{"ScanSession", []string{"scansession", "scan", "session"}},
+		{"XMLParser", []string{"xmlparser", "xml", "parser"}},
+		{"getHTTPURL", []string{"gethttpurl", "get", "http", "url"}},
+		{"OnceLock::get_or_init", []string{"oncelock", "once", "lock", "get_or_init", "get", "or", "init"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			got := tokenizeCodeAware(tc.input)
+			gotSet := tokenSet(got)
+			for _, w := range tc.want {
+				if _, ok := gotSet[w]; !ok {
+					t.Fatalf("tokenizeCodeAware(%q) = %v, missing token %q", tc.input, got, w)
+				}
+			}
+		})
+	}
+
+	folded := foldDiacritics("Lỗi mã hóa Đ/đ — ĂẮẰẲẴẶ ÂẤẦẨẪẬ ÊẾỀỂỄỆ ÔỐỒỔỖỘ ƠỚỜỞỠỢ ƯỨỪỬỮỰ ÝỲỶỸỴ àáâãäåçèéêëìíîïñòóôõöùúûüýÿ")
+	for _, want := range []string{"loi ma hoa d/d", "aaaaaa aaaaaa eeeeee oooooo oooooo uuuuuu yyyyy", "aaaaaaceeeeiiiinooooouuuuyy"} {
+		if !strings.Contains(folded, want) {
+			t.Fatalf("foldDiacritics missing %q in %q", want, folded)
+		}
+	}
+
+	// NFD combining marks should also fold cleanly.
+	nfd := foldDiacritics("Tie\u0302\u0301ng Vie\u0323\u0302t")
+	if nfd != "tieng viet" {
+		t.Fatalf("NFD foldDiacritics got %q, want %q", nfd, "tieng viet")
+	}
+
+	// Cross-script Vietnamese search without diacritics and Đ/đ -> d.
+	s := NewStore(t.TempDir())
+	vnRec, err := s.Add(ExperienceRecord{
+		Domain:   "i18n",
+		Cue:      "Sửa lỗi mã hóa Đ/đ khi xuất CSV",
+		Lesson:   "Dùng UTF-8 chuẩn hóa NFC cho dữ liệu tiếng Việt",
+		Evidence: "Đọc đúng trên Excel và Linux",
+	})
+	if err != nil {
+		t.Fatalf("Add vnRec: %v", err)
+	}
+	for _, q := range []string{"loi ma hoa d", "loi ma hoa d/d", "tieng viet"} {
+		res, err := s.Search(q, "", 5)
+		if err != nil {
+			t.Fatalf("Search %q: %v", q, err)
+		}
+		if len(res) != 1 || res[0].Record.ID != vnRec.ID {
+			t.Fatalf("Search %q: got %+v, want %s", q, res, vnRec.ID)
+		}
+	}
+}
+
+func TestSearchEditsBM25FIDFAndTrigramFuzzy(t *testing.T) {
+	s := NewStore(t.TempDir())
+
+	// Edits field indexing + camelCase/:: matching.
+	editsRec, err := s.Add(ExperienceRecord{
+		Domain:   "rust",
+		Cue:      "Cache static config once",
+		Lesson:   "Avoid repeated file reads",
+		Evidence: "Cut startup latency",
+		Edits:    "Replaced lazy_static with OnceLock::get_or_init inside ScanSession",
+	})
+	if err != nil {
+		t.Fatalf("Add editsRec: %v", err)
+	}
+	resEdits, err := s.Search("get_or_init scansession", "rust", 5)
+	if err != nil {
+		t.Fatalf("Search edits: %v", err)
+	}
+	if len(resEdits) != 1 || resEdits[0].Record.ID != editsRec.ID {
+		t.Fatalf("expected editsRec match, got %+v", resEdits)
+	}
+
+	// BM25F IDF: rare token in short doc must beat noisy long doc containing common tokens.
+	rareRec, err := s.Add(ExperienceRecord{
+		Domain:   "idf",
+		Cue:      "Fix zxqrare token leak",
+		Lesson:   "Reset zxqrare cache state",
+		Evidence: "Verified clean",
+	})
+	if err != nil {
+		t.Fatalf("Add rareRec: %v", err)
+	}
+	noisyRec, err := s.Add(ExperienceRecord{
+		Domain:   "idf",
+		Cue:      "Generic error handling retry timeout error",
+		Lesson:   strings.Repeat("error timeout retry handler fallback ", 20) + "zxqrare",
+		Evidence: strings.Repeat("error logs observed ", 15),
+	})
+	if err != nil {
+		t.Fatalf("Add noisyRec: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := s.Add(ExperienceRecord{
+			Domain:   "idf",
+			Cue:      "Common error timeout issue " + string(rune('a'+i)),
+			Lesson:   "Retry error timeout safely",
+			Evidence: "Reduced error rate",
+		}); err != nil {
+			t.Fatalf("Add filler %d: %v", i, err)
+		}
+	}
+	idfRes, err := s.Search("zxqrare error", "idf", 10)
+	if err != nil {
+		t.Fatalf("Search IDF: %v", err)
+	}
+	if len(idfRes) < 2 || idfRes[0].Record.ID != rareRec.ID {
+		t.Fatalf("expected rareRec (%s) to rank first over noisyRec (%s), got %+v", rareRec.ID, noisyRec.ID, idfRes)
+	}
+
+	// Trigram fuzzy matcher catches 1-2 char typos while exact BM25F outranks fuzzy-only.
+	target, err := s.Add(ExperienceRecord{
+		Domain:   "fuzzy",
+		Cue:      "Deadlock in postgres migration",
+		Lesson:   "Order row locks deterministically",
+		Evidence: "Zero hangs",
+	})
+	if err != nil {
+		t.Fatalf("Add target: %v", err)
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "fuzzy",
+		Cue:      "Retry HTTP 429 rate limit",
+		Lesson:   "Apply exponential backoff jitter",
+		Evidence: "Clean recovery",
+	}); err != nil {
+		t.Fatalf("Add distractor: %v", err)
+	}
+
+	typoRes, err := s.SearchWithOptions(SearchOptions{
+		Query:               "deadlok",
+		Domain:              "fuzzy",
+		IncludeScoreDetails: true,
+	})
+	if err != nil {
+		t.Fatalf("Search typo: %v", err)
+	}
+	if len(typoRes) != 1 || typoRes[0].Record.ID != target.ID || typoRes[0].Score <= 0 {
+		t.Fatalf("expected target via fuzzy typo match, got %+v", typoRes)
+	}
+	if typoRes[0].Details == nil || typoRes[0].Details.BM25F != 0 || typoRes[0].Details.TrigramDice <= 0 {
+		t.Fatalf("expected fuzzy-only details, got %+v", typoRes[0].Details)
+	}
+
+	exactRes, err := s.Search("deadlock", "fuzzy", 5)
+	if err != nil {
+		t.Fatalf("Search exact: %v", err)
+	}
+	if len(exactRes) != 1 || exactRes[0].Score <= typoRes[0].Score {
+		t.Fatalf("expected exact BM25F score (%.4f) > fuzzy-only score (%.4f)", exactRes[0].Score, typoRes[0].Score)
+	}
+
+	// Unrelated query produces zero false matches.
+	none, err := s.Search("kubernetes helm chart", "fuzzy", 5)
+	if err != nil {
+		t.Fatalf("Search unrelated: %v", err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("expected 0 results for unrelated query, got %+v", none)
+	}
+}
+
+func TestFeedbackAndACTRDemotion(t *testing.T) {
+	s := NewStore(t.TempDir())
+	rec, err := s.Add(ExperienceRecord{
+		Domain:     "db",
+		Cue:        "Avoid N+1 queries in order list",
+		Lesson:     "Preload line items in one batch query",
+		Evidence:   "Latency dropped 85%",
+		Confidence: "high",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	before, err := s.Search("order list", "db", 5)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("Search before: %+v err=%v", before, err)
+	}
+
+	// Helpful feedback raises score and records hit + note.
+	rHelp, err := s.Feedback("db", rec.ID, "helpful", "Saved 400ms on prod checkout")
+	if err != nil {
+		t.Fatalf("Feedback helpful: %v", err)
+	}
+	if rHelp.Hits != 1 || rHelp.HelpfulCount != 1 || rHelp.LastRecalledAt == "" {
+		t.Fatalf("unexpected helpful counters: %+v", rHelp)
+	}
+	if !strings.Contains(rHelp.Evidence, "[feedback:helpful] Saved 400ms on prod checkout") {
+		t.Fatalf("expected feedback note in evidence, got %q", rHelp.Evidence)
+	}
+	afterHelp, err := s.Search("order list", "db", 5)
+	if err != nil || len(afterHelp) != 1 {
+		t.Fatalf("Search after helpful: %+v err=%v", afterHelp, err)
+	}
+	if afterHelp[0].Score <= before[0].Score {
+		t.Fatalf("expected helpful feedback to raise score: before=%.4f after=%.4f", before[0].Score, afterHelp[0].Score)
+	}
+
+	// Cross-domain recalled feedback (domain == "") increments Hits only.
+	rRec, err := s.Feedback("", rec.ID, "recalled", "")
+	if err != nil {
+		t.Fatalf("Feedback recalled: %v", err)
+	}
+	if rRec.Hits != 2 || rRec.HelpfulCount != 1 || rRec.StaleCount != 0 {
+		t.Fatalf("unexpected recalled counters: %+v", rRec)
+	}
+
+	// Secret in feedback note must be rejected.
+	if _, err := s.Feedback("db", rec.ID, "helpful", "sk-1234567890abcdefghij1234"); err == nil {
+		t.Fatalf("expected secret in feedback note to be rejected")
+	}
+
+	// Stale feedback: 1 -> stays high, 2 -> demotes to medium, 3 -> demotes to low.
+	s1, err := s.Feedback("db", rec.ID, "stale", "")
+	if err != nil || s1.Confidence != "high" || s1.StaleCount != 1 {
+		t.Fatalf("stale #1: %+v err=%v", s1, err)
+	}
+	s2, err := s.Feedback("db", rec.ID, "stale", "")
+	if err != nil || s2.Confidence != "medium" || s2.StaleCount != 2 {
+		t.Fatalf("stale #2: %+v err=%v", s2, err)
+	}
+	s3, err := s.Feedback("db", rec.ID, "stale", "")
+	if err != nil || s3.Confidence != "low" || s3.StaleCount != 3 {
+		t.Fatalf("stale #3: %+v err=%v", s3, err)
+	}
+
+	afterStale, err := s.Search("order list", "db", 5)
+	if err != nil || len(afterStale) != 1 {
+		t.Fatalf("Search after stale: %+v err=%v", afterStale, err)
+	}
+	if afterStale[0].Score >= afterHelp[0].Score {
+		t.Fatalf("expected stale feedback to lower score: helpful=%.4f stale=%.4f", afterHelp[0].Score, afterStale[0].Score)
+	}
+
+	// Verify note exceeding maxBodyRunes is skipped without failing feedback update.
+	bigNote := strings.Repeat("n", maxBodyRunes)
+	s4, err := s.Feedback("db", rec.ID, "recalled", bigNote)
+	if err != nil {
+		t.Fatalf("Feedback oversize note should succeed without appending: %v", err)
+	}
+	if strings.Contains(s4.Evidence, bigNote) {
+		t.Fatalf("oversize note must not be appended to Evidence")
+	}
+}
+
+func TestGetMergeDomainAddWithOptionsAndImport(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(root)
+
+	// Legacy JSON record lacking v0.4.0 fields loads cleanly.
+	legacyDir := filepath.Join(root, DomainDir("legacy"))
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	legacyJSON := `[{"id":"leg001","domain":"legacy","cue":"Old schema record","lesson":"Keep backwards compat","evidence":"Loaded cleanly","confidence":"high","created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-02T00:00:00Z"}]`
+	if err := os.WriteFile(filepath.Join(legacyDir, recordsFileName), []byte(legacyJSON), 0o644); err != nil {
+		t.Fatalf("write legacy records.json: %v", err)
+	}
+
+	gotLegacy, found, err := s.Get("legacy", "leg001")
+	if err != nil || !found || gotLegacy.ID != "leg001" {
+		t.Fatalf("Get legacy with domain: rec=%+v found=%v err=%v", gotLegacy, found, err)
+	}
+	gotAny, found, err := s.Get("", "leg001")
+	if err != nil || !found || gotAny.Domain != "legacy" {
+		t.Fatalf("Get legacy cross-domain: rec=%+v found=%v err=%v", gotAny, found, err)
+	}
+	if _, found, err := s.Get("", "missing-id"); err != nil || found {
+		t.Fatalf("Get missing: found=%v err=%v", found, err)
+	}
+	if _, _, err := s.Get("", ""); err == nil {
+		t.Fatalf("expected error for empty ID in Get")
+	}
+
+	// AddWithOptions near-duplicate hints (cross-domain).
+	r1Res, err := s.AddWithOptions(ExperienceRecord{
+		Domain:   "alpha",
+		Project:  "harness2",
+		Cue:      "Retry HTTP 429 rate limit responses",
+		Lesson:   "Short lesson",
+		Evidence: "Short ev",
+		Tags:     []string{"http", "retry"},
+		Links:    []string{"beta/shared-1", "BETA/shared-1"},
+		Hits:     3,
+	}, AddRecordOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions r1: %v", err)
+	}
+	if r1Res.Upserted || len(r1Res.Record.Links) != 1 {
+		t.Fatalf("unexpected r1Res: %+v", r1Res)
+	}
+	r2Res, err := s.AddWithOptions(ExperienceRecord{
+		Domain:   "beta",
+		Cue:      "Retry HTTP 429 rate limit responses quickly",
+		Lesson:   "A much richer lesson honoring Retry-After headers",
+		Evidence: "Much richer evidence across 10k production requests",
+		Tags:     []string{"rate-limit"},
+		Links:    []string{"alpha/" + r1Res.Record.ID},
+		Hits:     5,
+	}, AddRecordOptions{})
+	if err != nil {
+		t.Fatalf("AddWithOptions r2: %v", err)
+	}
+	if len(r2Res.Similar) != 1 || r2Res.Similar[0].ID != r1Res.Record.ID {
+		t.Fatalf("expected near-duplicate hint pointing to r1 (%s), got %+v", r1Res.Record.ID, r2Res.Similar)
+	}
+	skipRes, err := s.AddWithOptions(ExperienceRecord{
+		Domain:   "beta",
+		Cue:      "Retry HTTP 429 rate limit responses quickly now",
+		Lesson:   "Skip check test",
+		Evidence: "Verified",
+	}, AddRecordOptions{SkipSimilarCheck: true})
+	if err != nil {
+		t.Fatalf("AddWithOptions SkipSimilarCheck: %v", err)
+	}
+	if len(skipRes.Similar) != 0 {
+		t.Fatalf("expected no hints with SkipSimilarCheck, got %+v", skipRes.Similar)
+	}
+
+	// MergeDomain: refuse self-merge.
+	if _, err := s.MergeDomain("alpha", "alpha"); err == nil {
+		t.Fatalf("expected self-merge error")
+	}
+	// Seed matching Cue in beta and distinct record in alpha.
+	if _, err := s.Add(ExperienceRecord{
+		Domain:       "beta",
+		Cue:          "retry http 429 rate limit responses",
+		Lesson:       "A significantly richer merged lesson body",
+		Evidence:     "Richer evidence",
+		Confidence:   "high",
+		Tags:         []string{"backoff"},
+		Links:        []string{"docs/rate-limit"},
+		Hits:         2,
+		HelpfulCount: 4,
+		StaleCount:   1,
+	}); err != nil {
+		t.Fatalf("Add beta match: %v", err)
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "alpha",
+		Cue:      "Unique alpha record to move",
+		Lesson:   "Moves intact to beta",
+		Evidence: "Verified",
+	}); err != nil {
+		t.Fatalf("Add alpha unique: %v", err)
+	}
+	setRecordTimestamps(t, filepath.Join(root, DomainDir("alpha"), recordsFileName), map[string]string{
+		r1Res.Record.ID: "2026-01-01T00:00:00Z",
+	})
+	// Also backdate CreatedAt of alpha matching record to confirm earlier CreatedAt wins.
+	alphaRecs, _ := readRecordsFile(filepath.Join(root, DomainDir("alpha"), recordsFileName))
+	for i := range alphaRecs {
+		if alphaRecs[i].ID == r1Res.Record.ID {
+			alphaRecs[i].CreatedAt = "2025-06-01T00:00:00Z"
+		}
+	}
+	rawAlpha, _ := json.MarshalIndent(alphaRecs, "", "  ")
+	_ = os.WriteFile(filepath.Join(root, DomainDir("alpha"), recordsFileName), rawAlpha, 0o644)
+
+	mr, err := s.MergeDomain("alpha", "beta")
+	if err != nil {
+		t.Fatalf("MergeDomain: %v", err)
+	}
+	if mr.Merged != 1 || mr.Moved != 1 || mr.Skipped != 0 {
+		t.Fatalf("unexpected MergeReport: %+v", mr)
+	}
+	if _, err := os.Stat(filepath.Join(root, DomainDir("alpha"))); !os.IsNotExist(err) {
+		t.Fatalf("expected merged source domain dir alpha removed, stat err=%v", err)
+	}
+	betaList, err := s.ListDomain("beta")
+	if err != nil {
+		t.Fatalf("ListDomain beta: %v", err)
+	}
+	var mergedRec ExperienceRecord
+	for _, r := range betaList {
+		if strings.EqualFold(r.Cue, "Retry HTTP 429 rate limit responses") {
+			mergedRec = r
+			break
+		}
+	}
+	if mergedRec.Hits != 5 || mergedRec.HelpfulCount != 4 || mergedRec.StaleCount != 1 {
+		t.Fatalf("expected summed counters (5,4,1), got %+v", mergedRec)
+	}
+	if mergedRec.CreatedAt != "2025-06-01T00:00:00Z" {
+		t.Fatalf("expected earlier CreatedAt preserved, got %q", mergedRec.CreatedAt)
+	}
+	if mergedRec.Lesson != "A significantly richer merged lesson body" {
+		t.Fatalf("expected richer Lesson preserved, got %q", mergedRec.Lesson)
+	}
+	if len(mergedRec.Tags) != 3 || len(mergedRec.Links) != 2 {
+		t.Fatalf("expected unioned Tags(3)/Links(2), got tags=%v links=%v", mergedRec.Tags, mergedRec.Links)
+	}
+
+	// Import: skip existing vs overwrite, reject secrets.
+	impSkip, err := s.Import([]ExperienceRecord{
+		{
+			Domain:   "legacy",
+			Cue:      "Old schema record",
+			Lesson:   "Should be skipped",
+			Evidence: "Skip test",
+		},
+		{
+			Domain:   "imp",
+			Project:  "harness2",
+			Cue:      "Imported clean record",
+			Lesson:   "Added once",
+			Evidence: "Import test",
+		},
+		{
+			Domain:   "imp",
+			Cue:      "Secret record",
+			Lesson:   "ghp_1234567890abcdefghij1234",
+			Evidence: "Must reject",
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("Import skip: %v", err)
+	}
+	if impSkip.Added != 1 || impSkip.Skipped != 1 || impSkip.Rejected != 1 || impSkip.Updated != 0 {
+		t.Fatalf("unexpected impSkip: %+v", impSkip)
+	}
+
+	impOver, err := s.Import([]ExperienceRecord{
+		{
+			Domain:   "legacy",
+			Cue:      "Old schema record",
+			Lesson:   "Overwritten lesson",
+			Evidence: "Overwrite test",
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("Import overwrite: %v", err)
+	}
+	if impOver.Updated != 1 || impOver.Skipped != 0 {
+		t.Fatalf("unexpected impOver: %+v", impOver)
+	}
+	afterOver, ok, err := s.Get("legacy", "leg001")
+	if err != nil || !ok || afterOver.Lesson != "Overwritten lesson" {
+		t.Fatalf("expected overwritten lesson, got rec=%+v ok=%v err=%v", afterOver, ok, err)
+	}
+}
+
+func TestProjectFilterCompactStatsAndMarkdown(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(root)
+
+	r, err := s.Add(ExperienceRecord{
+		Domain:     "cli",
+		Project:    "HarnessGo\n# Injected",
+		Cue:        "Parse flags cleanly",
+		Lesson:     "Use FlagSet with explicit errors",
+		Evidence:   "Zero silent failures",
+		Tags:       []string{"cli", "flags"},
+		Links:      []string{"ops/abc123\n## BadHeading"},
+		Confidence: "high",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "cli",
+		Project:  "other-app",
+		Cue:      "Parse JSON flags cleanly",
+		Lesson:   "Validate schema",
+		Evidence: "Tested",
+	}); err != nil {
+		t.Fatalf("Add other: %v", err)
+	}
+	if _, err := s.Feedback("cli", r.ID, "helpful", ""); err != nil {
+		t.Fatalf("Feedback: %v", err)
+	}
+
+	projRes, err := s.SearchWithOptions(SearchOptions{
+		Query:   "flags",
+		Project: "other-app",
+		Compact: true,
+	})
+	if err != nil {
+		t.Fatalf("Search project: %v", err)
+	}
+	if len(projRes) != 1 || projRes[0].Record.Project != "other-app" {
+		t.Fatalf("expected only other-app record, got %+v", projRes)
+	}
+	compact := ToCompact(projRes)
+	if len(compact) != 1 || compact[0].ID != projRes[0].Record.ID || compact[0].Project != "other-app" || compact[0].Score != projRes[0].Score {
+		t.Fatalf("unexpected ToCompact output: %+v", compact)
+	}
+
+	stats, err := s.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if stats.TotalHits != 1 || stats.TotalHelpful != 1 || stats.TotalStale != 0 {
+		t.Fatalf("unexpected Stats counters: %+v", stats)
+	}
+	if stats.Projects["other-app"] != 1 {
+		t.Fatalf("unexpected Stats.Projects: %+v", stats.Projects)
+	}
+
+	// Single-line markdown escaping for project and links, plus stats display.
+	expMD, err := os.ReadFile(filepath.Join(root, DomainDir("cli"), experienceFileName))
+	if err != nil {
+		t.Fatalf("ReadFile EXPERIENCE.md: %v", err)
+	}
+	mdStr := string(expMD)
+	if strings.Contains(mdStr, "\n# Injected") || strings.Contains(mdStr, "\n## BadHeading") {
+		t.Fatalf("EXPERIENCE.md allowed newline injection:\n%s", mdStr)
+	}
+	if !strings.Contains(mdStr, "- **project**: HarnessGo # Injected\n") || !strings.Contains(mdStr, "- **links**: ops/abc123 ## BadHeading\n") || !strings.Contains(mdStr, "- **stats**: hits=1, helpful=1, stale=0\n") {
+		t.Fatalf("EXPERIENCE.md missing expected metadata:\n%s", mdStr)
+	}
+
+	// Secret & length caps for Project and Links.
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "sec",
+		Project:  "sk-1234567890abcdefghij1234",
+		Cue:      "c",
+		Lesson:   "l",
+		Evidence: "e",
+	}); err == nil {
+		t.Fatalf("expected secret in project to be rejected")
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "sec",
+		Cue:      "c",
+		Lesson:   "l",
+		Evidence: "e",
+		Links:    []string{"ghp_1234567890abcdefghij1234"},
+	}); err == nil {
+		t.Fatalf("expected secret in link to be rejected")
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "limits",
+		Project:  strings.Repeat("p", maxProjectRunes+1),
+		Cue:      "c",
+		Lesson:   "l",
+		Evidence: "e",
+	}); err == nil {
+		t.Fatalf("expected oversize project to be rejected")
+	}
+	tooManyLinks := make([]string, maxLinksCount+1)
+	for i := range tooManyLinks {
+		tooManyLinks[i] = "d/id-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "limits",
+		Cue:      "c",
+		Lesson:   "l",
+		Evidence: "e",
+		Links:    tooManyLinks,
+	}); err == nil {
+		t.Fatalf("expected >maxLinksCount to be rejected")
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "limits",
+		Cue:      "c",
+		Lesson:   "l",
+		Evidence: "e",
+		Links:    []string{strings.Repeat("l", maxLinkRunes+1)},
+	}); err == nil {
+		t.Fatalf("expected oversize link to be rejected")
+	}
+}
+
+func TestCacheInvalidationStaleLockAndConcurrency(t *testing.T) {
+	root := t.TempDir()
+	s := NewStore(root)
+
+	added, err := s.Add(ExperienceRecord{
+		Domain:   "cache",
+		Cue:      "Original cue text",
+		Lesson:   "Original lesson",
+		Evidence: "Original evidence",
+	})
+	if err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	// Warm cache.
+	if res, err := s.ListDomain("cache"); err != nil || len(res) != 1 {
+		t.Fatalf("warm ListDomain: %+v err=%v", res, err)
+	}
+
+	// External disk edit must invalidate cache on next read.
+	recPath := filepath.Join(root, DomainDir("cache"), recordsFileName)
+	recs, err := readRecordsFile(recPath)
+	if err != nil {
+		t.Fatalf("readRecordsFile: %v", err)
+	}
+	recs[0].Lesson = "Externally modified lesson content with longer text"
+	raw, _ := json.MarshalIndent(recs, "", "  ")
+	if err := os.WriteFile(recPath, raw, 0o644); err != nil {
+		t.Fatalf("external WriteFile: %v", err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(recPath, future, future)
+
+	got, ok, err := s.Get("cache", added.ID)
+	if err != nil || !ok || got.Lesson != "Externally modified lesson content with longer text" {
+		t.Fatalf("cache did not reload external edit: rec=%+v ok=%v err=%v", got, ok, err)
+	}
+
+	// External domain deletion drops cache entry cleanly.
+	if err := os.RemoveAll(filepath.Join(root, DomainDir("cache"))); err != nil {
+		t.Fatalf("RemoveAll: %v", err)
+	}
+	if _, ok, err := s.Get("cache", added.ID); err != nil || ok {
+		t.Fatalf("expected deleted domain absent after cache refresh: ok=%v err=%v", ok, err)
+	}
+
+	// Stale lockfile (> 30s) is reclaimed automatically on write.
+	lp := filepath.Join(root, storeLockFileName)
+	if err := os.WriteFile(lp, []byte("dead-pid-token"), 0o600); err != nil {
+		t.Fatalf("write stale lock: %v", err)
+	}
+	old := time.Now().Add(-60 * time.Second)
+	if err := os.Chtimes(lp, old, old); err != nil {
+		t.Fatalf("chtimes stale lock: %v", err)
+	}
+	if _, err := s.Add(ExperienceRecord{
+		Domain:   "lock",
+		Cue:      "Recover from stale lock",
+		Lesson:   "Reclaim lock older than 30s",
+		Evidence: "Write succeeded",
+	}); err != nil {
+		t.Fatalf("Add with stale lock: %v", err)
+	}
+	if _, err := os.Stat(lp); !os.IsNotExist(err) {
+		t.Fatalf("expected lockfile removed after unlock, stat err=%v", err)
+	}
+
+	// Concurrent parallel readers and writers.
+	errCh := make(chan error, 64)
+	done := make(chan struct{})
+	const workers = 6
+	const iters = 15
+	var wg = make(chan struct{}, workers*2)
+	for w := 0; w < workers; w++ {
+		go func(id int) {
+			defer func() { wg <- struct{}{} }()
+			for i := 0; i < iters; i++ {
+				if _, err := s.AddWithOptions(ExperienceRecord{
+					Domain:   "conc",
+					Cue:      "Concurrent cue " + string(rune('a'+id)) + string(rune('0'+i%10)),
+					Lesson:   "Lesson iteration",
+					Evidence: "Evidence iteration",
+				}, AddRecordOptions{SkipSimilarCheck: true}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(w)
+		go func() {
+			defer func() { wg <- struct{}{} }()
+			for i := 0; i < iters; i++ {
+				if _, err := s.Search("concurrent lesson", "", 10); err != nil {
+					errCh <- err
+					return
+				}
+				if _, err := s.Stats(); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	go func() {
+		for i := 0; i < workers*2; i++ {
+			<-wg
+		}
+		close(done)
+	}()
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent error: %v", err)
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("concurrent test timed out")
+	}
+}
+
+func BenchmarkStoreSearch100Records(b *testing.B) {
+	s := NewStore(b.TempDir())
+	domains := []string{"backend", "frontend", "rust", "ops", "i18n"}
+	for i := 0; i < 100; i++ {
+		d := domains[i%len(domains)]
+		if _, err := s.AddWithOptions(ExperienceRecord{
+			Domain:     d,
+			Project:    "harness2",
+			Cue:        "Handle ScanSession speaker_confidence timeout case " + string(rune('A'+i%26)) + string(rune('0'+i/26)),
+			Lesson:     "Use OnceLock::get_or_init and backoff for postgres migration deadlock recovery lỗi mã hóa Đ/đ",
+			Evidence:   "Reduced error rate across production workload with clean metrics",
+			Tags:       []string{d, "perf", "reliability"},
+			Edits:      "Updated re-engine XMLParser getHTTPURL helper",
+			Confidence: []string{"high", "medium", "low"}[i%3],
+		}, AddRecordOptions{SkipSimilarCheck: true}); err != nil {
+			b.Fatalf("seed %d: %v", i, err)
+		}
+	}
+	// Warm cache.
+	if _, err := s.Search("ScanSession postgres", "", 10); err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.Search("ScanSession postgres loi ma hoa", "", 10); err != nil {
+			b.Fatalf("Search: %v", err)
+		}
 	}
 }

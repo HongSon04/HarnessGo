@@ -117,7 +117,7 @@ go test -count=1 ./...
 <details>
 <summary>手动 JSON / CLI 配置</summary>
 
-`harness2 mcp` 使用基于 stdio 的**换行分隔 JSON-RPC 2.0**（自动协商 `protocolVersion`：`2025-06-18`、`2025-03-26`、`2024-11-05`）。建议设置 `HARNESS2_HOME`，确保无论客户端从哪个目录启动都能正确找到插件与经验库。
+`harness2 mcp` 使用基于 stdio 的**换行分隔 JSON-RPC 2.0**（自动协商 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），完整支持 `annotations`、`structuredContent`、`prompts/*`、`resources/*` 与 `notifications/tools/list_changed`。建议设置 `HARNESS2_HOME`，确保无论客户端从哪个目录启动都能正确找到插件与经验库。
 
 ### 通用 JSON 配置（`Cursor`、`Windsurf`、`VS Code`、`Claude Desktop`、`Antigravity`）
 
@@ -146,13 +146,16 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 
 ---
 
-## 内置 MCP 工具（14 个 + 动态插件代理）
+## 内置 MCP 工具（20 个 + 动态插件代理）
+
+- **混合认知记忆检索：** **BM25F + 字符三元组（Trigram）RRF + ACT-R 衰减**，原生支持代码标识符拆分、越南语 `Đ/đ` 折叠、CJK 单字/双字分词、近似重复提示与按 mtime 失效的领域缓存。
+- **完整支持 MCP `2025-11-25`：** 工具 `annotations`、结构化输出 `structuredContent`（`2025-06-18`+）、MCP **Prompts**（`harness2_recall`、`harness2_distill`、`harness2_evolve`）、MCP **Resources**（`harness2://experience/index`、`harness2://experience/stats`、`harness2://experience/{domain}`、`harness2://plugins`）以及热重载通知 `notifications/tools/list_changed`。
 
 | 类别 | 工具 |
 |---|---|
-| **经验记忆库** | `harness2_exp_search`、`harness2_exp_add`、`harness2_exp_list`、`harness2_exp_forget` |
+| **经验记忆库** | `harness2_exp_search`、`harness2_exp_get`、`harness2_exp_add`、`harness2_exp_list`、`harness2_exp_forget`、`harness2_exp_feedback`、`harness2_exp_merge`、`harness2_exp_stats` |
 | **Harness 审计** | `harness2_audit_harness` |
-| **插件宿主** | `harness2_plugin_list`、`harness2_plugin_call`，以及动态 `plugin__<name>__<tool>` |
+| **插件宿主** | `harness2_plugin_list`、`harness2_plugin_call`、`harness2_plugin_doctor`、`harness2_plugin_reload`，以及动态 `plugin__<name>__<tool>` |
 | **基准测试与演示** | `harness2_demo`、`harness2_tasks`、`harness2_version`、`harness2_check`、`harness2_run`、`harness2_judge`、`harness2_report` |
 
 ---
@@ -161,10 +164,10 @@ claude mcp add harness2 -e HARNESS2_HOME=/path/to/harness2/.harness2 -- /path/to
 
 | 命令 | 说明 |
 |---|---|
-| `harness2 mcp [--profile NAME]` | 启动 stdio MCP 服务器与动态插件宿主 |
-| `harness2 exp <search\|add\|list\|forget>` | 跨会话经验库（支持中文/越南语/Unicode 分词检索、密钥拦截） |
+| `harness2 mcp [--profile NAME]` | 启动 stdio MCP `2025-11-25` 服务器与动态插件宿主 |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|stats\|export\|import>` | 跨会话经验库：混合 BM25F + Trigram RRF + ACT-R 检索（`--project`、`--compact`、`--details`）、反馈、合并、JSON/JSONL 导入导出与密钥拦截 |
 | `harness2 audit [path]` | 审计 IDE 插件、`.agents/`、规则、技能与 `mcp_config.json` |
-| `harness2 plugin <list\|info\|add\|profile\|call>` | 管理内置与外部 MCP 插件、Profile 与 Bundle |
+| `harness2 plugin <list\|info\|add\|remove\|doctor\|profile\|call>` | 管理内置与外部 MCP 插件、Profile 与 Bundle |
 | `harness2 demo [--output] [--k] [--mode]` | 本地确定性递归演示 |
 | `harness2 setup <jb\|lab\|wb>` | 安装基准测试仓库与 Overlay |
 | `harness2 check --bench <b>` | 运行前环境检查 |

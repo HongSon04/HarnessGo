@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -255,61 +254,28 @@ func cmdPluginDoctor(profileName string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	discovered, err := plugin.DiscoverProfile(prof)
+	entries, err := plugin.DoctorProfile(prof)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 	}
-	if len(discovered) == 0 {
+	if len(entries) == 0 {
 		fmt.Println("no external plugins discovered")
 		return 0
 	}
-	sort.Slice(discovered, func(i, j int) bool {
-		return discovered[i].Name < discovered[j].Name
-	})
 	failed := 0
-	for _, m := range discovered {
-		var issues []string
-		if strings.TrimSpace(m.Name) == "" {
-			issues = append(issues, "missing manifest name")
-		}
-		if strings.TrimSpace(string(m.Kind)) == "" {
-			issues = append(issues, "missing manifest kind")
-		}
-		if strings.TrimSpace(m.Entry) == "" {
-			issues = append(issues, "missing entry")
-		} else if filepath.IsAbs(m.Entry) || strings.ContainsAny(m.Entry, `/\`) {
-			cand := m.Entry
-			if !filepath.IsAbs(cand) && m.Dir != "" {
-				cand = filepath.Join(m.Dir, cand)
-			}
-			if st, statErr := os.Stat(cand); statErr != nil || st.IsDir() {
-				issues = append(issues, fmt.Sprintf("entry not found: %s", cand))
-			}
-		} else {
-			found := false
-			if m.Dir != "" {
-				if st, statErr := os.Stat(filepath.Join(m.Dir, m.Entry)); statErr == nil && !st.IsDir() {
-					found = true
-				}
-			}
-			if !found {
-				if _, lookErr := exec.LookPath(m.Entry); lookErr != nil {
-					issues = append(issues, fmt.Sprintf("entry not found in %s or on PATH: %s", m.Dir, m.Entry))
-				}
-			}
-		}
-		if len(issues) > 0 {
+	for _, e := range entries {
+		if !e.OK {
 			failed++
-			fmt.Printf("FAIL  %-24s %s\n", m.Name, strings.Join(issues, "; "))
+			fmt.Printf("FAIL  %-24s %s\n", e.Name, strings.Join(e.Issues, "; "))
 		} else {
-			fmt.Printf("OK    %-24s %s\n", m.Name, m.Entry)
+			fmt.Printf("OK    %-24s %s\n", e.Name, e.Entry)
 		}
 	}
 	if failed > 0 {
-		fmt.Fprintf(os.Stderr, "plugin doctor: %d/%d plugin(s) failed\n", failed, len(discovered))
+		fmt.Fprintf(os.Stderr, "plugin doctor: %d/%d plugin(s) failed\n", failed, len(entries))
 		return 1
 	}
-	fmt.Printf("plugin doctor: %d/%d plugin(s) OK\n", len(discovered), len(discovered))
+	fmt.Printf("plugin doctor: %d/%d plugin(s) OK\n", len(entries), len(entries))
 	return 0
 }
 

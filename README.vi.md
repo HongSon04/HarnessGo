@@ -117,7 +117,7 @@ Tự động dò và gắn `harness2 mcp` vào **9 IDE & AI client** (**Antigrav
 <details>
 <summary>Cấu hình JSON / CLI thủ công</summary>
 
-`harness2 mcp` giao tiếp qua **JSON-RPC 2.0 phân tách dòng** trên stdio (tự thương lượng `protocolVersion`: `2025-06-18`, `2025-03-26`, `2024-11-05`). Hãy đặt biến `HARNESS2_HOME` để plugin và Experience Library luôn trỏ đúng thư mục dù IDE mở ở đâu.
+`harness2 mcp` giao tiếp qua **JSON-RPC 2.0 phân tách dòng** trên stdio (tự thương lượng `protocolVersion`: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`) kèm `annotations`, `structuredContent`, `prompts/*`, `resources/*` và `notifications/tools/list_changed`. Hãy đặt biến `HARNESS2_HOME` để plugin và Experience Library luôn trỏ đúng thư mục dù IDE mở ở đâu.
 
 ### Cấu hình JSON chuẩn (`Cursor`, `Windsurf`, `VS Code`, `Claude Desktop`, `Antigravity`)
 
@@ -146,13 +146,16 @@ Xem cấu hình chi tiết cho từng IDE (**Antigravity, Cursor, Windsurf, VS C
 
 ---
 
-## 14 MCP Tool tích hợp sẵn (+ Plugin động)
+## 20 MCP Tool tích hợp sẵn (+ Plugin động)
+
+- **Tìm kiếm lai BM25F + Trigram ký tự RRF + Suy giảm ACT-R:** tách định danh code (`camelCase`/`snake_case`), gập dấu tiếng Việt (kể cả `Đ/đ`), tách unigram/bigram CJK, gợi ý trùng lặp gần và cache theo mtime từng domain.
+- **Hỗ trợ trọn vẹn MCP `2025-11-25`:** `annotations`, `structuredContent` (cho client `2025-06-18`+), MCP **Prompts** (`harness2_recall`, `harness2_distill`, `harness2_evolve`), MCP **Resources** (`harness2://experience/index`, `harness2://experience/stats`, `harness2://experience/{domain}`, `harness2://plugins`) và `notifications/tools/list_changed` khi reload plugin.
 
 | Nhóm | Tool |
 |---|---|
-| **Bộ nhớ kinh nghiệm** | `harness2_exp_search`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget` |
+| **Bộ nhớ kinh nghiệm** | `harness2_exp_search`, `harness2_exp_get`, `harness2_exp_add`, `harness2_exp_list`, `harness2_exp_forget`, `harness2_exp_feedback`, `harness2_exp_merge`, `harness2_exp_stats` |
 | **Kiểm toán Harness** | `harness2_audit_harness` |
-| **Plugin Host** | `harness2_plugin_list`, `harness2_plugin_call`, và proxy động `plugin__<tên>__<tool>` |
+| **Plugin Host** | `harness2_plugin_list`, `harness2_plugin_call`, `harness2_plugin_doctor`, `harness2_plugin_reload`, và proxy động `plugin__<tên>__<tool>` |
 | **Benchmark & Demo** | `harness2_demo`, `harness2_tasks`, `harness2_version`, `harness2_check`, `harness2_run`, `harness2_judge`, `harness2_report` |
 
 ---
@@ -161,10 +164,10 @@ Xem cấu hình chi tiết cho từng IDE (**Antigravity, Cursor, Windsurf, VS C
 
 | Lệnh | Chức năng |
 |---|---|
-| `harness2 mcp [--profile NAME]` | Khởi động MCP stdio server & host plugin động |
-| `harness2 exp <search\|add\|list\|forget>` | Quản lý Experience Library (hỗ trợ tiếng Việt/CJK/Unicode, chặn secret) |
+| `harness2 mcp [--profile NAME]` | Khởi động MCP `2025-11-25` stdio server & host plugin động |
+| `harness2 exp <search\|add\|get\|list\|forget\|feedback\|merge\|stats\|export\|import>` | Experience Library: tìm kiếm lai BM25F + trigram RRF + ACT-R (`--project`, `--compact`, `--details`), phản hồi hữu ích/lỗi thời, gộp domain, import/export JSON/JSONL, chặn secret |
 | `harness2 audit [path]` | Kiểm toán plugin IDE, `.agents/`, rules, skills và `mcp_config.json` |
-| `harness2 plugin <list\|info\|add\|profile\|call>` | Quản lý builtin & external MCP plugin, profile, bundle |
+| `harness2 plugin <list\|info\|add\|remove\|doctor\|profile\|call>` | Quản lý builtin & external MCP plugin, profile, bundle |
 | `harness2 demo [--output] [--k] [--mode]` | Chạy demo đệ quy cục bộ tất định |
 | `harness2 setup <jb\|lab\|wb>` | Cài đặt repo benchmark & overlay |
 | `harness2 check --bench <b>` | Kiểm tra điều kiện chạy benchmark |

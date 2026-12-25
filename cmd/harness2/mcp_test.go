@@ -761,9 +761,15 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 	}
 	want := []string{
 		"harness2_exp_search",
+		"harness2_exp_get",
 		"harness2_exp_add",
 		"harness2_exp_list",
+		"harness2_exp_stats",
+		"harness2_exp_feedback",
+		"harness2_exp_merge",
 		"harness2_exp_forget",
+		"harness2_plugin_doctor",
+		"harness2_plugin_reload",
 		"harness2_audit_harness",
 	}
 	for _, name := range want {
@@ -771,8 +777,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 			t.Errorf("tools/list missing %q", name)
 		}
 	}
-	if len(rawTools) != 14 {
-		t.Errorf("expected 14 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
+	if len(rawTools) != 20 {
+		t.Errorf("expected 20 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
 	}
 }
 
@@ -1117,5 +1123,693 @@ func TestCLIExpAndAudit(t *testing.T) {
 	code, out = captureStdout(t, func() int { return cmdAudit([]string{brokenDir}) })
 	if code != 1 || !strings.Contains(out, `"ok": false`) {
 		t.Fatalf("cmdAudit broken exit=%d out=%s", code, out)
+	}
+}
+
+type testRPCNotif struct {
+	JSONRPC string         `json:"jsonrpc"`
+	Method  string         `json:"method"`
+	Params  map[string]any `json:"params"`
+}
+
+func runMCPLinesWithConfig(t *testing.T, reg *plugin.Registry, cfg mcpConfig, lines ...string) ([]testRPCResp, []testRPCNotif, string, int) {
+	t.Helper()
+	var in bytes.Buffer
+	for _, l := range lines {
+		in.WriteString(l)
+		in.WriteByte('\n')
+	}
+	var out, errBuf bytes.Buffer
+	code := serveMCPWithConfig(&in, &out, &errBuf, reg, cfg)
+	var resps []testRPCResp
+	var notifs []testRPCNotif
+	for i, raw := range strings.Split(out.String(), "\n") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		var probe struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Method  string          `json:"method"`
+		}
+		if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+			t.Fatalf("stdout line %d is not valid JSON: %v\nline: %q", i+1, err, raw)
+		}
+		if probe.JSONRPC != "2.0" {
+			t.Fatalf("stdout line %d missing jsonrpc=2.0: %q", i+1, raw)
+		}
+		if len(bytes.TrimSpace(probe.ID)) == 0 {
+			if strings.TrimSpace(probe.Method) == "" {
+				t.Fatalf("stdout line %d has neither id nor method: %q", i+1, raw)
+			}
+			var n testRPCNotif
+			if err := json.Unmarshal([]byte(raw), &n); err != nil {
+				t.Fatalf("decode notification line %d: %v", i+1, err)
+			}
+			notifs = append(notifs, n)
+			continue
+		}
+		var r testRPCResp
+		if err := json.Unmarshal([]byte(raw), &r); err != nil {
+			t.Fatalf("decode response line %d: %v", i+1, err)
+		}
+		if r.Result == nil && r.Error == nil {
+			t.Fatalf("stdout line %d has neither result nor error: %q", i+1, raw)
+		}
+		resps = append(resps, r)
+	}
+	return resps, notifs, errBuf.String(), code
+}
+
+func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
+	reg := newTestRegistry(t)
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+
+	initRes := respByID(t, resps, "1").Result
+	if got, _ := initRes["protocolVersion"].(string); got != "2025-11-25" {
+		t.Fatalf("protocolVersion=%q, want 2025-11-25", got)
+	}
+	caps, _ := initRes["capabilities"].(map[string]any)
+	toolsCap, _ := caps["tools"].(map[string]any)
+	promptsCap, _ := caps["prompts"].(map[string]any)
+	resourcesCap, _ := caps["resources"].(map[string]any)
+	if lc, _ := toolsCap["listChanged"].(bool); !lc {
+		t.Errorf("capabilities.tools.listChanged=%v, want true", toolsCap)
+	}
+	if promptsCap == nil || promptsCap["listChanged"] != false {
+		t.Errorf("capabilities.prompts=%+v, want listChanged:false", promptsCap)
+	}
+	if resourcesCap == nil || resourcesCap["listChanged"] != false {
+		t.Errorf("capabilities.resources=%+v, want listChanged:false", resourcesCap)
+	}
+	instr, _ := initRes["instructions"].(string)
+	for _, tok := range []string{
+		"20 built-in tools",
+		"BM25F",
+		"compact: true",
+		"harness2_exp_get",
+		"harness2_exp_stats",
+		"harness2_exp_feedback",
+		"harness2_exp_merge",
+		"harness2_plugin_doctor",
+		"harness2_plugin_reload",
+		"harness2_recall",
+		"harness2://experience/index",
+	} {
+		if !strings.Contains(instr, tok) {
+			t.Errorf("instructions missing %q: %q", tok, instr)
+		}
+	}
+
+	rawTools, _ := respByID(t, resps, "2").Result["tools"].([]any)
+	if len(rawTools) != 20 {
+		t.Fatalf("expected 20 built-in tools, got %d", len(rawTools))
+	}
+	readOnlyByName := map[string]bool{}
+	for _, item := range rawTools {
+		tm, _ := item.(map[string]any)
+		name, _ := tm["name"].(string)
+		ann, ok := tm["annotations"].(map[string]any)
+		if !ok || ann == nil {
+			t.Fatalf("tool %q missing annotations", name)
+		}
+		if title, _ := ann["title"].(string); title == "" {
+			t.Errorf("tool %q missing annotations.title", name)
+		}
+		for _, k := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if _, ok := ann[k].(bool); !ok {
+				t.Errorf("tool %q annotation %q is not bool: %#v", name, k, ann[k])
+			}
+		}
+		ro, _ := ann["readOnlyHint"].(bool)
+		readOnlyByName[name] = ro
+	}
+	for _, roTool := range []string{"harness2_version", "harness2_tasks", "harness2_exp_get", "harness2_exp_stats", "harness2_plugin_doctor"} {
+		if !readOnlyByName[roTool] {
+			t.Errorf("expected %q to have readOnlyHint=true", roTool)
+		}
+	}
+	for _, rwTool := range []string{"harness2_exp_add", "harness2_exp_feedback", "harness2_exp_merge", "harness2_plugin_reload"} {
+		if readOnlyByName[rwTool] {
+			t.Errorf("expected %q to have readOnlyHint=false", rwTool)
+		}
+	}
+}
+
+func TestMCPStructuredContentByVersion(t *testing.T) {
+	reg := newTestRegistry(t)
+	for _, tc := range []struct {
+		ver  string
+		want bool
+	}{
+		{"2025-11-25", true},
+		{"2025-06-18", true},
+		{"2024-11-05", false},
+	} {
+		t.Run(tc.ver, func(t *testing.T) {
+			resps, _, code := runMCPLines(t, reg,
+				fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":%q}}`, tc.ver),
+				`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_tasks"}}`,
+				`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_version"}}`,
+				`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_plugin_list"}}`,
+			)
+			if code != 0 {
+				t.Fatalf("exit code=%d", code)
+			}
+			tasksRes := respByID(t, resps, "2").Result
+			if _, isErr := toolResultText(t, respByID(t, resps, "2")); isErr {
+				t.Fatalf("harness2_tasks returned error")
+			}
+			sc, hasSC := tasksRes["structuredContent"].(map[string]any)
+			if hasSC != tc.want {
+				t.Fatalf("ver=%s harness2_tasks structuredContent present=%v, want %v (result=%+v)", tc.ver, hasSC, tc.want, tasksRes)
+			}
+			if tc.want && sc["domain"] != "accounting" {
+				t.Errorf("unexpected structuredContent: %+v", sc)
+			}
+			// Non-JSON text and JSON arrays must never emit structuredContent.
+			if _, ok := respByID(t, resps, "3").Result["structuredContent"]; ok {
+				t.Errorf("harness2_version (plain text) should omit structuredContent")
+			}
+			if _, ok := respByID(t, resps, "4").Result["structuredContent"]; ok {
+				t.Errorf("harness2_plugin_list (JSON array) should omit structuredContent")
+			}
+		})
+	}
+}
+
+func TestMCPReadOnlyModeNewTools(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+	cfg.readOnly = true
+
+	resps, _, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_stats"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_get","arguments":{"id":"missing"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_plugin_doctor"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_feedback","arguments":{"id":"x","outcome":"helpful"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness2_exp_merge","arguments":{"from_domain":"a","to_domain":"b"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness2_plugin_reload"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+	for _, id := range []string{"1", "2", "3"} {
+		if r := respByID(t, resps, id); r.Error != nil {
+			t.Errorf("read-only allowed tool id=%s got JSON-RPC error %+v", id, r.Error)
+		}
+	}
+	for _, id := range []string{"4", "5", "6"} {
+		r := respByID(t, resps, id)
+		if r.Error == nil || r.Error.Code != -32602 || !strings.Contains(r.Error.Message, "read-only") {
+			t.Errorf("mutating tool id=%s expected -32602 read-only error, got %+v", id, r)
+		}
+	}
+}
+
+func TestMCPPromptsListAndGet(t *testing.T) {
+	reg := newTestRegistry(t)
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"prompts/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"harness2_recall","arguments":{"topic":"bom error","project":"harness2","domain":"go"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"harness2_distill","arguments":{"domain":"go","project":"harness2","summary":"strip bom"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"harness2_evolve","arguments":{"path":".","domain":"go"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"harness2_recall","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"harness2_distill","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"no_such_prompt"}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"prompts/get","params":"bad"}`,
+		`{"jsonrpc":"2.0","id":9,"method":"prompts/get","params":{"name":"harness2_recall","arguments":{"topic":123}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+	prompts, _ := respByID(t, resps, "1").Result["prompts"].([]any)
+	if len(prompts) != 3 {
+		t.Fatalf("expected 3 prompts, got %d: %+v", len(prompts), prompts)
+	}
+
+	promptText := func(id string) string {
+		r := respByID(t, resps, id)
+		if r.Error != nil {
+			t.Fatalf("id=%s unexpected error: %+v", id, r.Error)
+		}
+		msgs, _ := r.Result["messages"].([]any)
+		if len(msgs) != 1 {
+			t.Fatalf("id=%s expected 1 message, got %+v", id, msgs)
+		}
+		m, _ := msgs[0].(map[string]any)
+		c, _ := m["content"].(map[string]any)
+		txt, _ := c["text"].(string)
+		return txt
+	}
+	if txt := promptText("2"); !strings.Contains(txt, "harness2_exp_search") || !strings.Contains(txt, "compact=true") || !strings.Contains(txt, "harness2_exp_get") || !strings.Contains(txt, "bom error") {
+		t.Errorf("unexpected harness2_recall prompt: %s", txt)
+	}
+	if txt := promptText("3"); !strings.Contains(txt, "harness2_exp_add") || !strings.Contains(txt, "similar_hints") || !strings.Contains(txt, "strip bom") {
+		t.Errorf("unexpected harness2_distill prompt: %s", txt)
+	}
+	if txt := promptText("4"); !strings.Contains(txt, "harness2_audit_harness") || !strings.Contains(txt, "Diagnose") || !strings.Contains(txt, "Propose") || !strings.Contains(txt, "Probe") || !strings.Contains(txt, "Distill") {
+		t.Errorf("unexpected harness2_evolve prompt: %s", txt)
+	}
+
+	for _, id := range []string{"5", "6", "7", "8", "9"} {
+		r := respByID(t, resps, id)
+		if r.Error == nil || r.Error.Code != -32602 {
+			t.Errorf("id=%s expected -32602, got %+v", id, r)
+		}
+	}
+}
+
+func TestMCPResourcesListTemplatesAndRead(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+
+	// Seed records first.
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"go-mcp","project":"harness2","cue":"stdout noise","lesson":"Redirect os.Stdout to os.Stderr","evidence":"go test ok","confidence":"high","links":["cmd/harness2/mcp.go"]}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"plugins","cue":"bom in manifest","lesson":"Strip UTF-8 BOM","evidence":"doctor ok","confidence":"medium"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("seed exit code=%d", code)
+	}
+	for _, id := range []string{"1", "2"} {
+		if txt, isErr := toolResultText(t, respByID(t, resps, id)); isErr {
+			t.Fatalf("seed id=%s failed: %s", id, txt)
+		}
+	}
+
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"harness2://experience/index"}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"harness2://experience/stats"}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"harness2://plugins"}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"harness2://experience/go-mcp"}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"harness2://experience/../secret"}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"harness2://experience/%2e%2e/secret"}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"harness2://experience/go%00mcp"}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"harness2://experience/does-not-exist"}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"file:///etc/passwd"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("resources exit code=%d", code)
+	}
+
+	resources, _ := respByID(t, resps, "1").Result["resources"].([]any)
+	uris := map[string]bool{}
+	for _, item := range resources {
+		rm, _ := item.(map[string]any)
+		u, _ := rm["uri"].(string)
+		uris[u] = true
+	}
+	for _, want := range []string{
+		"harness2://experience/index",
+		"harness2://experience/stats",
+		"harness2://plugins",
+		"harness2://experience/go-mcp",
+		"harness2://experience/plugins",
+	} {
+		if !uris[want] {
+			t.Errorf("resources/list missing %q: %+v", want, uris)
+		}
+	}
+
+	templates, _ := respByID(t, resps, "2").Result["resourceTemplates"].([]any)
+	if len(templates) != 1 {
+		t.Fatalf("expected 1 resource template, got %+v", templates)
+	}
+	tmpl, _ := templates[0].(map[string]any)
+	if tmpl["uriTemplate"] != "harness2://experience/{domain}" {
+		t.Errorf("unexpected uriTemplate: %+v", tmpl)
+	}
+
+	readContent := func(id string) (string, string) {
+		r := respByID(t, resps, id)
+		if r.Error != nil {
+			t.Fatalf("id=%s unexpected error: %+v", id, r.Error)
+		}
+		contents, _ := r.Result["contents"].([]any)
+		if len(contents) != 1 {
+			t.Fatalf("id=%s expected 1 content item, got %+v", id, contents)
+		}
+		c, _ := contents[0].(map[string]any)
+		mt, _ := c["mimeType"].(string)
+		txt, _ := c["text"].(string)
+		return mt, txt
+	}
+
+	if mt, txt := readContent("3"); mt != "text/markdown" || !strings.Contains(txt, "go-mcp") || !strings.Contains(txt, "plugins") {
+		t.Errorf("index read got mime=%q text=%q", mt, txt)
+	}
+	if mt, txt := readContent("4"); mt != "application/json" || !strings.Contains(txt, `"total_records": 2`) {
+		t.Errorf("stats read got mime=%q text=%q", mt, txt)
+	}
+	if mt, txt := readContent("5"); mt != "application/json" || !strings.Contains(txt, `"harness2-exp"`) {
+		t.Errorf("plugins read got mime=%q text=%q", mt, txt)
+	}
+	if mt, txt := readContent("6"); mt != "text/markdown" || !strings.Contains(txt, "stdout noise") || !strings.Contains(txt, "cmd/harness2/mcp.go") {
+		t.Errorf("domain read got mime=%q text=%q", mt, txt)
+	}
+
+	for _, id := range []string{"7", "8", "9", "10", "11"} {
+		r := respByID(t, resps, id)
+		if r.Error == nil || r.Error.Code != -32602 {
+			t.Errorf("id=%s expected -32602, got %+v", id, r)
+		}
+	}
+}
+
+func TestMCPExperienceV2ToolsLifecycle(t *testing.T) {
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+
+	// Add primary record with project and links.
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"dom-a","project":"Alpha","cue":"stdout corrupted by plugin print","lesson":"Redirect os.Stdout to os.Stderr","evidence":"TestCmdMCPStdoutPurity passes","confidence":"high","tags":["mcp","stdio"],"links":["cmd/harness2/mcp.go"]}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("add #1 exit code=%d", code)
+	}
+	txt1, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("add #1 failed: %s", txt1)
+	}
+	var add1 struct {
+		exp.ExperienceRecord
+		Upserted     bool              `json:"upserted"`
+		SimilarHints []exp.SimilarHint `json:"similar_hints"`
+	}
+	if err := json.Unmarshal([]byte(txt1), &add1); err != nil {
+		t.Fatalf("decode add1: %v", err)
+	}
+	if add1.Upserted || add1.Project != "Alpha" || len(add1.Links) != 1 {
+		t.Fatalf("unexpected add1: %+v", add1)
+	}
+
+	// Add near-duplicate in dom-b to verify similar_hints, and upsert same cue in dom-a.
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"dom-b","project":"Beta","cue":"stdout corrupted by plugin print","lesson":"Same root cause in dom-b","evidence":"verified","confidence":"medium","tags":["mcp"]}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"dom-a","project":"Alpha","cue":"stdout corrupted by plugin print","lesson":"Redirect os.Stdout to os.Stderr at startup","evidence":"TestCmdMCPStdoutPurity passes","confidence":"high","tags":["mcp","stdio"],"links":["cmd/harness2/mcp.go"]}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("add #2/#3 exit code=%d", code)
+	}
+	var add2 struct {
+		exp.ExperienceRecord
+		Upserted     bool              `json:"upserted"`
+		SimilarHints []exp.SimilarHint `json:"similar_hints"`
+	}
+	txt2, isErr := toolResultText(t, respByID(t, resps, "2"))
+	if isErr || json.Unmarshal([]byte(txt2), &add2) != nil {
+		t.Fatalf("add2 failed: isErr=%v txt=%s", isErr, txt2)
+	}
+	if len(add2.SimilarHints) == 0 || add2.SimilarHints[0].ID != add1.ID {
+		t.Errorf("expected similar_hints referencing %s, got %+v", add1.ID, add2.SimilarHints)
+	}
+	var add3 struct {
+		exp.ExperienceRecord
+		Upserted bool `json:"upserted"`
+	}
+	txt3, isErr := toolResultText(t, respByID(t, resps, "3"))
+	if isErr || json.Unmarshal([]byte(txt3), &add3) != nil || !add3.Upserted {
+		t.Fatalf("expected upsert=true on add3: isErr=%v txt=%s", isErr, txt3)
+	}
+
+	// Search compact + filters + score details, list with project filter, get.
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"query":"stdout plugin","project":"alpha","tag":"STDIO","min_confidence":"high","compact":true}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"query":"stdout plugin","include_score_details":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_list","arguments":{"project":"alpha"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_list","arguments":{"domain":"dom-b","project":"alpha"}}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness2_exp_get","arguments":{"domain":"dom-a","id":%q}}}`, add1.ID),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness2_exp_get","arguments":{"id":%q}}}`, add2.ID),
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness2_exp_get","arguments":{"id":"nope"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("search/list/get exit code=%d", code)
+	}
+
+	cTxt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("compact search failed: %s", cTxt)
+	}
+	var cOut struct {
+		Compact bool                      `json:"compact"`
+		Results []exp.CompactSearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(cTxt), &cOut); err != nil {
+		t.Fatalf("decode compact search: %v", err)
+	}
+	if !cOut.Compact || len(cOut.Results) != 1 || cOut.Results[0].ID != add1.ID {
+		t.Fatalf("unexpected compact search output: %+v", cOut)
+	}
+	if strings.Contains(cTxt, `"evidence"`) {
+		t.Errorf("compact search should omit evidence field: %s", cTxt)
+	}
+
+	dTxt, isErr := toolResultText(t, respByID(t, resps, "2"))
+	if isErr {
+		t.Fatalf("details search failed: %s", dTxt)
+	}
+	var dOut struct {
+		Results []exp.SearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(dTxt), &dOut); err != nil || len(dOut.Results) == 0 || dOut.Results[0].Details == nil {
+		t.Fatalf("expected score details in search output: %s (err=%v)", dTxt, err)
+	}
+
+	lTxt, isErr := toolResultText(t, respByID(t, resps, "3"))
+	if isErr {
+		t.Fatalf("list project failed: %s", lTxt)
+	}
+	var lOut struct {
+		Records []exp.ExperienceRecord `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(lTxt), &lOut); err != nil || len(lOut.Records) != 1 || lOut.Records[0].ID != add1.ID {
+		t.Fatalf("unexpected project list: %s (err=%v)", lTxt, err)
+	}
+
+	lbTxt, isErr := toolResultText(t, respByID(t, resps, "4"))
+	if isErr {
+		t.Fatalf("list dom-b/alpha failed: %s", lbTxt)
+	}
+	var lbOut struct {
+		Records []exp.ExperienceRecord `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(lbTxt), &lbOut); err != nil || len(lbOut.Records) != 0 {
+		t.Fatalf("expected 0 records in dom-b for project alpha: %s (err=%v)", lbTxt, err)
+	}
+
+	if txt, isErr := toolResultText(t, respByID(t, resps, "5")); isErr || !strings.Contains(txt, add1.ID) {
+		t.Fatalf("get dom-a failed: isErr=%v txt=%s", isErr, txt)
+	}
+	if txt, isErr := toolResultText(t, respByID(t, resps, "6")); isErr || !strings.Contains(txt, add2.ID) {
+		t.Fatalf("get cross-domain failed: isErr=%v txt=%s", isErr, txt)
+	}
+	if _, isErr := toolResultText(t, respByID(t, resps, "7")); !isErr {
+		t.Fatalf("get missing should return isError=true")
+	}
+
+	// Feedback (sequentially) + stats + merge.
+	for _, fb := range []struct {
+		outcome string
+		note    string
+	}{
+		{"helpful", "saved debugging time"},
+		{"stale", "recheck after refactor"},
+	} {
+		resps, _, code = runMCPLines(t, reg,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_feedback","arguments":{"domain":"dom-a","id":%q,"outcome":%q,"note":%q}}}`, add1.ID, fb.outcome, fb.note),
+		)
+		if code != 0 {
+			t.Fatalf("feedback %s exit code=%d", fb.outcome, code)
+		}
+		if txt, isErr := toolResultText(t, respByID(t, resps, "1")); isErr {
+			t.Fatalf("feedback %s failed: %s", fb.outcome, txt)
+		}
+	}
+
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_stats"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("stats exit code=%d", code)
+	}
+	sTxt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("stats failed: %s", sTxt)
+	}
+	var stats exp.StoreStats
+	if err := json.Unmarshal([]byte(sTxt), &stats); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	if stats.DomainCount != 2 || stats.TotalRecords != 2 || stats.TotalHits != 2 || stats.TotalHelpful != 1 || stats.TotalStale != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_merge","arguments":{"from_domain":"dom-b","to_domain":"dom-a"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("merge exit code=%d", code)
+	}
+	mTxt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("merge failed: %s", mTxt)
+	}
+	var mRep exp.MergeReport
+	if err := json.Unmarshal([]byte(mTxt), &mRep); err != nil {
+		t.Fatalf("decode merge report: %v", err)
+	}
+	if mRep.From != "dom-b" || mRep.To != "dom-a" || mRep.Merged != 1 {
+		t.Fatalf("unexpected merge report: %+v", mRep)
+	}
+
+	// Confirm dom-b is gone after merge.
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_stats"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("post-merge stats exit code=%d", code)
+	}
+	pmTxt, _ := toolResultText(t, respByID(t, resps, "1"))
+	var pmStats exp.StoreStats
+	if err := json.Unmarshal([]byte(pmTxt), &pmStats); err != nil || pmStats.DomainCount != 1 || pmStats.TotalRecords != 1 {
+		t.Fatalf("expected 1 domain / 1 record after merge, got %s (err=%v)", pmTxt, err)
+	}
+}
+
+func TestMCPPluginDoctorAndHotReload(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		t.Fatalf("mkdir pluginsDir: %v", err)
+	}
+	t.Setenv("HARNESS2_HOME", home)
+
+	reg := newTestRegistry(t)
+	cfg := defaultMCPConfig()
+
+	// 1. Empty profile: doctor ok=true with 0 entries; reload emits no notification.
+	resps, notifs, _, code := runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_plugin_doctor"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_plugin_reload"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("step 1 exit code=%d", code)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("expected 0 notifications when nothing changed, got %+v", notifs)
+	}
+	doc1Txt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr || !strings.Contains(doc1Txt, `"ok": true`) {
+		t.Fatalf("step 1 doctor unexpected: isErr=%v txt=%s", isErr, doc1Txt)
+	}
+
+	// 2. Add fake plugin alpha -> reload must emit notifications/tools/list_changed.
+	writeFakePlugin(t, pluginsDir, "alpha", "ok", nil)
+	resps, notifs, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_plugin_reload"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("step 2 exit code=%d", code)
+	}
+	if len(notifs) != 1 || notifs[0].Method != "notifications/tools/list_changed" {
+		t.Fatalf("expected notifications/tools/list_changed after adding alpha, got %+v", notifs)
+	}
+	rel2Txt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("step 2 reload failed: %s", rel2Txt)
+	}
+	var rel2 plugin.ReloadResult
+	if err := json.Unmarshal([]byte(rel2Txt), &rel2); err != nil || len(rel2.Added) != 1 || rel2.Added[0] != "alpha" {
+		t.Fatalf("unexpected reload #2 result: %s (err=%v)", rel2Txt, err)
+	}
+
+	// 3. Reload with no changes emits no notification; tools/list exposes alpha; doctor flags missing binary.
+	badDir := filepath.Join(pluginsDir, "missing-bin")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatalf("mkdir badDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "plugin.json"), []byte(`{"name":"missing-bin","kind":"tool","entry":"definitely-no-such-binary-xyz"}`), 0o644); err != nil {
+		t.Fatalf("write bad manifest: %v", err)
+	}
+	resps, _, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_plugin_doctor"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("step 3 exit code=%d", code)
+	}
+	rawTools, _ := respByID(t, resps, "1").Result["tools"].([]any)
+	foundAlphaEcho := false
+	for _, item := range rawTools {
+		tm, _ := item.(map[string]any)
+		if tm["name"] == "plugin__alpha__echo" {
+			foundAlphaEcho = true
+		}
+	}
+	if !foundAlphaEcho {
+		t.Fatalf("expected plugin__alpha__echo after reload")
+	}
+	doc3Txt, isErr := toolResultText(t, respByID(t, resps, "2"))
+	if isErr {
+		t.Fatalf("step 3 doctor returned tool error: %s", doc3Txt)
+	}
+	var doc3 struct {
+		OK      bool                 `json:"ok"`
+		Entries []plugin.DoctorEntry `json:"entries"`
+	}
+	if err := json.Unmarshal([]byte(doc3Txt), &doc3); err != nil || doc3.OK || len(doc3.Entries) != 2 {
+		t.Fatalf("expected ok=false with 2 doctor entries, got %s (err=%v)", doc3Txt, err)
+	}
+
+	// 4. Remove plugin manifests (on Windows the directory itself is locked as
+	// the running subprocess cwd until reload closes it), then reload and
+	// verify the directory can be removed cleanly.
+	if err := os.Remove(filepath.Join(pluginsDir, "alpha", "plugin.json")); err != nil {
+		t.Fatalf("remove alpha plugin.json: %v", err)
+	}
+	if err := os.RemoveAll(badDir); err != nil {
+		t.Fatalf("remove missing-bin: %v", err)
+	}
+	resps, notifs, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_plugin_reload"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("step 4 exit code=%d", code)
+	}
+	if len(notifs) != 1 || notifs[0].Method != "notifications/tools/list_changed" {
+		t.Fatalf("expected notifications/tools/list_changed after removing alpha, got %+v", notifs)
+	}
+	rel4Txt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("step 4 reload failed: %s", rel4Txt)
+	}
+	var rel4 plugin.ReloadResult
+	if err := json.Unmarshal([]byte(rel4Txt), &rel4); err != nil || len(rel4.Removed) != 1 || rel4.Removed[0] != "alpha" {
+		t.Fatalf("unexpected reload #4 result: %s (err=%v)", rel4Txt, err)
+	}
+	if err := os.RemoveAll(filepath.Join(pluginsDir, "alpha")); err != nil {
+		t.Fatalf("alpha directory still locked after reload: %v", err)
+	}
+
+	// 5. Idempotent reload with no changes emits no notification.
+	_, notifs, _, code = runMCPLinesWithConfig(t, reg, cfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_plugin_reload"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("step 5 exit code=%d", code)
+	}
+	if len(notifs) != 0 {
+		t.Fatalf("expected 0 notifications on unchanged reload, got %+v", notifs)
 	}
 }

@@ -4,7 +4,7 @@
 
 # Harness² MCP Server (Universal — Works with Any IDE)
 
-`harness2 mcp [--profile NAME]` is a standard **newline-delimited JSON-RPC 2.0 stdio MCP server** (`protocolVersion` negotiation: `2025-06-18`, `2025-03-26`, `2024-11-05`). It works with **every IDE and AI client that supports MCP stdio** — not just Antigravity.
+`harness2 mcp [--profile NAME]` is a standard **newline-delimited JSON-RPC 2.0 stdio MCP server** (`protocolVersion` negotiation: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`). It ships tool `annotations`, `structuredContent`, `prompts/*`, `resources/*`, and `notifications/tools/list_changed`, and works with **every IDE and AI client that supports MCP stdio** — not just Antigravity.
 
 ---
 
@@ -99,16 +99,22 @@ Merge `docs/dsh-harness2.cordis.yml` into `~/.dsh/profiles/desktop/cordis.patch.
 
 ---
 
-## Tool Reference (14 Built-in + Dynamic Plugins)
+## Tool Reference (20 Built-in + Dynamic Plugins)
 
 ### Experience Library (Persistent Cross-Session Memory)
 
+Search runs a pure-Go **Hybrid BM25F + Character Trigram RRF + ACT-R Decay** ranker with code-identifier splitting, Vietnamese `Đ/đ` folding, CJK unigrams/bigrams, near-duplicate detection, and an mtime-invalidated domain cache.
+
 | Tool | Required | Optional | Returns |
 |---|---|---|---|
-| `harness2_exp_search` | — | `query`, `domain`, `limit` (`1..50`, default `10`) | Ranked `{store_root, results: [{record, score}]}` |
-| `harness2_exp_add` | `domain`, `cue`, `lesson`, `evidence` | `task`, `confidence` (`high\|medium\|low`), `tags` (`string[]`), `edits`, `id` | Saved record (auto-dedup, secret guard) |
-| `harness2_exp_list` | — | `domain` | Domain summaries or records in one domain |
+| `harness2_exp_search` | — | `query`, `domain`, `project`, `tag`, `min_confidence`, `limit` (`1..50`, default `10`), `compact`, `include_score_details` | Ranked `{store_root, results}` (compact projection when `compact: true`) |
+| `harness2_exp_get` | `id` | `domain` | Full record incl. `evidence`, `edits`, `links`, and recall telemetry |
+| `harness2_exp_add` | `domain`, `cue`, `lesson`, `evidence` | `project`, `task`, `confidence` (`high\|medium\|low`), `tags`, `links`, `edits`, `id` | Flattened record + `upserted` + cross-domain `similar_hints` (secret guard) |
+| `harness2_exp_list` | — | `domain`, `project` | Domain summaries or records in one domain |
 | `harness2_exp_forget` | `domain`, `id` | — | `{removed, domain, id}` |
+| `harness2_exp_feedback` | `id`, `outcome` (`helpful\|stale\|recalled`) | `domain`, `note` | Updated record with ACT-R counters (repeated `stale` auto-demotes confidence) |
+| `harness2_exp_merge` | `from_domain`, `to_domain` | — | `{from, to, moved, merged, skipped}` |
+| `harness2_exp_stats` | — | — | Store totals, confidence breakdown, projects, hits, helpful & stale counts |
 
 ### Harness Auditor
 
@@ -122,7 +128,14 @@ Merge `docs/dsh-harness2.cordis.yml` into `~/.dsh/profiles/desktop/cordis.patch.
 |---|---|---|---|
 | `harness2_plugin_list` | — | — | Registered builtin + lazy external manifests (no spawn) |
 | `harness2_plugin_call` | `plugin`, `tool` | `arguments` (object) | Tool output text from the external plugin |
+| `harness2_plugin_doctor` | — | — | Health check per discovered plugin (incl. relative path traversal guard) |
+| `harness2_plugin_reload` | — | — | Hot-reload profile plugins; emits `notifications/tools/list_changed` |
 | `plugin__<name>__<tool>` | per plugin schema | per plugin schema | Direct proxy to external MCP plugin tools |
+
+### MCP Prompts & Resources (`2025-11-25`)
+
+- **Prompts (`prompts/list`, `prompts/get`):** `harness2_recall` (`topic`, optional `project`/`domain`), `harness2_distill` (`domain`, optional `project`/`summary`), `harness2_evolve` (optional `path`/`domain`).
+- **Resources (`resources/list`, `resources/read`):** `harness2://experience/index` (`text/markdown`), `harness2://experience/stats` (`application/json`), `harness2://plugins` (`application/json`), and dynamic `harness2://experience/<domain>` (`text/markdown`, template `harness2://experience/{domain}`).
 
 ### Benchmarks & Demo
 
@@ -140,6 +153,7 @@ Merge `docs/dsh-harness2.cordis.yml` into `~/.dsh/profiles/desktop/cordis.patch.
 
 ## Protocol Guarantees
 
+- **MCP `2025-11-25` capabilities:** Every built-in tool carries `annotations`; successful JSON-object results include `structuredContent` alongside `content` for protocol versions `2025-06-18` and `2025-11-25`; `tools.listChanged` emits `notifications/tools/list_changed` on plugin reload.
 - **Strict stdout purity:** `os.Stdout` is redirected to `os.Stderr` once for the entire process lifetime; only mutex-serialized NDJSON JSON-RPC frames ever touch stdout.
 - **Concurrent requests & cancellation:** `ping`, `tools/list`, `resources/list`, and `prompts/list` remain instant even during active tool calls; `notifications/cancelled` cancels matching request contexts.
 - **JSON-RPC 2.0 error codes:** `-32700` (parse error, `id: null`), `-32600` (invalid request envelope), `-32601` (unknown method), `-32602` (invalid params / unknown tool / wrong argument type — never silently defaults `max_tasks` or `k`). Notifications (`notifications/*` or omitted `id`) receive zero bytes.

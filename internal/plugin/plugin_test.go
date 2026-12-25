@@ -815,3 +815,300 @@ func TestInstallBundleSinglePlugin(t *testing.T) {
 		t.Fatalf("LoadDir after single install: %v %v", names, err)
 	}
 }
+
+func TestRegistryReloadProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HARNESS2_HOME", home)
+
+	r := NewRegistry()
+	defer r.Close()
+
+	builtinDisposed := false
+	if err := r.Register(Manifest{Name: "builtin-tool", Kind: KindTool}, &FuncPlugin{
+		DisposeFn: func() error {
+			builtinDisposed = true
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(PluginsDir(), "keep", "plugin.json"), fmt.Sprintf(
+		`{"name":"keep","version":"1.0","kind":"tool","entry":%q,"config":{"HARNESS2_TEST_MCP":"1"}}`,
+		os.Args[0],
+	))
+	writeFile(t, filepath.Join(PluginsDir(), "update", "plugin.json"), fmt.Sprintf(
+		`{"name":"update","version":"1.0","kind":"tool","entry":%q,"args":["--v1"],"config":{"HARNESS2_TEST_MCP":"1"},"hooks":["after_task"]}`,
+		os.Args[0],
+	))
+	writeFile(t, filepath.Join(PluginsDir(), "drop", "plugin.json"), fmt.Sprintf(
+		`{"name":"drop","version":"1.0","kind":"tool","entry":%q,"config":{"HARNESS2_TEST_MCP":"1"}}`,
+		os.Args[0],
+	))
+
+	p := Profile{
+		Name:    "default",
+		Plugins: []string{"*"},
+		Config: map[string]any{
+			"update": map[string]any{"OVERRIDE_ENV": "yes"},
+		},
+		Env: map[string]string{"RELOAD_ENV": "v1"},
+	}
+
+	if _, err := r.LoadProfileLazy(p); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start all three external plugins so we can verify live *MCPClient handling.
+	for _, name := range []string{"keep", "update", "drop"} {
+		if _, err := r.Tools(name); err != nil {
+			t.Fatalf("start %s: %v", name, err)
+		}
+	}
+
+	r.mu.RLock()
+	keepBefore := r.plugins["keep"].client
+	updateBefore := r.plugins["update"].client
+	dropBefore := r.plugins["drop"].client
+	r.mu.RUnlock()
+	if keepBefore == nil || updateBefore == nil || dropBefore == nil {
+		t.Fatalf("expected live clients: keep=%v update=%v drop=%v", keepBefore, updateBefore, dropBefore)
+	}
+
+	// Unchanged reload keeps every external plugin live and emits non-nil empty slices.
+	sameRes, err := r.ReloadProfile(p)
+	if err != nil {
+		t.Fatalf("unchanged ReloadProfile: %v", err)
+	}
+	if sameRes.Added == nil || sameRes.Removed == nil || sameRes.Kept == nil {
+		t.Fatalf("expected non-nil slices in ReloadResult: %+v", sameRes)
+	}
+	if len(sameRes.Added) != 0 || len(sameRes.Removed) != 0 || !reflect.DeepEqual(sameRes.Kept, []string{"drop", "keep", "update"}) {
+		t.Fatalf("unexpected unchanged ReloadResult: %+v", sameRes)
+	}
+	rawJSON, err := json.Marshal(sameRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawJSON), `"added":[]`) || !strings.Contains(string(rawJSON), `"removed":[]`) {
+		t.Fatalf("expected empty JSON arrays, got %s", rawJSON)
+	}
+	r.mu.RLock()
+	keepAfterSame := r.plugins["keep"].client
+	r.mu.RUnlock()
+	if keepAfterSame != keepBefore {
+		t.Fatal("unchanged reload replaced keep *MCPClient pointer")
+	}
+
+	// Mutate disk: update "update", remove "drop", add "added" (with spawn marker).
+	writeFile(t, filepath.Join(PluginsDir(), "update", "plugin.json"), fmt.Sprintf(
+		`{"name":"update","version":"2.0","kind":"tool","entry":%q,"args":["--v2"],"config":{"HARNESS2_TEST_MCP":"1"},"hooks":["after_task"]}`,
+		os.Args[0],
+	))
+	if err := os.Remove(filepath.Join(PluginsDir(), "drop", "plugin.json")); err != nil {
+		t.Fatal(err)
+	}
+	addedMarker := filepath.Join(t.TempDir(), "added-spawned")
+	writeFile(t, filepath.Join(PluginsDir(), "added", "plugin.json"), fmt.Sprintf(
+		`{"name":"added","version":"1.0","kind":"tool","entry":%q,"config":{"HARNESS2_TEST_MCP":"1","HARNESS2_TEST_SPAWN_MARKER":%q}}`,
+		os.Args[0], addedMarker,
+	))
+
+	res, err := r.ReloadProfile(p)
+	if err != nil {
+		t.Fatalf("ReloadProfile: %v", err)
+	}
+	if !reflect.DeepEqual(res.Added, []string{"added", "update"}) {
+		t.Fatalf("Added = %v, want [added update]", res.Added)
+	}
+	if !reflect.DeepEqual(res.Removed, []string{"drop"}) {
+		t.Fatalf("Removed = %v, want [drop]", res.Removed)
+	}
+	if !reflect.DeepEqual(res.Kept, []string{"keep"}) {
+		t.Fatalf("Kept = %v, want [keep]", res.Kept)
+	}
+	if len(res.Errors) != 0 {
+		t.Fatalf("Errors = %v, want none", res.Errors)
+	}
+
+	// Verify live client identity & closures.
+	r.mu.RLock()
+	keepAfter := r.plugins["keep"].client
+	updateLoaded := r.plugins["update"]
+	addedLoaded := r.plugins["added"]
+	_, hasDrop := r.plugins["drop"]
+	_, hasBuiltin := r.plugins["builtin-tool"]
+	r.mu.RUnlock()
+
+	if keepAfter != keepBefore {
+		t.Fatal("keep *MCPClient pointer changed across reload")
+	}
+	if keepAfter.closed.Load() {
+		t.Fatal("keep *MCPClient should remain open")
+	}
+	if !updateBefore.closed.Load() {
+		t.Fatal("old update *MCPClient was not closed")
+	}
+	if !dropBefore.closed.Load() {
+		t.Fatal("drop *MCPClient was not closed")
+	}
+	if err := os.RemoveAll(filepath.Join(PluginsDir(), "drop")); err != nil {
+		t.Fatalf("drop directory still locked after reload: %v", err)
+	}
+	if hasDrop {
+		t.Fatal("drop should have been removed from registry")
+	}
+	if !hasBuiltin || builtinDisposed {
+		t.Fatalf("builtin plugin touched: hasBuiltin=%v disposed=%v", hasBuiltin, builtinDisposed)
+	}
+	if updateLoaded == nil || updateLoaded.manifest.Version != "2.0" || !reflect.DeepEqual(updateLoaded.manifest.Args, []string{"--v2"}) {
+		t.Fatalf("updated manifest not applied: %+v", updateLoaded)
+	}
+	if updateLoaded.client != nil {
+		t.Fatal("changed plugin should be re-registered lazily")
+	}
+	if addedLoaded == nil || addedLoaded.client != nil {
+		t.Fatalf("added plugin should be registered lazily: %+v", addedLoaded)
+	}
+	if _, err := os.Stat(addedMarker); err == nil {
+		t.Fatal("ReloadProfile spawned subprocess for added plugin")
+	}
+
+	// Confirm profile env and per-plugin config overrides apply on lazy start.
+	val, err := r.CallTool("update", "getenv", map[string]any{"key": "OVERRIDE_ENV"})
+	if err != nil || val != "yes" {
+		t.Fatalf("OVERRIDE_ENV = %q err=%v", val, err)
+	}
+	envVal, err := r.CallTool("update", "getenv", map[string]any{"key": "RELOAD_ENV"})
+	if err != nil || envVal != "v1" {
+		t.Fatalf("RELOAD_ENV = %q err=%v", envVal, err)
+	}
+
+	// A malformed unrelated manifest records an error without tearing down valid plugins.
+	writeFile(t, filepath.Join(PluginsDir(), "broken", "plugin.json"), `{not json`)
+	errRes, err := r.ReloadProfile(p)
+	if err != nil {
+		t.Fatalf("ReloadProfile with broken manifest returned err: %v", err)
+	}
+	if len(errRes.Errors) == 0 {
+		t.Fatalf("expected discovery error recorded in Errors: %+v", errRes)
+	}
+	if len(errRes.Removed) != 0 || errRes.Removed == nil {
+		t.Fatalf("expected no plugins removed on discovery error: %+v", errRes)
+	}
+	if !reflect.DeepEqual(errRes.Kept, []string{"added", "keep", "update"}) {
+		t.Fatalf("Kept on error = %v, want [added keep update]", errRes.Kept)
+	}
+	if _, ok := r.Get("builtin-tool"); !ok {
+		t.Fatal("builtin plugin disappeared after discovery error")
+	}
+}
+
+func TestDoctorProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HARNESS2_HOME", home)
+
+	// Empty plugins directory returns non-nil empty slice.
+	emptyEntries, err := DoctorProfile(Profile{Name: "empty", Plugins: []string{"*"}})
+	if err != nil {
+		t.Fatalf("empty DoctorProfile: %v", err)
+	}
+	if emptyEntries == nil || len(emptyEntries) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %#v", emptyEntries)
+	}
+
+	writeFile(t, filepath.Join(PluginsDir(), "alpha-valid", "plugin.json"), fmt.Sprintf(
+		`{"name":"alpha-valid","kind":"tool","entry":%q}`,
+		os.Args[0],
+	))
+	writeFile(t, filepath.Join(PluginsDir(), "beta-missing-bin", "plugin.json"),
+		`{"name":"beta-missing-bin","kind":"tool","entry":"harness2-nonexistent-binary-xyz-99999"}`,
+	)
+	writeFile(t, filepath.Join(PluginsDir(), "delta-dir-entry", "plugin.json"),
+		`{"name":"delta-dir-entry","kind":"tool","entry":"./subdir"}`,
+	)
+	if err := os.MkdirAll(filepath.Join(PluginsDir(), "delta-dir-entry", "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(PluginsDir(), "epsilon-missing-fields", "plugin.json"),
+		`{"name":"epsilon-missing-fields"}`,
+	)
+	writeFile(t, filepath.Join(PluginsDir(), "eta-rel-valid", "plugin.json"),
+		`{"name":"eta-rel-valid","kind":"tool","entry":"./helper.bin"}`,
+	)
+	writeFile(t, filepath.Join(PluginsDir(), "eta-rel-valid", "helper.bin"), "stub")
+	writeFile(t, filepath.Join(PluginsDir(), "gamma-traversal", "plugin.json"),
+		`{"name":"gamma-traversal","kind":"tool","entry":"../../evil"}`,
+	)
+	writeFile(t, filepath.Join(PluginsDir(), "zeta-rel-missing", "plugin.json"),
+		`{"name":"zeta-rel-missing","kind":"tool","entry":"./no-such-file"}`,
+	)
+
+	entries, err := DoctorProfile(Profile{Name: "doc", Plugins: []string{"*"}})
+	if err != nil {
+		t.Fatalf("DoctorProfile: %v", err)
+	}
+	byName := make(map[string]DoctorEntry, len(entries))
+	var names []string
+	for _, e := range entries {
+		if e.Issues == nil {
+			t.Fatalf("entry %q has nil Issues slice", e.Name)
+		}
+		names = append(names, e.Name)
+		byName[e.Name] = e
+	}
+	wantOrder := []string{
+		"alpha-valid",
+		"beta-missing-bin",
+		"delta-dir-entry",
+		"epsilon-missing-fields",
+		"eta-rel-valid",
+		"gamma-traversal",
+		"zeta-rel-missing",
+	}
+	if !reflect.DeepEqual(names, wantOrder) {
+		t.Fatalf("order = %v, want %v", names, wantOrder)
+	}
+
+	alpha := byName["alpha-valid"]
+	if !alpha.OK || len(alpha.Issues) != 0 {
+		t.Fatalf("alpha-valid = %+v", alpha)
+	}
+	alphaJSON, err := json.Marshal(alpha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(alphaJSON), `"issues":[]`) {
+		t.Fatalf("expected non-null empty issues JSON, got %s", alphaJSON)
+	}
+
+	eta := byName["eta-rel-valid"]
+	if !eta.OK || len(eta.Issues) != 0 {
+		t.Fatalf("eta-rel-valid = %+v", eta)
+	}
+
+	beta := byName["beta-missing-bin"]
+	if beta.OK || len(beta.Issues) == 0 {
+		t.Fatalf("beta-missing-bin = %+v", beta)
+	}
+
+	gamma := byName["gamma-traversal"]
+	if gamma.OK || len(gamma.Issues) == 0 || !strings.Contains(gamma.Issues[0], "escapes base directory") {
+		t.Fatalf("gamma-traversal = %+v", gamma)
+	}
+
+	delta := byName["delta-dir-entry"]
+	if delta.OK || len(delta.Issues) == 0 || !strings.Contains(delta.Issues[0], "directory") {
+		t.Fatalf("delta-dir-entry = %+v", delta)
+	}
+
+	epsilon := byName["epsilon-missing-fields"]
+	if epsilon.OK || len(epsilon.Issues) != 2 {
+		t.Fatalf("epsilon-missing-fields = %+v", epsilon)
+	}
+
+	zeta := byName["zeta-rel-missing"]
+	if zeta.OK || len(zeta.Issues) == 0 {
+		t.Fatalf("zeta-rel-missing = %+v", zeta)
+	}
+}

@@ -165,6 +165,17 @@ func marshalMCPJSON(v any) (string, bool, error) {
 	return string(out), true, nil
 }
 
+type mcpExtraEnv struct {
+	profileName       string
+	notifyToolsChange func()
+}
+
+type mcpExpAddOutput struct {
+	exp.ExperienceRecord
+	Upserted     bool              `json:"upserted"`
+	SimilarHints []exp.SimilarHint `json:"similar_hints,omitempty"`
+}
+
 func isExtraTool(name string) bool {
 	switch name {
 	case "harness2_check",
@@ -173,9 +184,15 @@ func isExtraTool(name string) bool {
 		"harness2_report",
 		"harness2_plugin_list",
 		"harness2_plugin_call",
+		"harness2_plugin_doctor",
+		"harness2_plugin_reload",
 		"harness2_exp_search",
+		"harness2_exp_get",
 		"harness2_exp_add",
 		"harness2_exp_list",
+		"harness2_exp_stats",
+		"harness2_exp_feedback",
+		"harness2_exp_merge",
 		"harness2_exp_forget",
 		"harness2_audit_harness":
 		return true
@@ -184,7 +201,7 @@ func isExtraTool(name string) bool {
 }
 
 // mcpCallExtra handles the operator tools beyond the demo surface.
-func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args map[string]any) (string, bool, error) {
+func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, name string, args map[string]any) (string, bool, error) {
 	if err := ctx.Err(); err != nil {
 		if isExtraTool(name) {
 			return "", true, err
@@ -478,6 +495,49 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args m
 		}
 		return text, true, nil
 
+	case "harness2_plugin_doctor":
+		prof, err := plugin.LoadProfile(env.profileName)
+		if err != nil {
+			return "", true, err
+		}
+		entries, docErr := plugin.DoctorProfile(prof)
+		if entries == nil {
+			entries = []plugin.DoctorEntry{}
+		}
+		allOK := docErr == nil
+		for _, e := range entries {
+			if !e.OK {
+				allOK = false
+				break
+			}
+		}
+		out := map[string]any{
+			"profile": prof.Name,
+			"ok":      allOK,
+			"entries": entries,
+		}
+		if docErr != nil {
+			out["error"] = docErr.Error()
+		}
+		return marshalMCPJSON(out)
+
+	case "harness2_plugin_reload":
+		if reg == nil {
+			return "", true, fmt.Errorf("plugin registry unavailable")
+		}
+		prof, err := plugin.LoadProfile(env.profileName)
+		if err != nil {
+			return "", true, err
+		}
+		res, err := reg.ReloadProfile(prof)
+		if err != nil {
+			return "", true, err
+		}
+		if (len(res.Added) > 0 || len(res.Removed) > 0) && env.notifyToolsChange != nil {
+			env.notifyToolsChange()
+		}
+		return marshalMCPJSON(res)
+
 	case "harness2_exp_search":
 		query, err := mcpStr(args, "query", "")
 		if err != nil {
@@ -487,14 +547,50 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args m
 		if err != nil {
 			return "", true, err
 		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		tag, err := mcpStr(args, "tag", "")
+		if err != nil {
+			return "", true, err
+		}
+		minConfidence, err := mcpStr(args, "min_confidence", "")
+		if err != nil {
+			return "", true, err
+		}
 		limit, err := mcpIntStrict(args, "limit", expDefaultSearchLimit, 1, expMaxSearchLimit)
 		if err != nil {
 			return "", true, err
 		}
-		store := expStore()
-		results, err := store.Search(query, domain, limit)
+		compact, err := mcpBool(args, "compact")
 		if err != nil {
 			return "", true, err
+		}
+		includeScoreDetails, err := mcpBool(args, "include_score_details")
+		if err != nil {
+			return "", true, err
+		}
+		store := expStore()
+		results, err := store.SearchWithOptions(exp.SearchOptions{
+			Query:               query,
+			Domain:              domain,
+			Project:             project,
+			Tag:                 tag,
+			MinConfidence:       minConfidence,
+			Limit:               limit,
+			Compact:             compact,
+			IncludeScoreDetails: includeScoreDetails,
+		})
+		if err != nil {
+			return "", true, err
+		}
+		if compact {
+			return marshalMCPJSON(map[string]any{
+				"store_root": store.Root,
+				"compact":    true,
+				"results":    exp.ToCompact(results),
+			})
 		}
 		if results == nil {
 			results = []exp.SearchResult{}
@@ -504,8 +600,33 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args m
 			"results":    results,
 		})
 
+	case "harness2_exp_get":
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		id, err := mcpStr(args, "id", "")
+		if err != nil {
+			return "", true, err
+		}
+		rec, found, err := expStore().Get(domain, id)
+		if err != nil {
+			return "", true, err
+		}
+		if !found {
+			if strings.TrimSpace(domain) != "" {
+				return "", true, fmt.Errorf("experience record %q not found in domain %q", id, domain)
+			}
+			return "", true, fmt.Errorf("experience record %q not found", id)
+		}
+		return marshalMCPJSON(rec)
+
 	case "harness2_exp_add":
 		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
 		if err != nil {
 			return "", true, err
 		}
@@ -533,6 +654,10 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args m
 		if err != nil {
 			return "", true, err
 		}
+		links, err := mcpStringSlice(args, "links")
+		if err != nil {
+			return "", true, err
+		}
 		edits, err := mcpStr(args, "edits", "")
 		if err != nil {
 			return "", true, err
@@ -541,44 +666,88 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args m
 		if err != nil {
 			return "", true, err
 		}
-		saved, err := expStore().Add(exp.ExperienceRecord{
+		res, err := expStore().AddWithOptions(exp.ExperienceRecord{
 			ID:         id,
 			Domain:     domain,
+			Project:    project,
 			Task:       task,
 			Cue:        cue,
 			Lesson:     lesson,
 			Evidence:   evidence,
 			Confidence: confidence,
 			Tags:       tags,
+			Links:      links,
 			Edits:      edits,
-		})
+		}, exp.AddRecordOptions{})
 		if err != nil {
 			return "", true, err
 		}
-		return marshalMCPJSON(saved)
+		return marshalMCPJSON(mcpExpAddOutput{
+			ExperienceRecord: res.Record,
+			Upserted:         res.Upserted,
+			SimilarHints:     res.Similar,
+		})
 
 	case "harness2_exp_list":
 		domain, err := mcpStr(args, "domain", "")
 		if err != nil {
 			return "", true, err
 		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
 		store := expStore()
+		filterProject := strings.TrimSpace(project)
 		if strings.TrimSpace(domain) == "" {
 			domains, err := store.ListDomains()
 			if err != nil {
 				return "", true, err
 			}
-			if domains == nil {
-				domains = []exp.DomainSummary{}
+			if filterProject == "" {
+				if domains == nil {
+					domains = []exp.DomainSummary{}
+				}
+				return marshalMCPJSON(map[string]any{
+					"store_root": store.Root,
+					"domains":    domains,
+				})
+			}
+			filtered := []exp.ExperienceRecord{}
+			for _, d := range domains {
+				recs, err := store.ListDomain(d.Domain)
+				if err != nil {
+					return "", true, err
+				}
+				for _, r := range recs {
+					if strings.EqualFold(strings.TrimSpace(r.Project), filterProject) {
+						filtered = append(filtered, r)
+					}
+				}
 			}
 			return marshalMCPJSON(map[string]any{
 				"store_root": store.Root,
-				"domains":    domains,
+				"project":    filterProject,
+				"records":    filtered,
 			})
 		}
 		records, err := store.ListDomain(domain)
 		if err != nil {
 			return "", true, err
+		}
+		if filterProject != "" {
+			filtered := make([]exp.ExperienceRecord, 0, len(records))
+			for _, r := range records {
+				if strings.EqualFold(strings.TrimSpace(r.Project), filterProject) {
+					filtered = append(filtered, r)
+				}
+			}
+			return marshalMCPJSON(map[string]any{
+				"store_root": store.Root,
+				"domain":     domain,
+				"project":    filterProject,
+				"records":    filtered,
+			})
 		}
 		if records == nil {
 			records = []exp.ExperienceRecord{}
@@ -588,6 +757,51 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, name string, args m
 			"domain":     domain,
 			"records":    records,
 		})
+
+	case "harness2_exp_stats":
+		stats, err := expStore().Stats()
+		if err != nil {
+			return "", true, err
+		}
+		return marshalMCPJSON(stats)
+
+	case "harness2_exp_feedback":
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		id, err := mcpStr(args, "id", "")
+		if err != nil {
+			return "", true, err
+		}
+		outcome, err := mcpStr(args, "outcome", "")
+		if err != nil {
+			return "", true, err
+		}
+		note, err := mcpStr(args, "note", "")
+		if err != nil {
+			return "", true, err
+		}
+		rec, err := expStore().Feedback(domain, id, outcome, note)
+		if err != nil {
+			return "", true, err
+		}
+		return marshalMCPJSON(rec)
+
+	case "harness2_exp_merge":
+		fromDomain, err := mcpStr(args, "from_domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		toDomain, err := mcpStr(args, "to_domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		rep, err := expStore().MergeDomain(fromDomain, toDomain)
+		if err != nil {
+			return "", true, err
+		}
+		return marshalMCPJSON(rep)
 
 	case "harness2_exp_forget":
 		domain, err := mcpStr(args, "domain", "")
@@ -633,6 +847,7 @@ func mcpToolsExtra() []map[string]any {
 		{
 			"name":        "harness2_check",
 			"description": "Check one installed benchmark (jb, lab, wb) before running adaptation and judging.",
+			"annotations": toolAnnotations("Check Benchmark", true, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -646,6 +861,7 @@ func mcpToolsExtra() []map[string]any {
 		{
 			"name":        "harness2_run",
 			"description": "Run one adaptation sweep for a benchmark cell. Use dry_run=true to preview the task stream without spending money.",
+			"annotations": toolAnnotations("Run Adaptation Sweep", false, false, false, true),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -664,6 +880,7 @@ func mcpToolsExtra() []map[string]any {
 		{
 			"name":        "harness2_judge",
 			"description": "Score the selected run of each finished task in one namespace and cache judged.json.",
+			"annotations": toolAnnotations("Judge Benchmark Runs", false, false, false, true),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -679,6 +896,7 @@ func mcpToolsExtra() []map[string]any {
 		{
 			"name":        "harness2_report",
 			"description": "Render the score report for one benchmark cell from cached judged.json rows.",
+			"annotations": toolAnnotations("Render Score Report", true, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -694,11 +912,13 @@ func mcpToolsExtra() []map[string]any {
 		{
 			"name":        "harness2_plugin_list",
 			"description": "List the loaded harness2 plugins (builtin + external MCP plugins).",
+			"annotations": toolAnnotations("List Plugins", true, false, true, false),
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			"name":        "harness2_plugin_call",
 			"description": "Call a tool on a loaded external MCP plugin.",
+			"annotations": toolAnnotations("Call Plugin Tool", false, true, false, true),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -710,30 +930,64 @@ func mcpToolsExtra() []map[string]any {
 			},
 		},
 		{
+			"name":        "harness2_plugin_doctor",
+			"description": "Inspect the active profile's plugin manifests and verify entry resolution without spawning subprocesses.",
+			"annotations": toolAnnotations("Doctor Plugins", true, false, true, false),
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "harness2_plugin_reload",
+			"description": "Hot-reload external plugins for the active profile from disk and emit notifications/tools/list_changed when the tool set changes.",
+			"annotations": toolAnnotations("Reload Plugins", false, false, true, false),
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
 			"name":        "harness2_exp_search",
-			"description": "Search the cross-session Experience Library (cue/lesson/evidence) across all domains or within one domain.",
+			"description": "Search the cross-session Experience Library using hybrid BM25F + Trigram RRF + ACT-R ranking, with optional project/tag/confidence filters and compact output.",
+			"annotations": toolAnnotations("Search Experience Library", true, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":  map[string]any{"type": "string", "description": "search query (empty returns newest records)"},
-					"domain": map[string]any{"type": "string", "description": "optional domain filter"},
-					"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "max results to return (default 10)"},
+					"query":                 map[string]any{"type": "string", "description": "search query (empty returns newest records)"},
+					"domain":                map[string]any{"type": "string", "description": "optional domain filter"},
+					"project":               map[string]any{"type": "string", "description": "optional project filter (case-insensitive)"},
+					"tag":                   map[string]any{"type": "string", "description": "optional tag filter (case-insensitive)"},
+					"min_confidence":        map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}, "description": "optional minimum confidence filter"},
+					"limit":                 map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "max results to return (default 10)"},
+					"compact":               map[string]any{"type": "boolean", "description": "return token-efficient compact projections"},
+					"include_score_details": map[string]any{"type": "boolean", "description": "include component BM25F/trigram/RRF/ACT-R score breakdowns"},
 				},
 			},
 		},
 		{
+			"name":        "harness2_exp_get",
+			"description": "Fetch a single Experience Library record by id (optionally scoped to one domain).",
+			"annotations": toolAnnotations("Get Experience Record", true, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":     map[string]any{"type": "string", "description": "record id to fetch"},
+					"domain": map[string]any{"type": "string", "description": "optional domain name to narrow lookup"},
+				},
+				"required": []string{"id"},
+			},
+		},
+		{
 			"name":        "harness2_exp_add",
-			"description": "Add or upsert a persistent experience record (cue, lesson, evidence) into the Experience Library.",
+			"description": "Add or upsert a persistent experience record (cue, lesson, evidence) into the Experience Library, returning upserted status and near-duplicate similar_hints.",
+			"annotations": toolAnnotations("Add Experience Record", false, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"domain":     map[string]any{"type": "string", "description": "domain name (safe relative segment)"},
+					"project":    map[string]any{"type": "string", "description": "optional project name"},
 					"cue":        map[string]any{"type": "string", "description": "triggering situation or symptom"},
 					"lesson":     map[string]any{"type": "string", "description": "verified action or rule learned"},
 					"evidence":   map[string]any{"type": "string", "description": "command, test, or outcome backing the lesson"},
 					"task":       map[string]any{"type": "string", "description": "optional task identifier"},
 					"confidence": map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
 					"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"links":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional related record ids, paths, or references"},
 					"edits":      map[string]any{"type": "string", "description": "optional edit summary or diff notes"},
 					"id":         map[string]any{"type": "string", "description": "optional explicit record id for upsert"},
 				},
@@ -742,17 +996,54 @@ func mcpToolsExtra() []map[string]any {
 		},
 		{
 			"name":        "harness2_exp_list",
-			"description": "List Experience Library domain summaries, or all records in one domain.",
+			"description": "List Experience Library domain summaries, or all records in one domain (optionally filtered by project).",
+			"annotations": toolAnnotations("List Experience Library", true, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"domain": map[string]any{"type": "string", "description": "optional domain name; omit to list domain summaries"},
+					"domain":  map[string]any{"type": "string", "description": "optional domain name; omit to list domain summaries"},
+					"project": map[string]any{"type": "string", "description": "optional case-insensitive project filter"},
 				},
+			},
+		},
+		{
+			"name":        "harness2_exp_stats",
+			"description": "Return aggregate statistics across the Experience Library (domains, records, confidence counts, projects, and ACT-R telemetry).",
+			"annotations": toolAnnotations("Experience Library Stats", true, false, true, false),
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "harness2_exp_feedback",
+			"description": "Record recall or utility feedback (helpful, stale, recalled) on an Experience Library record to refine ACT-R ranking and auto-demote stale lessons.",
+			"annotations": toolAnnotations("Record Experience Feedback", false, false, false, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":      map[string]any{"type": "string", "description": "record id"},
+					"outcome": map[string]any{"type": "string", "enum": []string{"helpful", "stale", "recalled"}, "description": "feedback outcome"},
+					"domain":  map[string]any{"type": "string", "description": "optional domain name to narrow lookup"},
+					"note":    map[string]any{"type": "string", "description": "optional brief note appended to evidence (secret-scanned)"},
+				},
+				"required": []string{"id", "outcome"},
+			},
+		},
+		{
+			"name":        "harness2_exp_merge",
+			"description": "Merge all records from one Experience Library domain into another, consolidating matching IDs/cues and removing the source domain when empty.",
+			"annotations": toolAnnotations("Merge Experience Domains", false, true, false, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"from_domain": map[string]any{"type": "string", "description": "source domain name"},
+					"to_domain":   map[string]any{"type": "string", "description": "destination domain name"},
+				},
+				"required": []string{"from_domain", "to_domain"},
 			},
 		},
 		{
 			"name":        "harness2_exp_forget",
 			"description": "Remove one experience record from the Experience Library by domain and id.",
+			"annotations": toolAnnotations("Forget Experience Record", false, true, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -765,6 +1056,7 @@ func mcpToolsExtra() []map[string]any {
 		{
 			"name":        "harness2_audit_harness",
 			"description": "Audit an Antigravity plugin or workspace harness directory for manifest, MCP config, hook, skill, rule, BOM, and secret hygiene.",
+			"annotations": toolAnnotations("Audit Harness Directory", true, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

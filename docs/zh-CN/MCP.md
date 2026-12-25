@@ -4,7 +4,7 @@
 
 # Harness² MCP 服务器（通用版 — 支持所有 IDE）
 
-`harness2 mcp [--profile NAME]` 是标准的**换行分隔 JSON-RPC 2.0 stdio MCP 服务器**（自动协商 `protocolVersion`：`2025-06-18`、`2025-03-26`、`2024-11-05`）。支持**所有兼容 MCP stdio 的 IDE 和 AI 客户端**，不仅限于 Antigravity。
+`harness2 mcp [--profile NAME]` 是标准的**换行分隔 JSON-RPC 2.0 stdio MCP 服务器**（自动协商 `protocolVersion`：`2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`），完整支持 `annotations`、`structuredContent`、`prompts/*`、`resources/*` 与 `notifications/tools/list_changed`。支持**所有兼容 MCP stdio 的 IDE 和 AI 客户端**，不仅限于 Antigravity。
 
 ---
 
@@ -79,16 +79,22 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\path\to\harness2\.harness2" -- "C:\
 
 ---
 
-## 14 个内置工具（+ 动态插件代理）
+## 20 个内置工具（+ 动态插件代理）
 
 ### Experience Library（跨会话经验库）
 
+检索引擎采用纯 Go 实现的 **BM25F + 字符三元组（Trigram）RRF + ACT-R 衰减** 混合排序，支持代码标识符拆分、越南语 `Đ/đ` 折叠、CJK 单字/双字分词、近似重复检测与按 mtime 失效的领域缓存。
+
 | 工具 | 必填参数 | 可选参数 | 返回 |
 |---|---|---|---|
-| `harness2_exp_search` | — | `query`、`domain`、`limit`（`1..50`，默认 `10`） | `{store_root, results: [{record, score}]}`（支持中文/越南语/Unicode） |
-| `harness2_exp_add` | `domain`、`cue`、`lesson`、`evidence` | `task`、`confidence`、`tags`、`edits`、`id` | 已保存记录（自动去重、拦截敏感密钥） |
-| `harness2_exp_list` | — | `domain` | 领域摘要或单个领域的全部记录 |
+| `harness2_exp_search` | — | `query`、`domain`、`project`、`tag`、`min_confidence`、`limit`（`1..50`，默认 `10`）、`compact`、`include_score_details` | `{store_root, results}`（`compact: true` 时返回精简投影） |
+| `harness2_exp_get` | `id` | `domain` | 完整记录，含 `evidence`、`edits`、`links` 与召回统计 |
+| `harness2_exp_add` | `domain`、`cue`、`lesson`、`evidence` | `project`、`task`、`confidence`、`tags`、`links`、`edits`、`id` | 扁平记录 + `upserted` + 跨领域 `similar_hints`（密钥拦截） |
+| `harness2_exp_list` | — | `domain`、`project` | 领域摘要或单个领域的全部记录 |
 | `harness2_exp_forget` | `domain`、`id` | — | `{removed, domain, id}` |
+| `harness2_exp_feedback` | `id`、`outcome`（`helpful\|stale\|recalled`） | `domain`、`note` | 更新 ACT-R 计数后的记录（连续 `stale` 自动降级） |
+| `harness2_exp_merge` | `from_domain`、`to_domain` | — | `{from, to, moved, merged, skipped}` |
+| `harness2_exp_stats` | — | — | 总量、置信度分布、项目统计及 hits / helpful / stale 汇总 |
 
 ### Harness 审计器
 
@@ -102,7 +108,14 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\path\to\harness2\.harness2" -- "C:\
 |---|---|---|---|
 | `harness2_plugin_list` | — | — | 列出内置与外部插件（不启动子进程） |
 | `harness2_plugin_call` | `plugin`、`tool` | `arguments` | 调用指定外部插件工具 |
+| `harness2_plugin_doctor` | — | — | 校验插件清单与入口文件（含路径穿越检查） |
+| `harness2_plugin_reload` | — | — | 热重载当前 Profile 插件并推送 `notifications/tools/list_changed` |
 | `plugin__<name>__<tool>` | 按插件 Schema | 按插件 Schema | 自动代理外部 MCP 插件工具 |
+
+### MCP Prompts 与 Resources（`2025-11-25`）
+
+- **Prompts（`prompts/list`、`prompts/get`）：** `harness2_recall`（`topic`，可选 `project`/`domain`）、`harness2_distill`（`domain`，可选 `project`/`summary`）、`harness2_evolve`（可选 `path`/`domain`）。
+- **Resources（`resources/list`、`resources/read`）：** `harness2://experience/index`（`text/markdown`）、`harness2://experience/stats`（`application/json`）、`harness2://plugins`（`application/json`）及动态 `harness2://experience/<domain>`（模板 `harness2://experience/{domain}`）。
 
 ### 基准测试与演示
 
@@ -113,6 +126,7 @@ claude mcp add harness2 -e HARNESS2_HOME="C:\path\to\harness2\.harness2" -- "C:\
 
 ## 协议与安全保障
 
+- **MCP `2025-11-25` 特性：** 所有内置工具均附带 `annotations`；`2025-06-18` 与 `2025-11-25` 协议下 JSON 对象结果同时输出 `structuredContent` 与 `content`；插件热重载时推送 `notifications/tools/list_changed`。
 - **严格纯净 stdout：** 启动时一次性将 `os.Stdout` 重定向至 `os.Stderr`，stdout 仅通过互斥锁输出 NDJSON JSON-RPC 帧。
 - **并发与取消：** `ping`、`tools/list`、`resources/list`、`prompts/list` 即时响应；支持 `notifications/cancelled`。
 - **标准 JSON-RPC 2.0 错误码：** `-32700`（解析错误，`id: null`）、`-32600`（请求信封无效）、`-32601`（方法不存在）、`-32602`（参数或工具无效，绝不静默回退 `k` 或 `max_tasks`）。Notification 不返回任何字节。

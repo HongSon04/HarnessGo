@@ -1,0 +1,380 @@
+package exp
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	storeLockFileName = ".store.lock"
+	staleLockAge      = 30 * time.Second
+	lockWaitTimeout   = 5 * time.Second
+)
+
+var lockTokenSeq atomic.Uint64
+
+// cachedDomain stores immutable pre-indexed records for one domain directory.
+// Any update or reload constructs a new *cachedDomain and replaces the map entry.
+type cachedDomain struct {
+	dirName  string
+	domain   string
+	docs     []indexedRecord
+	sumLen   [6]float64
+	nonEmpty [6]int
+	modTime  time.Time
+	size     int64
+}
+
+func newCachedDomain(dirName string, records []ExperienceRecord, modTime time.Time, size int64) *cachedDomain {
+	docs := make([]indexedRecord, len(records))
+	var sumLen [6]float64
+	var nonEmpty [6]int
+	for i, rec := range records {
+		d := buildIndexedRecord(rec)
+		for f := 0; f < 6; f++ {
+			if d.fieldLen[f] > 0 {
+				sumLen[f] += float64(d.fieldLen[f])
+				nonEmpty[f]++
+			}
+		}
+		docs[i] = d
+	}
+	displayDomain := dirName
+	if len(records) > 0 {
+		if d := strings.TrimSpace(records[0].Domain); d != "" {
+			displayDomain = d
+		}
+	}
+	return &cachedDomain{
+		dirName:  dirName,
+		domain:   displayDomain,
+		docs:     docs,
+		sumLen:   sumLen,
+		nonEmpty: nonEmpty,
+		modTime:  modTime,
+		size:     size,
+	}
+}
+
+type diskSnapshot struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
+type fileLock struct {
+	path  string
+	token string
+}
+
+func (s *Store) lockPath() string {
+	return filepath.Join(s.Root, storeLockFileName)
+}
+
+// acquireFileLock creates <root>/.store.lock exclusively using O_CREATE|O_EXCL,
+// reclaims stale locks older than 30s, and retries with bounded backoff.
+func (s *Store) acquireFileLock() (*fileLock, error) {
+	if strings.TrimSpace(s.Root) == "" {
+		return nil, fmt.Errorf("store root is required")
+	}
+	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+		return nil, fmt.Errorf("create store root: %w", err)
+	}
+	lp := s.lockPath()
+	token := fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), lockTokenSeq.Add(1))
+	deadline := time.Now().Add(lockWaitTimeout)
+	backoff := 2 * time.Millisecond
+
+	for {
+		f, err := os.OpenFile(lp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, writeErr := f.WriteString(token)
+			closeErr := f.Close()
+			if writeErr != nil || closeErr != nil {
+				_ = os.Remove(lp)
+				if writeErr != nil {
+					return nil, fmt.Errorf("write store lock: %w", writeErr)
+				}
+				return nil, fmt.Errorf("close store lock: %w", closeErr)
+			}
+			return &fileLock{path: lp, token: token}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("acquire store lock: %w", err)
+		}
+
+		// Reclaim abandoned locks older than staleLockAge.
+		if info, statErr := os.Stat(lp); statErr == nil && time.Since(info.ModTime()) > staleLockAge {
+			_ = os.Remove(lp)
+			continue
+		}
+
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timeout waiting for store lock %s", lp)
+		}
+		time.Sleep(backoff)
+		backoff *= 2
+		if backoff > 50*time.Millisecond {
+			backoff = 50 * time.Millisecond
+		}
+	}
+}
+
+func (l *fileLock) unlock() {
+	if l == nil {
+		return
+	}
+	data, err := os.ReadFile(l.path)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(string(data)) == l.token {
+		_ = os.Remove(l.path)
+	}
+}
+
+func readRecordsFileWithStat(path string) ([]ExperienceRecord, diskSnapshot, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ExperienceRecord{}, diskSnapshot{exists: false}, nil
+		}
+		return nil, diskSnapshot{}, err
+	}
+	records, err := readRecordsFile(path)
+	if err != nil {
+		return nil, diskSnapshot{}, err
+	}
+	return records, diskSnapshot{
+		exists:  true,
+		modTime: info.ModTime(),
+		size:    info.Size(),
+	}, nil
+}
+
+func verifyDiskSnapshot(path string, snap diskSnapshot) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if snap.exists {
+				return fmt.Errorf("concurrent modification detected: %s was removed", path)
+			}
+			return nil
+		}
+		return err
+	}
+	if !snap.exists {
+		return fmt.Errorf("concurrent modification detected: %s was created externally", path)
+	}
+	if !info.ModTime().Equal(snap.modTime) || info.Size() != snap.size {
+		return fmt.Errorf("concurrent modification detected: %s changed externally", path)
+	}
+	return nil
+}
+
+func (s *Store) ensureCacheLocked() {
+	if s.cache == nil {
+		s.cache = make(map[string]*cachedDomain)
+	}
+}
+
+func (s *Store) setCachedDomain(dirName string, records []ExperienceRecord, recPath string) {
+	info, err := os.Stat(recPath)
+	if err != nil {
+		s.deleteCachedDomain(dirName)
+		return
+	}
+	entry := newCachedDomain(dirName, cloneRecords(records), info.ModTime(), info.Size())
+	s.cacheMu.Lock()
+	s.ensureCacheLocked()
+	s.cache[dirName] = entry
+	s.cacheMu.Unlock()
+}
+
+func (s *Store) deleteCachedDomain(dirName string) {
+	s.cacheMu.Lock()
+	if s.cache != nil {
+		delete(s.cache, dirName)
+	}
+	s.cacheMu.Unlock()
+}
+
+func (s *Store) clearCache() {
+	s.cacheMu.Lock()
+	s.cache = nil
+	s.cacheMu.Unlock()
+}
+
+// loadDomainCachedEntry returns the immutable cached domain entry for dirName,
+// reloading and re-indexing only when records.json mtime or size changes.
+// Callers must hold s.mu.RLock() or s.mu.Lock().
+func (s *Store) loadDomainCachedEntry(dirName, recPath string) (*cachedDomain, error) {
+	info, err := os.Stat(recPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.deleteCachedDomain(dirName)
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	s.cacheMu.Lock()
+	entry := s.cache[dirName]
+	s.cacheMu.Unlock()
+	if entry != nil && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
+		return entry, nil
+	}
+
+	records, err := readRecordsFile(recPath)
+	if err != nil {
+		return nil, err
+	}
+	sortRecordsByUpdatedDesc(records)
+
+	entry = newCachedDomain(dirName, records, info.ModTime(), info.Size())
+	s.cacheMu.Lock()
+	s.ensureCacheLocked()
+	s.cache[dirName] = entry
+	s.cacheMu.Unlock()
+
+	return entry, nil
+}
+
+// loadDomainCached returns a cloned copy of records for dirName, reusing the
+// in-memory cache when records.json mtime and size are unchanged.
+// Callers must hold s.mu.RLock() or s.mu.Lock().
+func (s *Store) loadDomainCached(dirName, recPath string) ([]ExperienceRecord, error) {
+	entry, err := s.loadDomainCachedEntry(dirName, recPath)
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil || len(entry.docs) == 0 {
+		return []ExperienceRecord{}, nil
+	}
+	return cloneRecordsFromDocs(entry.docs), nil
+}
+
+// readAllDomainEntriesCachedLocked scans s.Root, reloads only changed or new
+// domains, drops deleted domains from cache, and returns immutable entries
+// sorted by display domain without cloning records.
+// Callers must hold s.mu.RLock() or s.mu.Lock().
+func (s *Store) readAllDomainEntriesCachedLocked() ([]*cachedDomain, error) {
+	dirEntries, err := os.ReadDir(s.Root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.clearCache()
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	result := make([]*cachedDomain, 0, len(dirEntries))
+	for _, dirEntry := range dirEntries {
+		if !dirEntry.IsDir() {
+			continue
+		}
+		dirName := dirEntry.Name()
+		recPath := filepath.Join(s.Root, dirName, recordsFileName)
+		entry, err := s.loadDomainCachedEntry(dirName, recPath)
+		if err != nil {
+			return nil, err
+		}
+		if entry == nil || len(entry.docs) == 0 {
+			continue
+		}
+		result = append(result, entry)
+	}
+
+	s.cacheMu.Lock()
+	if len(s.cache) > len(result) {
+		for dirName := range s.cache {
+			if !entriesContainDir(result, dirName) {
+				delete(s.cache, dirName)
+			}
+		}
+	}
+	s.cacheMu.Unlock()
+
+	slices.SortFunc(result, func(a, b *cachedDomain) int {
+		return cmp.Compare(a.domain, b.domain)
+	})
+	return result, nil
+}
+
+func entriesContainDir(entries []*cachedDomain, dirName string) bool {
+	for _, e := range entries {
+		if e.dirName == dirName {
+			return true
+		}
+	}
+	return false
+}
+
+// readAllDomainRecordsCachedLocked scans s.Root, reloads only changed or new
+// domains, drops deleted domains from cache, and returns sorted buckets.
+// Callers must hold s.mu.RLock() or s.mu.Lock().
+func (s *Store) readAllDomainRecordsCachedLocked() ([]domainBucket, error) {
+	entries, err := s.readAllDomainEntriesCachedLocked()
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return []domainBucket{}, nil
+	}
+	buckets := make([]domainBucket, len(entries))
+	for i, e := range entries {
+		buckets[i] = domainBucket{
+			dirName: e.dirName,
+			domain:  e.domain,
+			records: cloneRecordsFromDocs(e.docs),
+		}
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		return buckets[i].domain < buckets[j].domain
+	})
+	return buckets, nil
+}
+
+func cloneRecordsFromDocs(docs []indexedRecord) []ExperienceRecord {
+	if len(docs) == 0 {
+		return []ExperienceRecord{}
+	}
+	dst := make([]ExperienceRecord, len(docs))
+	for i := range docs {
+		dst[i] = cloneRecord(docs[i].rec)
+	}
+	return dst
+}
+
+func cloneStrings(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
+}
+
+func cloneRecord(rec ExperienceRecord) ExperienceRecord {
+	rec.Tags = cloneStrings(rec.Tags)
+	rec.Links = cloneStrings(rec.Links)
+	return rec
+}
+
+func cloneRecords(src []ExperienceRecord) []ExperienceRecord {
+	if src == nil {
+		return []ExperienceRecord{}
+	}
+	dst := make([]ExperienceRecord, len(src))
+	for i := range src {
+		dst[i] = cloneRecord(src[i])
+	}
+	return dst
+}

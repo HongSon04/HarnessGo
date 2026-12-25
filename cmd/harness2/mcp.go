@@ -338,7 +338,7 @@ func (s *mcpServer) handleLine(line []byte) {
 				"resources": map[string]any{"listChanged": false},
 			},
 			"serverInfo":   map[string]any{"name": "harness2", "version": version},
-			"instructions": "harness2: recursive agent harnessing (20 built-in tools, MCP 2025-11-25). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search, compact: true, feedback/merge): harness2_exp_search, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
+			"instructions": "harness2: recursive agent harnessing (21 built-in tools, MCP 2025-11-25). Experience Library (hybrid BM25F+Trigram RRF+ACT-R search with stem/synonym/graph spreading, compact: true, budget_chars, supersedes, auto_link, feedback/merge/consolidate): harness2_exp_search, harness2_exp_get, harness2_exp_add, harness2_exp_list, harness2_exp_stats, harness2_exp_feedback, harness2_exp_merge, harness2_exp_consolidate, harness2_exp_forget. Harness Auditor: harness2_audit_harness. Plugin Host: harness2_plugin_list, harness2_plugin_call, harness2_plugin_doctor, harness2_plugin_reload, and dynamic plugin__<plugin>__<tool> tools. Core/benchmarks: harness2_version, harness2_demo, harness2_tasks, harness2_check, harness2_run, harness2_judge, harness2_report. MCP prompts: harness2_recall, harness2_distill, harness2_evolve. MCP resources: harness2://experience/index, harness2://experience/stats, harness2://experience/{domain}, harness2://plugins.",
 		}})
 
 	case "tools/list":
@@ -443,9 +443,17 @@ func (s *mcpServer) handleToolCall(id json.RawMessage, params json.RawMessage) {
 		}
 	}
 
-	if s.readOnly && isMutatingTool(p.Name) {
-		s.writeError(id, -32602, "tool disabled in --read-only mode")
-		return
+	if s.readOnly {
+		if isMutatingTool(p.Name) {
+			s.writeError(id, -32602, "tool disabled in --read-only mode")
+			return
+		}
+		if p.Name == "harness2_exp_consolidate" {
+			if apply, err := mcpBool(callArgs, "apply"); err == nil && apply {
+				s.writeError(id, -32602, "tool disabled in --read-only mode")
+				return
+			}
+		}
 	}
 
 	var (

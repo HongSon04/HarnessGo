@@ -1,10 +1,11 @@
 package exp
 
 import (
-	"cmp"
+	"encoding/json"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -14,9 +15,13 @@ const (
 	bm25K1 = 1.2
 	rrfK   = 60
 
-	trigramMinQueryRunes = 4
-	trigramDiceThreshold = 0.12
-	trigramWordThreshold = 0.40
+	trigramMinQueryRunes     = 4
+	trigramDiceThreshold     = 0.12
+	trigramLongQueryMinRunes = 12
+	trigramLongDiceThreshold = 0.24
+	trigramWordThreshold     = 0.40
+
+	supersededScoreFactor = 0.50
 
 	phraseCueBonus    = 2.0
 	phraseLessonBonus = 1.0
@@ -46,6 +51,7 @@ var bm25Fields = [6]bm25Field{
 type ScoreDetails struct {
 	BM25F          float64 `json:"bm25f"`
 	TrigramDice    float64 `json:"trigram_dice"`
+	VectorSim      float64 `json:"vector_sim,omitempty"`
 	RRF            float64 `json:"rrf"`
 	ConfidenceMult float64 `json:"confidence_mult"`
 	FeedbackMult   float64 `json:"feedback_mult"`
@@ -53,6 +59,8 @@ type ScoreDetails struct {
 	PhraseBonus    float64 `json:"phrase_bonus,omitempty"`
 	ProjectBonus   float64 `json:"project_bonus,omitempty"`
 	DomainBonus    float64 `json:"domain_bonus,omitempty"`
+	SpreadBoost    float64 `json:"spread_boost,omitempty"`
+	ViaLink        string  `json:"via_link,omitempty"`
 }
 
 // Stopwords filtered out of BM25F queries only when at least one non-stopword
@@ -526,37 +534,46 @@ func diceTrigramOverlapSorted(q, d []trigram, minDice float64, requireTwo bool, 
 	return dice
 }
 
-func maxTrigramDiceIndexed(q []trigram, d *indexedRecord) float64 {
+func maxTrigramDiceIndexedWithBound(q []trigram, d *indexedRecord, maxShared int) float64 {
 	qLen := len(q)
 	if qLen == 0 {
 		return 0
 	}
+	minDice := trigramDiceThreshold
 	requireTwo := qLen >= 4
+	if qLen >= trigramLongQueryMinRunes {
+		minDice = trigramLongDiceThreshold
+	}
 	best := 0.0
-	if d := diceTrigramOverlapSorted(q, d.combinedTri, trigramDiceThreshold, requireTwo, best); d > best {
-		best = d
-	}
-	if d := diceTrigramOverlapSorted(q, d.cueTri, trigramDiceThreshold, requireTwo, best); d > best {
-		best = d
-	}
-	if d := diceTrigramOverlapSorted(q, d.tagsTri, trigramDiceThreshold, requireTwo, best); d > best {
-		best = d
-	}
-	if d := diceTrigramOverlapSorted(q, d.lessonTri, trigramDiceThreshold, requireTwo, best); d > best {
-		best = d
-	}
-	for _, tri := range d.tagTri {
-		if d := diceTrigramOverlapSorted(q, tri, trigramDiceThreshold, requireTwo, best); d > best {
-			best = d
+	trySlice := func(tri []trigram, threshold float64, reqTwo bool) {
+		n := len(tri)
+		if n == 0 || (reqTwo && (maxShared < 2 || n < 2)) {
+			return
 		}
+		ubShared := maxShared
+		if n < ubShared {
+			ubShared = n
+		}
+		upper := (2.0 * float64(ubShared)) / float64(qLen+n)
+		if upper < threshold || upper <= best {
+			return
+		}
+		if score := diceTrigramOverlapSorted(q, tri, threshold, reqTwo, best); score > best {
+			best = score
+		}
+	}
+	trySlice(d.combinedTri, minDice, requireTwo)
+	trySlice(d.cueTri, minDice, requireTwo)
+	trySlice(d.tagsTri, minDice, requireTwo)
+	trySlice(d.lessonTri, minDice, requireTwo)
+	for _, tri := range d.tagTri {
+		trySlice(tri, minDice, requireTwo)
 	}
 	// Per-word Dice prevents long fields from drowning out a 1-2 char typo in a
 	// single identifier, gated strictly to avoid accidental 1-trigram hits.
 	if qLen >= 3 {
 		for _, tri := range d.wordTri {
-			if d := diceTrigramOverlapSorted(q, tri, trigramWordThreshold, true, best); d > best {
-				best = d
-			}
+			trySlice(tri, trigramWordThreshold, true)
 		}
 	}
 	return best
@@ -578,6 +595,12 @@ type indexedRecord struct {
 	domainF       string
 	tagsLower     []string
 	confRank      int
+	isActive      bool
+	isSuperseded  bool
+	isArchived    bool
+	validFromTime time.Time
+	validToTime   time.Time
+	createdAtTime time.Time
 	fieldLen      [6]int
 	tf            [6]map[string]int
 	combinedTri   []trigram
@@ -645,33 +668,46 @@ func buildIndexedRecord(rec ExperienceRecord) indexedRecord {
 		}
 	}
 
+	st := strings.ToLower(strings.TrimSpace(rec.Status))
 	d := indexedRecord{
-		rec:         rec,
-		cueF:        cueF,
-		tagsF:       tagsF,
-		lessonF:     lessonF,
-		editsF:      editsF,
-		taskF:       taskF,
-		evidenceF:   evidenceF,
-		projectTrim: projectTrim,
-		projectF:    foldDiacritics(projectTrim),
-		domainF:     foldDiacritics(strings.TrimSpace(rec.Domain)),
-		tagsLower:   tagsLower,
-		confRank:    confidenceRank(rec.Confidence),
-		combinedTri: extractSortedTrigrams(normalizeSpacesFolded(strings.TrimSpace(cueF + " " + tagsF + " " + lessonF))),
-		cueTri:      extractSortedTrigrams(normalizeSpacesFolded(cueF)),
-		tagsTri:     extractSortedTrigrams(normalizeSpacesFolded(tagsF)),
-		lessonTri:   extractSortedTrigrams(normalizeSpacesFolded(lessonF)),
-		tagTri:      tagTri,
-		wordTri:     wordTri,
-		latestTime:  laterTimestamp(rec.UpdatedAt, rec.LastRecalledAt),
-		confMult:    confidenceMultiplier(rec.Confidence),
-		fbMult:      feedbackMultiplier(rec.HelpfulCount, rec.StaleCount),
-		freqTerm:    0.03 * math.Log1p(float64(maxInt(rec.Hits, 0))),
+		rec:          rec,
+		cueF:         cueF,
+		tagsF:        tagsF,
+		lessonF:      lessonF,
+		editsF:       editsF,
+		taskF:        taskF,
+		evidenceF:    evidenceF,
+		projectTrim:  projectTrim,
+		projectF:     foldDiacritics(projectTrim),
+		domainF:      foldDiacritics(strings.TrimSpace(rec.Domain)),
+		tagsLower:    tagsLower,
+		confRank:     confidenceRank(rec.Confidence),
+		isActive:     st == "" || st == statusActive,
+		isSuperseded: st == statusSuperseded,
+		isArchived:   st == statusArchived,
+		combinedTri:  extractSortedTrigrams(normalizeSpacesFolded(strings.TrimSpace(cueF + " " + tagsF + " " + lessonF))),
+		cueTri:       extractSortedTrigrams(normalizeSpacesFolded(cueF)),
+		tagsTri:      extractSortedTrigrams(normalizeSpacesFolded(tagsF)),
+		lessonTri:    extractSortedTrigrams(normalizeSpacesFolded(lessonF)),
+		tagTri:       tagTri,
+		wordTri:      wordTri,
+		latestTime:   laterTimestamp(rec.UpdatedAt, rec.LastRecalledAt),
+		confMult:     confidenceMultiplier(rec.Confidence),
+		fbMult:       feedbackMultiplier(rec.HelpfulCount, rec.StaleCount),
+		freqTerm:     0.03 * math.Log1p(float64(maxInt(rec.Hits, 0))),
 	}
 	if t, err := parseTimestamp(rec.UpdatedAt); err == nil {
 		d.updatedAtTime = t
 		d.hasUpdatedAt = true
+	}
+	if t, err := parseTimestamp(rec.CreatedAt); err == nil {
+		d.createdAtTime = t
+	}
+	if t, err := parseTimestamp(rec.ValidFrom); err == nil {
+		d.validFromTime = t
+	}
+	if t, err := parseTimestamp(rec.ValidTo); err == nil {
+		d.validToTime = t
 	}
 
 	rawFields := [6]string{rec.Cue, tagsJoined, rec.Lesson, rec.Edits, rec.Task, rec.Evidence}
@@ -691,6 +727,27 @@ func buildIndexedRecord(rec ExperienceRecord) indexedRecord {
 		d.tf[f] = counts
 	}
 	return d
+}
+
+func (d *indexedRecord) visibleAsOf(asOf time.Time) bool {
+	vf := d.validFromTime
+	if vf.IsZero() {
+		if !d.createdAtTime.IsZero() {
+			vf = d.createdAtTime
+		} else if d.hasUpdatedAt {
+			vf = d.updatedAtTime
+		}
+	}
+	if !vf.IsZero() && vf.After(asOf) {
+		return false
+	}
+	if !d.validToTime.IsZero() && !d.validToTime.After(asOf) {
+		return false
+	}
+	if d.isArchived && d.validToTime.IsZero() {
+		return false
+	}
+	return true
 }
 
 func (d *indexedRecord) hasTagLower(tagLower string) bool {
@@ -750,26 +807,130 @@ func compareIndexedTimestampsDesc(a, b *indexedRecord) int {
 
 type scoredCandidate struct {
 	doc         *indexedRecord
+	docIdx      int
 	bm25Raw     float64
 	bm25Core    float64
 	phraseBonus float64
 	projBonus   float64
 	domBonus    float64
 	trigramDice float64
+	vectorSim   float64
+	spreadBoost float64
+	viaLink     string
 	rrf         float64
 	finalScore  float64
 	actrBoost   float64
 	rankA       int
 	rankB       int
+	rankC       int
 }
 
-func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFiltered bool, rawQuery, targetDirName string, limit int, includeDetails bool) []SearchResult {
+type searchScratch struct {
+	docPos    []int32
+	touched   []int32
+	termTF    []float64
+	termW     []float64
+	termTouch []int32
+	triHits   []uint16
+	triTouch  []int32
+	cands     []scoredCandidate
+	bm25Order []int
+	triOrder  []int
+}
+
+var searchScratchPool = sync.Pool{
+	New: func() any {
+		return &searchScratch{}
+	},
+}
+
+func (sc *searchScratch) ensureSize(n int) {
+	if len(sc.docPos) < n {
+		sc.docPos = make([]int32, n)
+		sc.termTF = make([]float64, n)
+		sc.termW = make([]float64, n)
+		sc.triHits = make([]uint16, n)
+	}
+}
+
+func (sc *searchScratch) resetTerm() {
+	for _, docIdx := range sc.termTouch {
+		sc.termTF[docIdx] = 0
+		sc.termW[docIdx] = 0
+	}
+	sc.termTouch = sc.termTouch[:0]
+}
+
+func (sc *searchScratch) resetAll() {
+	for _, docIdx := range sc.touched {
+		sc.docPos[docIdx] = 0
+	}
+	sc.touched = sc.touched[:0]
+	for _, docIdx := range sc.triTouch {
+		sc.triHits[docIdx] = 0
+	}
+	sc.triTouch = sc.triTouch[:0]
+	sc.cands = sc.cands[:0]
+	sc.bm25Order = sc.bm25Order[:0]
+	sc.triOrder = sc.triOrder[:0]
+	sc.resetTerm()
+}
+
+func calcPseudoTFFast(coeff [6]float32, tf [6]uint16) float64 {
+	return float64(coeff[0])*float64(tf[0]) +
+		float64(coeff[1])*float64(tf[1]) +
+		float64(coeff[2])*float64(tf[2]) +
+		float64(coeff[3])*float64(tf[3]) +
+		float64(coeff[4])*float64(tf[4]) +
+		float64(coeff[5])*float64(tf[5])
+}
+
+func calcPseudoTF(d *indexedRecord, tf [6]uint16, avgLen [6]float64) float64 {
+	pseudoTF := 0.0
+	for f := 0; f < 6; f++ {
+		cnt := tf[f]
+		if cnt == 0 {
+			continue
+		}
+		fieldNorm := 1.0
+		if avgLen[f] > 0 {
+			effLen := float64(d.fieldLen[f])
+			fieldNorm = 1.0 - bm25Fields[f].b + bm25Fields[f].b*(effLen/avgLen[f])
+			if fieldNorm < 0.1 {
+				fieldNorm = 0.1
+			}
+		}
+		pseudoTF += bm25Fields[f].weight * (float64(cnt) / fieldNorm)
+	}
+	return pseudoTF
+}
+
+func rankCorpusHybrid(
+	root string,
+	idx *corpusIndex,
+	allowed func(docIdx int, d *indexedRecord) bool,
+	hasFilter bool,
+	penalizeSuperseded bool,
+	spreadHops int,
+	rawQuery string,
+	targetDirName string,
+	limit int,
+	includeDetails bool,
+) []SearchResult {
+	totalDocs := len(idx.docs)
+	if totalDocs == 0 {
+		return []SearchResult{}
+	}
+
 	var nDocs int
 	var sumLen [6]float64
 	var nonEmptyCount [6]int
-	if useFiltered {
-		nDocs = len(filtered)
-		for _, d := range filtered {
+	if hasFilter {
+		for docIdx, d := range idx.docs {
+			if !allowed(docIdx, d) {
+				continue
+			}
+			nDocs++
 			for f := 0; f < 6; f++ {
 				if d.fieldLen[f] > 0 {
 					sumLen[f] += float64(d.fieldLen[f])
@@ -777,17 +938,13 @@ func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFi
 				}
 			}
 		}
-	} else {
-		for _, e := range entries {
-			nDocs += len(e.docs)
-			for f := 0; f < 6; f++ {
-				sumLen[f] += e.sumLen[f]
-				nonEmptyCount[f] += e.nonEmpty[f]
-			}
+		if nDocs == 0 {
+			return []SearchResult{}
 		}
-	}
-	if nDocs == 0 {
-		return []SearchResult{}
+	} else {
+		nDocs = totalDocs
+		sumLen = idx.sumLen
+		nonEmptyCount = idx.nonEmpty
 	}
 
 	var avgLen [6]float64
@@ -802,227 +959,349 @@ func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFi
 	qFolded := normalizeSpacesFolded(foldDiacritics(trimmedQuery))
 	qTokens := filterQueryStopwords(tokenizeCodeAware(trimmedQuery))
 
-	var cjkBuf [16]bool
-	var dfBuf [16]int
-	var idfBuf [16]float64
-	var qTokenCJK []bool
-	var df []int
-	var idf []float64
-	if len(qTokens) <= len(cjkBuf) {
-		qTokenCJK = cjkBuf[:len(qTokens)]
-		df = dfBuf[:len(qTokens)]
-		idf = idfBuf[:len(qTokens)]
-	} else {
-		qTokenCJK = make([]bool, len(qTokens))
-		df = make([]int, len(qTokens))
-		idf = make([]float64, len(qTokens))
-	}
-	for i, tok := range qTokens {
-		qTokenCJK[i] = hasCJKRune(tok) && utf8.RuneCountInString(tok) == 1
-	}
-
 	var qTrigrams []trigram
 	if utf8.RuneCountInString(qFolded) >= trigramMinQueryRunes {
 		qTrigrams = extractSortedTrigrams(qFolded)
 	}
 
-	// Accumulate DF in a single pass over documents (zero extra allocations).
-	countDocDF := func(d *indexedRecord) {
-		for ti, tok := range qTokens {
-			singleCJK := qTokenCJK[ti]
-			for f := 0; f < 6; f++ {
-				if d.termCount(f, tok, singleCJK) > 0 {
-					df[ti]++
-					break
-				}
-			}
+	sc := searchScratchPool.Get().(*searchScratch)
+	sc.ensureSize(totalDocs)
+	defer func() {
+		sc.resetAll()
+		searchScratchPool.Put(sc)
+	}()
+
+	candidates := sc.cands[:0]
+	getOrCreateCand := func(docIdx int) int {
+		if p := sc.docPos[docIdx]; p > 0 {
+			return int(p - 1)
 		}
-	}
-	if useFiltered {
-		for _, d := range filtered {
-			countDocDF(d)
-		}
-	} else {
-		for _, e := range entries {
-			for i := range e.docs {
-				countDocDF(&e.docs[i])
-			}
-		}
-	}
-	for ti := range qTokens {
-		idf[ti] = math.Log(1.0 + (float64(nDocs)-float64(df[ti])+0.5)/(float64(df[ti])+0.5))
+		pos := len(candidates)
+		sc.docPos[docIdx] = int32(pos + 1)
+		sc.touched = append(sc.touched, int32(docIdx))
+		candidates = append(candidates, scoredCandidate{
+			doc:    idx.docs[docIdx],
+			docIdx: docIdx,
+		})
+		return pos
 	}
 
-	candidates := make([]scoredCandidate, 0, nDocs)
-	var bm25Order []int
-	var triOrder []int
-
-	scoreDoc := func(d *indexedRecord) {
-		bm25Core := 0.0
-		for ti, tok := range qTokens {
-			if df[ti] == 0 {
-				continue
-			}
-			singleCJK := qTokenCJK[ti]
-			pseudoTF := 0.0
-			for f := 0; f < 6; f++ {
-				cnt := d.termCount(f, tok, singleCJK)
-				if cnt == 0 {
-					continue
-				}
-				fieldNorm := 1.0
-				if avgLen[f] > 0 {
-					effLen := float64(d.fieldLen[f])
-					if singleCJK && effLen == 0 {
-						effLen = float64(utf8.RuneCountInString(d.fieldFolded(f)))
-					}
-					fieldNorm = 1.0 - bm25Fields[f].b + bm25Fields[f].b*(effLen/avgLen[f])
-					if fieldNorm < 0.1 {
-						fieldNorm = 0.1
-					}
-				}
-				pseudoTF += bm25Fields[f].weight * (float64(cnt) / fieldNorm)
-			}
-			if pseudoTF > 0 {
-				bm25Core += idf[ti] * ((pseudoTF * (bm25K1 + 1.0)) / (pseudoTF + bm25K1))
-			}
-		}
-
-		phraseBonus := 0.0
-		if qFolded != "" {
-			if containsMatch(d.cueF, qFolded) {
-				phraseBonus += phraseCueBonus
-			}
-			if containsMatch(d.lessonF, qFolded) {
-				phraseBonus += phraseLessonBonus
-			}
-		}
-
-		projBonus := 0.0
-		if qFolded != "" && d.projectF != "" && projectMatchesQuery(d.projectF, qFolded, qTokens) {
-			projBonus = projectMatchBonus
-		}
-
-		domBonus := 0.0
-		if targetDirName == "" && qFolded != "" && d.domainF != "" &&
-			(qFolded == d.domainF || containsMatch(qFolded, d.domainF)) {
-			domBonus = domainMatchBonus
-		}
-
-		bm25Raw := bm25Core + phraseBonus + projBonus + domBonus
-		triDice := 0.0
-		if len(qTrigrams) > 0 {
-			triDice = maxTrigramDiceIndexed(qTrigrams, d)
-		}
-
-		if bm25Raw == 0 && triDice == 0 {
+	recordTermHit := func(docIdx int, weight, ptf float64) {
+		if ptf <= 0 {
 			return
 		}
-
-		pos := len(candidates)
-		candidates = append(candidates, scoredCandidate{
-			doc:         d,
-			bm25Raw:     bm25Raw,
-			bm25Core:    bm25Core,
-			phraseBonus: phraseBonus,
-			projBonus:   projBonus,
-			domBonus:    domBonus,
-			trigramDice: triDice,
-		})
-		if bm25Raw > 0 {
-			bm25Order = append(bm25Order, pos)
+		prevW := sc.termW[docIdx]
+		if prevW == 0 {
+			sc.termTouch = append(sc.termTouch, int32(docIdx))
+			sc.termW[docIdx] = weight
+			sc.termTF[docIdx] = ptf
+			return
 		}
-		if triDice > 0 {
-			triOrder = append(triOrder, pos)
+		if weight > prevW || (weight == prevW && ptf > sc.termTF[docIdx]) {
+			sc.termW[docIdx] = weight
+			sc.termTF[docIdx] = ptf
 		}
 	}
 
-	if useFiltered {
-		for _, d := range filtered {
-			scoreDoc(d)
+	useFastCoeff := !hasFilter && len(idx.fieldCoeff) == totalDocs
+	pseudoTFFor := func(docIdx int, tf [6]uint16) float64 {
+		if useFastCoeff {
+			return calcPseudoTFFast(idx.fieldCoeff[docIdx], tf)
 		}
-	} else {
-		for _, e := range entries {
-			for i := range e.docs {
-				scoreDoc(&e.docs[i])
+		return calcPseudoTF(idx.docs[docIdx], tf, avgLen)
+	}
+
+	// Score exact (1.0), stem (0.70), and synonym (0.55) hits per query token via inverted postings.
+	for _, tok := range qTokens {
+		singleCJK := hasCJKRune(tok) && utf8.RuneCountInString(tok) == 1
+		if singleCJK {
+			for docIdx, d := range idx.docs {
+				if hasFilter && !allowed(docIdx, d) {
+					continue
+				}
+				ptf := 0.0
+				for f := 0; f < 6; f++ {
+					cnt := strings.Count(d.fieldFolded(f), tok)
+					if cnt == 0 {
+						continue
+					}
+					fieldNorm := 1.0
+					if avgLen[f] > 0 {
+						effLen := float64(d.fieldLen[f])
+						if effLen == 0 {
+							effLen = float64(utf8.RuneCountInString(d.fieldFolded(f)))
+						}
+						fieldNorm = 1.0 - bm25Fields[f].b + bm25Fields[f].b*(effLen/avgLen[f])
+						if fieldNorm < 0.1 {
+							fieldNorm = 0.1
+						}
+					}
+					ptf += bm25Fields[f].weight * (float64(cnt) / fieldNorm)
+				}
+				recordTermHit(docIdx, exactTokenWeight, ptf)
+			}
+		} else {
+			if plist := idx.postings[tok]; len(plist) > 0 {
+				for _, p := range plist {
+					docIdx := int(p.docIdx)
+					if hasFilter && !allowed(docIdx, idx.docs[docIdx]) {
+						continue
+					}
+					recordTermHit(docIdx, exactTokenWeight, pseudoTFFor(docIdx, p.tf))
+				}
+			}
+			if st := stemToken(tok); st != "" {
+				if slist := idx.stemPostings[st]; len(slist) > 0 {
+					for _, p := range slist {
+						docIdx := int(p.docIdx)
+						if sc.termW[docIdx] >= exactTokenWeight {
+							continue
+						}
+						if hasFilter && !allowed(docIdx, idx.docs[docIdx]) {
+							continue
+						}
+						recordTermHit(docIdx, stemTokenWeight, pseudoTFFor(docIdx, p.tf))
+					}
+				}
+			}
+			for _, peer := range synonymPeers(tok) {
+				if plist := idx.postings[peer]; len(plist) > 0 {
+					for _, p := range plist {
+						docIdx := int(p.docIdx)
+						if sc.termW[docIdx] >= synonymTokenWeight {
+							continue
+						}
+						if hasFilter && !allowed(docIdx, idx.docs[docIdx]) {
+							continue
+						}
+						recordTermHit(docIdx, synonymTokenWeight, pseudoTFFor(docIdx, p.tf))
+					}
+				}
+				if pst := stemToken(peer); pst != "" {
+					if slist := idx.stemPostings[pst]; len(slist) > 0 {
+						for _, p := range slist {
+							docIdx := int(p.docIdx)
+							if sc.termW[docIdx] >= synonymTokenWeight {
+								continue
+							}
+							if hasFilter && !allowed(docIdx, idx.docs[docIdx]) {
+								continue
+							}
+							recordTermHit(docIdx, synonymTokenWeight, pseudoTFFor(docIdx, p.tf))
+						}
+					}
+				}
+			}
+		}
+
+		df := len(sc.termTouch)
+		if df > 0 {
+			idf := math.Log(1.0 + (float64(nDocs)-float64(df)+0.5)/(float64(df)+0.5))
+			for _, dID := range sc.termTouch {
+				docIdx := int(dID)
+				ptf := sc.termTF[docIdx]
+				w := sc.termW[docIdx]
+				pos := getOrCreateCand(docIdx)
+				candidates[pos].bm25Core += w * idf * ((ptf * (bm25K1 + 1.0)) / (ptf + bm25K1))
+			}
+		}
+		sc.resetTerm()
+	}
+
+	// Trigram fuzzy candidate retrieval via inverted trigram postings.
+	if len(qTrigrams) > 0 {
+		minShared := 1
+		if len(qTrigrams) >= 4 {
+			minShared = 2
+		}
+		if len(qTrigrams) >= trigramLongQueryMinRunes {
+			minShared = 3
+		}
+		for _, tri := range qTrigrams {
+			tlist := idx.triPostings[tri]
+			for _, dID := range tlist {
+				if sc.triHits[dID] == 0 {
+					sc.triTouch = append(sc.triTouch, int32(dID))
+				}
+				sc.triHits[dID]++
+			}
+		}
+		for _, dID := range sc.triTouch {
+			if int(sc.triHits[dID]) < minShared {
+				continue
+			}
+			docIdx := int(dID)
+			d := idx.docs[docIdx]
+			if hasFilter && !allowed(docIdx, d) {
+				continue
+			}
+			if triDice := maxTrigramDiceIndexedWithBound(qTrigrams, d, int(sc.triHits[dID])); triDice > 0 {
+				pos := getOrCreateCand(docIdx)
+				candidates[pos].trigramDice = triDice
 			}
 		}
 	}
+
+	// Optional 3-Way RRF dense vector fusion (0-overhead nil return when HARNESS2_EMBED_URL is unset).
+	var vecOrder []int
+	if vecSims := computeVectorSimilarities(root, trimmedQuery, idx.docs, func(docIdx int, d *indexedRecord) bool {
+		return !hasFilter || allowed(docIdx, d)
+	}); len(vecSims) > 0 {
+		vecOrder = make([]int, 0, len(vecSims))
+		for docIdx, sim := range vecSims {
+			pos := getOrCreateCand(docIdx)
+			candidates[pos].vectorSim = sim
+			vecOrder = append(vecOrder, pos)
+		}
+	}
+
+	// Apply phrase, project, and domain bonuses ONLY on candidate docs matching exact query text
+	// (synonyms and stems never trigger phrase bonus).
+	bm25Order := sc.bm25Order[:0]
+	triOrder := sc.triOrder[:0]
+	if len(candidates) > 0 {
+		for pos := range candidates {
+			c := &candidates[pos]
+			d := c.doc
+			if c.bm25Core > 0 {
+				if qFolded != "" {
+					if containsMatch(d.cueF, qFolded) {
+						c.phraseBonus += phraseCueBonus
+					}
+					if containsMatch(d.lessonF, qFolded) {
+						c.phraseBonus += phraseLessonBonus
+					}
+				}
+				if qFolded != "" && d.projectF != "" && projectMatchesQuery(d.projectF, qFolded, qTokens) {
+					c.projBonus = projectMatchBonus
+				}
+			}
+			if targetDirName == "" && qFolded != "" && d.domainF != "" &&
+				(qFolded == d.domainF || containsMatch(qFolded, d.domainF)) {
+				c.domBonus = domainMatchBonus
+			}
+			c.bm25Raw = c.bm25Core + c.phraseBonus + c.projBonus + c.domBonus
+			if c.bm25Raw > 0 {
+				bm25Order = append(bm25Order, pos)
+			}
+			if c.trigramDice > 0 {
+				triOrder = append(triOrder, pos)
+			}
+		}
+
+		// Also check domain-only or project-only exact matches when no BM25/trigram hit yet?
+		// Keep exact v0.4.0 behavior: if a query literally equals a domain name with no token hit,
+		// existing tests expect token hit for domain matching ("go" matches "go" domain + cue).
+		slices.SortStableFunc(bm25Order, func(a, b int) int {
+			ca, cb := candidates[a], candidates[b]
+			if ca.bm25Raw != cb.bm25Raw {
+				if ca.bm25Raw > cb.bm25Raw {
+					return -1
+				}
+				return 1
+			}
+			if ca.trigramDice != cb.trigramDice {
+				if ca.trigramDice > cb.trigramDice {
+					return -1
+				}
+				return 1
+			}
+			return compareDocsByID(ca.doc, cb.doc)
+		})
+		for rank, pos := range bm25Order {
+			candidates[pos].rankA = rank + 1
+		}
+
+		slices.SortStableFunc(triOrder, func(a, b int) int {
+			ca, cb := candidates[a], candidates[b]
+			if ca.trigramDice != cb.trigramDice {
+				if ca.trigramDice > cb.trigramDice {
+					return -1
+				}
+				return 1
+			}
+			if ca.bm25Raw != cb.bm25Raw {
+				if ca.bm25Raw > cb.bm25Raw {
+					return -1
+				}
+				return 1
+			}
+			return compareDocsByID(ca.doc, cb.doc)
+		})
+		for rank, pos := range triOrder {
+			candidates[pos].rankB = rank + 1
+		}
+
+		if len(vecOrder) > 0 {
+			slices.SortStableFunc(vecOrder, func(a, b int) int {
+				ca, cb := candidates[a], candidates[b]
+				if ca.vectorSim != cb.vectorSim {
+					if ca.vectorSim > cb.vectorSim {
+						return -1
+					}
+					return 1
+				}
+				return compareDocsByID(ca.doc, cb.doc)
+			})
+			for rank, pos := range vecOrder {
+				candidates[pos].rankC = rank + 1
+			}
+		}
+
+		for i := range candidates {
+			c := &candidates[i]
+			rrf := 0.0
+			if c.rankA > 0 {
+				rrf += 1.0 / float64(rrfK+c.rankA)
+			}
+			if c.rankB > 0 {
+				rrf += 1.0 / float64(rrfK+c.rankB)
+			}
+			if c.rankC > 0 {
+				rrf += 1.0 / float64(rrfK+c.rankC)
+			}
+			c.rrf = rrf
+
+			var base float64
+			if c.bm25Raw > 0 {
+				base = c.bm25Raw * (1.0 + 30.0*rrf)
+			} else if c.vectorSim > 0 && c.trigramDice == 0 {
+				base = c.vectorSim * (30.0 * rrf)
+			} else {
+				base = c.trigramDice * (30.0 * rrf)
+				if c.vectorSim > 0 {
+					base += c.vectorSim * (15.0 * rrf)
+				}
+			}
+
+			d := c.doc
+			actrBoost := 1.0 + math.Min(0.15, d.freqTerm+recencyLiftTime(now, d.latestTime))
+			c.actrBoost = actrBoost
+			score := base * d.confMult * d.fbMult * actrBoost
+			if penalizeSuperseded && d.isSuperseded {
+				score *= supersededScoreFactor
+			}
+			c.finalScore = roundScore(score)
+		}
+	}
+
+	// Save grown slices back to scratch before returning to pool.
+	sc.cands = candidates
+	sc.bm25Order = bm25Order
+	sc.triOrder = triOrder
 
 	if len(candidates) == 0 {
 		return []SearchResult{}
 	}
 
-	slices.SortStableFunc(bm25Order, func(a, b int) int {
-		ca, cb := candidates[a], candidates[b]
-		if ca.bm25Raw != cb.bm25Raw {
-			if ca.bm25Raw > cb.bm25Raw {
-				return -1
-			}
-			return 1
+	// Skip spreading map allocation and traversal entirely when corpus has no links.
+	if spreadHops >= 0 && idx.hasLinks {
+		docToCand := make(map[int]int, len(candidates))
+		for pos, c := range candidates {
+			docToCand[c.docIdx] = pos
 		}
-		if ca.trigramDice != cb.trigramDice {
-			if ca.trigramDice > cb.trigramDice {
-				return -1
-			}
-			return 1
-		}
-		if c := compareIndexedTimestampsDesc(ca.doc, cb.doc); c != 0 {
-			return c
-		}
-		return cmp.Compare(ca.doc.rec.ID, cb.doc.rec.ID)
-	})
-	for rank, pos := range bm25Order {
-		candidates[pos].rankA = rank + 1
-	}
-
-	slices.SortStableFunc(triOrder, func(a, b int) int {
-		ca, cb := candidates[a], candidates[b]
-		if ca.trigramDice != cb.trigramDice {
-			if ca.trigramDice > cb.trigramDice {
-				return -1
-			}
-			return 1
-		}
-		if ca.bm25Raw != cb.bm25Raw {
-			if ca.bm25Raw > cb.bm25Raw {
-				return -1
-			}
-			return 1
-		}
-		if c := compareIndexedTimestampsDesc(ca.doc, cb.doc); c != 0 {
-			return c
-		}
-		return cmp.Compare(ca.doc.rec.ID, cb.doc.rec.ID)
-	})
-	for rank, pos := range triOrder {
-		candidates[pos].rankB = rank + 1
-	}
-
-	for i := range candidates {
-		c := &candidates[i]
-		rrf := 0.0
-		if c.rankA > 0 {
-			rrf += 1.0 / float64(rrfK+c.rankA)
-		}
-		if c.rankB > 0 {
-			rrf += 1.0 / float64(rrfK+c.rankB)
-		}
-		c.rrf = rrf
-
-		// Blended RRF + BM25F ensures exact/rare BM25F hits strongly outrank
-		// fuzzy-only hits while typo-only matches still surface with Score > 0.
-		var base float64
-		if c.bm25Raw > 0 {
-			base = c.bm25Raw * (1.0 + 30.0*rrf)
-		} else {
-			base = c.trigramDice * (30.0 * rrf)
-		}
-
-		d := c.doc
-		actrBoost := 1.0 + math.Min(0.15, d.freqTerm+recencyLiftTime(now, d.latestTime))
-		c.actrBoost = actrBoost
-		c.finalScore = roundScore(base * d.confMult * d.fbMult * actrBoost)
+		candidates = applySpreadingActivation(candidates, idx, docToCand, allowed, spreadHops)
+		sc.cands = candidates
 	}
 
 	slices.SortStableFunc(candidates, func(a, b scoredCandidate) int {
@@ -1032,10 +1311,7 @@ func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFi
 			}
 			return 1
 		}
-		if c := compareIndexedTimestampsDesc(a.doc, b.doc); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.doc.rec.ID, b.doc.rec.ID)
+		return compareDocsByID(a.doc, b.doc)
 	})
 
 	outN := len(candidates)
@@ -1054,6 +1330,7 @@ func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFi
 			res.Details = &ScoreDetails{
 				BM25F:          roundScore(c.bm25Core),
 				TrigramDice:    roundScore(c.trigramDice),
+				VectorSim:      roundScore(c.vectorSim),
 				RRF:            roundScore(c.rrf),
 				ConfidenceMult: roundScore(d.confMult),
 				FeedbackMult:   roundScore(d.fbMult),
@@ -1061,6 +1338,8 @@ func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFi
 				PhraseBonus:    roundScore(c.phraseBonus),
 				ProjectBonus:   roundScore(c.projBonus),
 				DomainBonus:    roundScore(c.domBonus),
+				SpreadBoost:    roundScore(c.spreadBoost),
+				ViaLink:        c.viaLink,
 			}
 		}
 		results[i] = res
@@ -1068,12 +1347,100 @@ func rankIndexedHybrid(entries []*cachedDomain, filtered []*indexedRecord, useFi
 	return results
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		r := []rune(s)
+		return string(r[:maxRunes])
+	}
+	r := []rune(s)
+	return string(r[:maxRunes-3]) + "..."
+}
+
+func serializedItemSize(res SearchResult, compact bool) int {
+	if compact {
+		c := ToCompact([]SearchResult{res})[0]
+		b, err := json.Marshal(c)
+		if err != nil {
+			return 0
+		}
+		return len(b)
+	}
+	b, err := json.Marshal(res)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+// packResultsToBudget greedily packs highest-scoring results strictly within
+// budgetChars (measuring serialized JSON array bytes). When budgetChars >= 256
+// and even the top hit exceeds budget, it clones and progressively trims
+// Evidence, Edits, and Lesson so at least one result fits cleanly.
+func packResultsToBudget(results []SearchResult, budgetChars int, compact bool) []SearchResult {
+	if budgetChars <= 0 || len(results) == 0 {
+		return results
+	}
+	const arrayOverhead = 2 // '[' and ']'
+	packed := make([]SearchResult, 0, len(results))
+	used := arrayOverhead
+	for _, r := range results {
+		sz := serializedItemSize(r, compact)
+		if sz == 0 {
+			continue
+		}
+		extra := sz
+		if len(packed) > 0 {
+			extra++ // ','
+		}
+		if used+extra <= budgetChars {
+			packed = append(packed, r)
+			used += extra
+		}
+	}
+	if len(packed) > 0 || budgetChars < 256 {
+		return packed
+	}
+
+	// Progressively trim a clone of the top result so >= 1 hit fits cleanly.
+	top := results[0]
+	top.Record = cloneRecord(results[0].Record)
+	if serializedItemSize(top, compact)+arrayOverhead <= budgetChars {
+		return []SearchResult{top}
+	}
+	// First drop Evidence / Edits if oversized.
+	for _, step := range []func(int){
+		func(n int) { top.Record.Evidence = truncateRunes(top.Record.Evidence, n) },
+		func(n int) { top.Record.Edits = truncateRunes(top.Record.Edits, n) },
+		func(n int) { top.Record.Lesson = truncateRunes(top.Record.Lesson, n) },
+	} {
+		for _, capRunes := range []int{240, 120, 60, 24, 0} {
+			if compact && capRunes == 0 {
+				continue
+			}
+			step(capRunes)
+			if serializedItemSize(top, compact)+arrayOverhead <= budgetChars {
+				return []SearchResult{top}
+			}
+		}
+	}
+	return packed
+}
+
 func projectMatchesQuery(projFolded, qFolded string, qTokens []string) bool {
-	if qFolded == projFolded || containsMatch(qFolded, projFolded) {
+	if qFolded == projFolded {
+		return true
+	}
+	if len(qFolded) >= len(projFolded) && containsMatch(qFolded, projFolded) {
 		return true
 	}
 	for _, tok := range qTokens {
-		if isStopword(tok) {
+		if len(tok) > len(projFolded) || isStopword(tok) {
 			continue
 		}
 		if containsMatch(projFolded, tok) {

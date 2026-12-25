@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,6 +93,8 @@ func cmdExp(args []string) int {
 		return cmdExpFeedback(args[1:])
 	case "merge":
 		return cmdExpMerge(args[1:])
+	case "consolidate":
+		return cmdExpConsolidate(args[1:])
 	case "stats":
 		return cmdExpStats(args[1:])
 	case "export":
@@ -109,11 +112,11 @@ func cmdExp(args []string) int {
 }
 
 func expUsage() {
-	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|stats|export|import> ...
+	fmt.Fprint(os.Stderr, `usage: harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|stats|export|import> ...
 
-  search [--query Q] [--domain D] [--project P] [--tag T] [--min-confidence high|medium|low] [--limit N] [--compact] [--details] [--json] [query]
+  search [--query Q] [--domain D] [--project P] [--tag T] [--min-confidence high|medium|low] [--limit N] [--compact] [--details] [--budget-chars N] [--max-tokens N] [--include-superseded] [--as-of RFC3339] [--spread-hops -1..2] [--json] [query]
       search experience records across domains (or within one domain)
-  add --domain D --cue C --lesson L --evidence E [--project P] [--task T] [--confidence high|medium|low] [--tags t1,t2] [--links id1,id2] [--edits S] [--id ID]
+  add --domain D --cue C --lesson L --evidence E [--project P] [--task T] [--confidence high|medium|low] [--tags t1,t2] [--links id1,id2] [--supersedes id1,id2] [--auto-link] [--edits S] [--id ID]
       save or upsert one experience record (rejects secret-shaped values)
   get --id ID [--domain D]
       fetch one experience record by id (searches all domains if --domain is omitted)
@@ -125,6 +128,8 @@ func expUsage() {
       record recall or utility feedback for a lesson (auto-demotes repeated stale entries)
   merge --from D1 --to D2
       merge records from domain D1 into D2, removing D1 when empty
+  consolidate [--dry-run|--apply] [--project P] [--domain D] [--min-similarity F] [--max-lesson-runes N] [--stale-threshold N]
+      detect near-duplicates, fragmented projects, oversized lessons, and stale records (defaults to --dry-run)
   stats
       print JSON summary statistics for the experience store
   export [--domain D] [--format json|jsonl]
@@ -160,6 +165,11 @@ func cmdExpSearch(args []string) int {
 		minConfidence       string
 		compact             bool
 		includeScoreDetails bool
+		includeSuperseded   bool
+		asOf                string
+		spreadHops          int
+		budgetChars         int
+		maxTokens           int
 		limit               = expDefaultSearchLimit
 		pos                 []string
 	)
@@ -173,6 +183,10 @@ func cmdExpSearch(args []string) int {
 		}
 		if args[i] == "--details" {
 			includeScoreDetails = true
+			continue
+		}
+		if args[i] == "--include-superseded" {
+			includeSuperseded = true
 			continue
 		}
 		if args[i] == "--help" || args[i] == "-h" {
@@ -209,6 +223,53 @@ func cmdExpSearch(args []string) int {
 				return 1
 			}
 			tag, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--as-of"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			asOf, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--budget-chars"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 {
+				fmt.Fprintf(os.Stderr, "error: --budget-chars must be a positive integer, got %q\n", val)
+				return 1
+			}
+			budgetChars, i = n, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--max-tokens"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 {
+				fmt.Fprintf(os.Stderr, "error: --max-tokens must be a positive integer, got %q\n", val)
+				return 1
+			}
+			maxTokens, i = n, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--spread-hops"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < -1 || n > 2 {
+				fmt.Fprintf(os.Stderr, "error: --spread-hops must be -1, 0, 1, or 2, got %q\n", val)
+				return 1
+			}
+			spreadHops, i = n, ni
 			continue
 		}
 		if val, ni, ok, err := nextFlagValue(args, i, "--min-confidence"); ok {
@@ -264,6 +325,11 @@ func cmdExpSearch(args []string) int {
 		Limit:               limit,
 		Compact:             compact,
 		IncludeScoreDetails: includeScoreDetails,
+		IncludeSuperseded:   includeSuperseded,
+		AsOf:                asOf,
+		SpreadHops:          spreadHops,
+		BudgetChars:         budgetChars,
+		MaxTokens:           maxTokens,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -287,14 +353,20 @@ func cmdExpSearch(args []string) int {
 
 func cmdExpAdd(args []string) int {
 	var (
-		rec      exp.ExperienceRecord
-		rawTags  string
-		rawLinks string
+		rec           exp.ExperienceRecord
+		rawTags       string
+		rawLinks      string
+		rawSupersedes string
+		autoLink      bool
 	)
 	for i := 0; i < len(args); i++ {
 		if args[i] == "--help" || args[i] == "-h" {
 			expUsage()
 			return 0
+		}
+		if args[i] == "--auto-link" {
+			autoLink = true
+			continue
 		}
 		flags := []struct {
 			name string
@@ -309,6 +381,7 @@ func cmdExpAdd(args []string) int {
 			{"--confidence", &rec.Confidence},
 			{"--tags", &rawTags},
 			{"--links", &rawLinks},
+			{"--supersedes", &rawSupersedes},
 			{"--edits", &rec.Edits},
 			{"--id", &rec.ID},
 		}
@@ -343,8 +416,19 @@ func cmdExpAdd(args []string) int {
 			}
 		}
 	}
+	var supersedes []string
+	if rawSupersedes != "" {
+		for _, part := range strings.Split(rawSupersedes, ",") {
+			if ref := strings.TrimSpace(part); ref != "" {
+				supersedes = append(supersedes, ref)
+			}
+		}
+	}
 
-	res, err := expStore().AddWithOptions(rec, exp.AddRecordOptions{})
+	res, err := expStore().AddWithOptions(rec, exp.AddRecordOptions{
+		AutoLink:   autoLink,
+		Supersedes: supersedes,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
@@ -362,6 +446,9 @@ func cmdExpAdd(args []string) int {
 	out["upserted"] = res.Upserted
 	if len(res.Similar) > 0 {
 		out["similar_hints"] = res.Similar
+	}
+	if len(res.Conflicts) > 0 {
+		out["conflicts"] = res.Conflicts
 	}
 	return printJSON(out)
 }
@@ -487,6 +574,107 @@ func cmdExpMerge(args []string) int {
 		return 1
 	}
 	report, err := expStore().MergeDomain(from, to)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	return printJSON(report)
+}
+
+func cmdExpConsolidate(args []string) int {
+	var (
+		setDryRun      bool
+		setApply       bool
+		project        string
+		domain         string
+		minSimilarity  float64
+		maxLessonRunes int
+		staleThreshold int
+	)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--help" || args[i] == "-h" {
+			expUsage()
+			return 0
+		}
+		if args[i] == "--dry-run" {
+			setDryRun = true
+			continue
+		}
+		if args[i] == "--apply" {
+			setApply = true
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--project"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			project, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--domain"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			domain, i = val, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--min-similarity"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			f, convErr := strconv.ParseFloat(val, 64)
+			if convErr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 1 {
+				fmt.Fprintf(os.Stderr, "error: --min-similarity must be in (0, 1], got %q\n", val)
+				return 1
+			}
+			minSimilarity, i = f, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--max-lesson-runes"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 100 {
+				fmt.Fprintf(os.Stderr, "error: --max-lesson-runes must be an integer >= 100, got %q\n", val)
+				return 1
+			}
+			maxLessonRunes, i = n, ni
+			continue
+		}
+		if val, ni, ok, err := nextFlagValue(args, i, "--stale-threshold"); ok {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				return 1
+			}
+			n, convErr := strconv.Atoi(val)
+			if convErr != nil || n < 1 {
+				fmt.Fprintf(os.Stderr, "error: --stale-threshold must be an integer >= 1, got %q\n", val)
+				return 1
+			}
+			staleThreshold, i = n, ni
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "error: unknown flag or argument %q\n", args[i])
+		return 1
+	}
+	if setDryRun && setApply {
+		fmt.Fprintln(os.Stderr, "error: specify --dry-run or --apply, not both")
+		return 1
+	}
+
+	report, err := expStore().Consolidate(exp.ConsolidateOptions{
+		DryRun:         !setApply,
+		Project:        project,
+		Domain:         domain,
+		MinSimilarity:  minSimilarity,
+		MaxLessonRunes: maxLessonRunes,
+		StaleThreshold: staleThreshold,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1

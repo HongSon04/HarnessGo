@@ -78,7 +78,7 @@ func run(args []string) int {
 	}
 }
 
-const version = "0.4.0"
+const version = "0.5.0"
 
 func usage() {
 	fmt.Fprint(os.Stderr, `harness2 — native Go port of Harness²
@@ -86,8 +86,8 @@ func usage() {
   harness2 demo [--output DIR] [--k N] [--mode both|parallel|sequential] [--profile NAME]
   harness2 mcp [--profile NAME] [--read-only] [--max-concurrency N]  stdio MCP server
   harness2 install [all|cursor|windsurf|vscode|antigravity|claude-desktop|claude-code] [--dry-run] [--uninstall] [--profile NAME] [--scope user|project]
-  harness2 plugin [--profile NAME] <cmd>   plugin registry: list|info|add|remove|doctor|profile|call
-  harness2 exp <search|add|get|list|forget|feedback|merge|stats|export|import>  cross-session experience library
+  harness2 plugin [--profile NAME] <cmd>   plugin registry: list|info|add|remove|doctor|health|profile|call [--timeout DUR]
+  harness2 exp <search|add|get|list|forget|feedback|merge|consolidate|stats|export|import>  cross-session experience library
   harness2 audit [path] [--strict] [--fix] [--format json|text]  audit an Antigravity plugin or harness directory
   harness2 judge --bench ..    score selected runs, cache judged.json
   harness2 report --bench ..   render the score report

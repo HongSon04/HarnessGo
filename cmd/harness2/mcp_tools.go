@@ -114,6 +114,39 @@ func mcpBool(args map[string]any, key string) (bool, error) {
 	return b, nil
 }
 
+// mcpFloatStrict reads a finite number argument strictly within [minVal, maxVal].
+// Absent or nil values return def.
+func mcpFloatStrict(args map[string]any, key string, def, minVal, maxVal float64) (float64, error) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return def, nil
+	}
+	var f float64
+	switch v := raw.(type) {
+	case float64:
+		f = v
+	case json.Number:
+		parsed, err := v.Float64()
+		if err != nil {
+			return 0, fmt.Errorf("%s must be a number, got %s", key, v.String())
+		}
+		f = parsed
+	case int:
+		f = float64(v)
+	case int64:
+		f = float64(v)
+	default:
+		return 0, fmt.Errorf("%s must be a number, got %T (%v)", key, raw, raw)
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("%s must be a finite number, got %v", key, raw)
+	}
+	if f < minVal || f > maxVal {
+		return 0, fmt.Errorf("%s must be between %v and %v, got %v", key, minVal, maxVal, f)
+	}
+	return f, nil
+}
+
 // mcpModes parses the modes argument ("parallel" by default).
 func mcpModes(args map[string]any) ([]string, error) {
 	raw, err := mcpStr(args, "modes", "parallel")
@@ -172,8 +205,9 @@ type mcpExtraEnv struct {
 
 type mcpExpAddOutput struct {
 	exp.ExperienceRecord
-	Upserted     bool              `json:"upserted"`
-	SimilarHints []exp.SimilarHint `json:"similar_hints,omitempty"`
+	Upserted     bool               `json:"upserted"`
+	SimilarHints []exp.SimilarHint  `json:"similar_hints,omitempty"`
+	Conflicts    []exp.ConflictHint `json:"conflicts,omitempty"`
 }
 
 func isExtraTool(name string) bool {
@@ -193,6 +227,7 @@ func isExtraTool(name string) bool {
 		"harness2_exp_stats",
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
+		"harness2_exp_consolidate",
 		"harness2_exp_forget",
 		"harness2_audit_harness":
 		return true
@@ -489,7 +524,16 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			}
 			callArgs = m
 		}
-		text, err := reg.CallTool(pluginName, toolName, callArgs)
+		timeoutMS, err := mcpIntStrict(args, "timeout_ms", 0, 100, 300000)
+		if err != nil {
+			return "", true, err
+		}
+		var text string
+		if timeoutMS > 0 {
+			text, err = reg.CallToolWithTimeout(ctx, pluginName, toolName, callArgs, time.Duration(timeoutMS)*time.Millisecond)
+		} else {
+			text, err = reg.CallTool(pluginName, toolName, callArgs)
+		}
 		if err != nil {
 			return "", true, err
 		}
@@ -515,6 +559,9 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			"profile": prof.Name,
 			"ok":      allOK,
 			"entries": entries,
+		}
+		if reg != nil {
+			out["health"] = reg.Health()
 		}
 		if docErr != nil {
 			out["error"] = docErr.Error()
@@ -571,6 +618,26 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		budgetChars, err := mcpIntStrict(args, "budget_chars", 0, 1, 200000)
+		if err != nil {
+			return "", true, err
+		}
+		maxTokens, err := mcpIntStrict(args, "max_tokens", 0, 1, 50000)
+		if err != nil {
+			return "", true, err
+		}
+		includeSuperseded, err := mcpBool(args, "include_superseded")
+		if err != nil {
+			return "", true, err
+		}
+		asOf, err := mcpStr(args, "as_of", "")
+		if err != nil {
+			return "", true, err
+		}
+		spreadHops, err := mcpIntStrict(args, "spread_hops", 0, -1, 2)
+		if err != nil {
+			return "", true, err
+		}
 		store := expStore()
 		results, err := store.SearchWithOptions(exp.SearchOptions{
 			Query:               query,
@@ -581,6 +648,11 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			Limit:               limit,
 			Compact:             compact,
 			IncludeScoreDetails: includeScoreDetails,
+			IncludeSuperseded:   includeSuperseded,
+			AsOf:                asOf,
+			SpreadHops:          spreadHops,
+			BudgetChars:         budgetChars,
+			MaxTokens:           maxTokens,
 		})
 		if err != nil {
 			return "", true, err
@@ -658,6 +730,14 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 		if err != nil {
 			return "", true, err
 		}
+		supersedes, err := mcpStringSlice(args, "supersedes")
+		if err != nil {
+			return "", true, err
+		}
+		autoLink, err := mcpBool(args, "auto_link")
+		if err != nil {
+			return "", true, err
+		}
 		edits, err := mcpStr(args, "edits", "")
 		if err != nil {
 			return "", true, err
@@ -678,7 +758,10 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			Tags:       tags,
 			Links:      links,
 			Edits:      edits,
-		}, exp.AddRecordOptions{})
+		}, exp.AddRecordOptions{
+			AutoLink:   autoLink,
+			Supersedes: supersedes,
+		})
 		if err != nil {
 			return "", true, err
 		}
@@ -686,6 +769,7 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			ExperienceRecord: res.Record,
 			Upserted:         res.Upserted,
 			SimilarHints:     res.Similar,
+			Conflicts:        res.Conflicts,
 		})
 
 	case "harness2_exp_list":
@@ -798,6 +882,44 @@ func mcpCallExtra(ctx context.Context, reg *plugin.Registry, env mcpExtraEnv, na
 			return "", true, err
 		}
 		rep, err := expStore().MergeDomain(fromDomain, toDomain)
+		if err != nil {
+			return "", true, err
+		}
+		return marshalMCPJSON(rep)
+
+	case "harness2_exp_consolidate":
+		apply, err := mcpBool(args, "apply")
+		if err != nil {
+			return "", true, err
+		}
+		project, err := mcpStr(args, "project", "")
+		if err != nil {
+			return "", true, err
+		}
+		domain, err := mcpStr(args, "domain", "")
+		if err != nil {
+			return "", true, err
+		}
+		minSimilarity, err := mcpFloatStrict(args, "min_similarity", 0, 0.1, 1.0)
+		if err != nil {
+			return "", true, err
+		}
+		maxLessonRunes, err := mcpIntStrict(args, "max_lesson_runes", 0, 100, 8192)
+		if err != nil {
+			return "", true, err
+		}
+		staleThreshold, err := mcpIntStrict(args, "stale_threshold", 0, 1, 100)
+		if err != nil {
+			return "", true, err
+		}
+		rep, err := expStore().Consolidate(exp.ConsolidateOptions{
+			DryRun:         !apply,
+			Project:        project,
+			Domain:         domain,
+			MinSimilarity:  minSimilarity,
+			MaxLessonRunes: maxLessonRunes,
+			StaleThreshold: staleThreshold,
+		})
 		if err != nil {
 			return "", true, err
 		}
@@ -922,9 +1044,10 @@ func mcpToolsExtra() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"plugin":    map[string]any{"type": "string", "description": "external plugin name"},
-					"tool":      map[string]any{"type": "string", "description": "tool name exposed by the plugin"},
-					"arguments": map[string]any{"type": "object", "description": "optional tool arguments"},
+					"plugin":     map[string]any{"type": "string", "description": "external plugin name"},
+					"tool":       map[string]any{"type": "string", "description": "tool name exposed by the plugin"},
+					"arguments":  map[string]any{"type": "object", "description": "optional tool arguments"},
+					"timeout_ms": map[string]any{"type": "integer", "minimum": 100, "maximum": 300000, "description": "optional call timeout in milliseconds (100..300000)"},
 				},
 				"required": []string{"plugin", "tool"},
 			},
@@ -956,6 +1079,11 @@ func mcpToolsExtra() []map[string]any {
 					"limit":                 map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "max results to return (default 10)"},
 					"compact":               map[string]any{"type": "boolean", "description": "return token-efficient compact projections"},
 					"include_score_details": map[string]any{"type": "boolean", "description": "include component BM25F/trigram/RRF/ACT-R score breakdowns"},
+					"budget_chars":          map[string]any{"type": "integer", "minimum": 1, "maximum": 200000, "description": "optional hard character budget for serialized results"},
+					"max_tokens":            map[string]any{"type": "integer", "minimum": 1, "maximum": 50000, "description": "optional approximate token budget (~4 chars/token) when budget_chars is unset"},
+					"include_superseded":    map[string]any{"type": "boolean", "description": "include superseded records (with score penalty)"},
+					"as_of":                 map[string]any{"type": "string", "description": "optional RFC3339 timestamp for bi-temporal visibility"},
+					"spread_hops":           map[string]any{"type": "integer", "minimum": -1, "maximum": 2, "description": "causal link spreading activation hops (-1 disables, 0 defaults to 1, 1 or 2)"},
 				},
 			},
 		},
@@ -974,7 +1102,7 @@ func mcpToolsExtra() []map[string]any {
 		},
 		{
 			"name":        "harness2_exp_add",
-			"description": "Add or upsert a persistent experience record (cue, lesson, evidence) into the Experience Library, returning upserted status and near-duplicate similar_hints.",
+			"description": "Add or upsert a persistent experience record (cue, lesson, evidence) into the Experience Library, returning upserted status, near-duplicate similar_hints, and opposing-directive conflicts.",
 			"annotations": toolAnnotations("Add Experience Record", false, false, true, false),
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -988,6 +1116,8 @@ func mcpToolsExtra() []map[string]any {
 					"confidence": map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
 					"tags":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"links":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional related record ids, paths, or references"},
+					"supersedes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "optional record refs (id or domain/id) atomically marked superseded"},
+					"auto_link":  map[string]any{"type": "boolean", "description": "automatically attach up to 3 related active domain/id links"},
 					"edits":      map[string]any{"type": "string", "description": "optional edit summary or diff notes"},
 					"id":         map[string]any{"type": "string", "description": "optional explicit record id for upsert"},
 				},
@@ -1038,6 +1168,22 @@ func mcpToolsExtra() []map[string]any {
 					"to_domain":   map[string]any{"type": "string", "description": "destination domain name"},
 				},
 				"required": []string{"from_domain", "to_domain"},
+			},
+		},
+		{
+			"name":        "harness2_exp_consolidate",
+			"description": "Analyze the Experience Library for near-duplicate clusters, fragmented projects, oversized lessons, and stale records. Defaults to dry-run (apply=false, safe in --read-only mode); set apply=true to merge high-similarity same-domain duplicates and archive clearly stale records without hard-deleting.",
+			"annotations": toolAnnotations("Consolidate Experience", false, false, true, false),
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"apply":            map[string]any{"type": "boolean", "description": "apply safe merges and stale archiving (default false = dry-run)"},
+					"project":          map[string]any{"type": "string", "description": "optional project filter (case-insensitive)"},
+					"domain":           map[string]any{"type": "string", "description": "optional domain filter"},
+					"min_similarity":   map[string]any{"type": "number", "minimum": 0.1, "maximum": 1.0, "description": "minimum Jaccard similarity for duplicate clusters (0.1..1.0)"},
+					"max_lesson_runes": map[string]any{"type": "integer", "minimum": 100, "maximum": 8192, "description": "flag lessons longer than this many runes (100..8192)"},
+					"stale_threshold":  map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "minimum stale count to report (1..100)"},
+				},
 			},
 		},
 		{

@@ -767,6 +767,7 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 		"harness2_exp_stats",
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
+		"harness2_exp_consolidate",
 		"harness2_exp_forget",
 		"harness2_plugin_doctor",
 		"harness2_plugin_reload",
@@ -777,8 +778,8 @@ func TestMCPToolsListIncludesNewTools(t *testing.T) {
 			t.Errorf("tools/list missing %q", name)
 		}
 	}
-	if len(rawTools) != 20 {
-		t.Errorf("expected 20 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
+	if len(rawTools) != 21 {
+		t.Errorf("expected 21 static/extra tools with no external plugins, got %d: %v", len(rawTools), names)
 	}
 }
 
@@ -1211,13 +1212,17 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 	instr, _ := initRes["instructions"].(string)
 	for _, tok := range []string{
-		"20 built-in tools",
+		"21 built-in tools",
 		"BM25F",
 		"compact: true",
+		"budget_chars",
+		"supersedes",
+		"auto_link",
 		"harness2_exp_get",
 		"harness2_exp_stats",
 		"harness2_exp_feedback",
 		"harness2_exp_merge",
+		"harness2_exp_consolidate",
 		"harness2_plugin_doctor",
 		"harness2_plugin_reload",
 		"harness2_recall",
@@ -1229,8 +1234,8 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 	}
 
 	rawTools, _ := respByID(t, resps, "2").Result["tools"].([]any)
-	if len(rawTools) != 20 {
-		t.Fatalf("expected 20 built-in tools, got %d", len(rawTools))
+	if len(rawTools) != 21 {
+		t.Fatalf("expected 21 built-in tools, got %d", len(rawTools))
 	}
 	readOnlyByName := map[string]bool{}
 	for _, item := range rawTools {
@@ -1256,7 +1261,7 @@ func TestMCP20251125NegotiationAndAnnotations(t *testing.T) {
 			t.Errorf("expected %q to have readOnlyHint=true", roTool)
 		}
 	}
-	for _, rwTool := range []string{"harness2_exp_add", "harness2_exp_feedback", "harness2_exp_merge", "harness2_plugin_reload"} {
+	for _, rwTool := range []string{"harness2_exp_add", "harness2_exp_feedback", "harness2_exp_merge", "harness2_exp_consolidate", "harness2_plugin_reload"} {
 		if readOnlyByName[rwTool] {
 			t.Errorf("expected %q to have readOnlyHint=false", rwTool)
 		}
@@ -1765,11 +1770,15 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 		t.Fatalf("step 3 doctor returned tool error: %s", doc3Txt)
 	}
 	var doc3 struct {
-		OK      bool                 `json:"ok"`
-		Entries []plugin.DoctorEntry `json:"entries"`
+		OK      bool                  `json:"ok"`
+		Entries []plugin.DoctorEntry  `json:"entries"`
+		Health  []plugin.PluginHealth `json:"health"`
 	}
 	if err := json.Unmarshal([]byte(doc3Txt), &doc3); err != nil || doc3.OK || len(doc3.Entries) != 2 {
 		t.Fatalf("expected ok=false with 2 doctor entries, got %s (err=%v)", doc3Txt, err)
+	}
+	if len(doc3.Health) == 0 {
+		t.Fatalf("expected doctor health snapshots, got %s", doc3Txt)
 	}
 
 	// 4. Remove plugin manifests (on Windows the directory itself is locked as
@@ -1811,5 +1820,421 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 	}
 	if len(notifs) != 0 {
 		t.Fatalf("expected 0 notifications on unchanged reload, got %+v", notifs)
+	}
+}
+
+func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
+	if version != "0.5.0" {
+		t.Fatalf("version = %q, want 0.5.0", version)
+	}
+	t.Setenv("HARNESS2_HOME", t.TempDir())
+	reg := newTestRegistry(t)
+
+	// 1. Seed initial record, then add related record with auto_link + opposing directive conflict.
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"net","cue":"timeout retry backoff policy","lesson":"Always enable exponential backoff on HTTP 429","evidence":"load test ok","confidence":"high"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("seed add exit=%d", code)
+	}
+	txt1, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("seed add failed: %s", txt1)
+	}
+	var add1 struct {
+		exp.ExperienceRecord
+	}
+	if err := json.Unmarshal([]byte(txt1), &add1); err != nil {
+		t.Fatalf("decode add1: %v", err)
+	}
+
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"net","cue":"timeout retry jitter policy","lesson":"Never enable retry loops on non-idempotent POST","evidence":"incident review","confidence":"medium","auto_link":true}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("auto_link add exit=%d", code)
+	}
+	txt2, isErr := toolResultText(t, respByID(t, resps, "2"))
+	if isErr {
+		t.Fatalf("auto_link add failed: %s", txt2)
+	}
+	var add2 struct {
+		exp.ExperienceRecord
+		Conflicts []exp.ConflictHint `json:"conflicts"`
+	}
+	if err := json.Unmarshal([]byte(txt2), &add2); err != nil {
+		t.Fatalf("decode add2: %v", err)
+	}
+	wantLink := "net/" + add1.ID
+	foundLink := false
+	for _, l := range add2.Links {
+		if l == wantLink {
+			foundLink = true
+		}
+	}
+	if !foundLink {
+		t.Errorf("expected auto_link %q in %+v", wantLink, add2.Links)
+	}
+	if len(add2.Conflicts) == 0 || add2.Conflicts[0].ID != add1.ID {
+		t.Errorf("expected conflict hint referencing %s, got %+v", add1.ID, add2.Conflicts)
+	}
+
+	// 2. Capture timestamp before superseding add1 with a replacement record.
+	time.Sleep(25 * time.Millisecond)
+	asOfBefore := time.Now().UTC().Format(time.RFC3339Nano)
+	time.Sleep(25 * time.Millisecond)
+
+	resps, _, code = runMCPLines(t, reg,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"net","cue":"timeout retry backoff v2 policy","lesson":"Always honor Retry-After header before backoff","evidence":"rfc9110","confidence":"high","supersedes":[%q]}}}`, add1.ID),
+	)
+	if code != 0 {
+		t.Fatalf("supersede add exit=%d", code)
+	}
+	txt3, isErr := toolResultText(t, respByID(t, resps, "3"))
+	if isErr {
+		t.Fatalf("supersede add failed: %s", txt3)
+	}
+	var add3 exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(txt3), &add3); err != nil {
+		t.Fatalf("decode add3: %v", err)
+	}
+
+	// 3. Search: default hides superseded, include_superseded shows it, as_of sees past state.
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"backoff policy","limit":10}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"backoff policy","include_superseded":true,"limit":10}}}`,
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"backoff policy","as_of":%q,"limit":10}}}`, asOfBefore),
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"jitter","spread_hops":-1,"limit":10}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"jitter","spread_hops":1,"include_superseded":true,"limit":10}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"policy","budget_chars":300,"compact":true}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"domain":"net","query":"policy","max_tokens":80,"compact":true}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("search matrix exit=%d", code)
+	}
+	decodeSearchIDs := func(id string) map[string]bool {
+		t.Helper()
+		txt, isErr := toolResultText(t, respByID(t, resps, id))
+		if isErr {
+			t.Fatalf("search id=%s failed: %s", id, txt)
+		}
+		var out struct {
+			Results []struct {
+				ID     string               `json:"id"`
+				Record exp.ExperienceRecord `json:"record"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("decode search id=%s: %v (%s)", id, err, txt)
+		}
+		ids := map[string]bool{}
+		for _, r := range out.Results {
+			if r.ID != "" {
+				ids[r.ID] = true
+			} else if r.Record.ID != "" {
+				ids[r.Record.ID] = true
+			}
+		}
+		return ids
+	}
+
+	defIDs := decodeSearchIDs("1")
+	if defIDs[add1.ID] || !defIDs[add3.ID] {
+		t.Errorf("default search expected %s hidden and %s visible, got %v", add1.ID, add3.ID, defIDs)
+	}
+	supIDs := decodeSearchIDs("2")
+	if !supIDs[add1.ID] || !supIDs[add3.ID] {
+		t.Errorf("include_superseded expected both %s and %s, got %v", add1.ID, add3.ID, supIDs)
+	}
+	pastIDs := decodeSearchIDs("3")
+	if !pastIDs[add1.ID] || pastIDs[add3.ID] {
+		t.Errorf("as_of before supersede expected %s visible and %s hidden, got %v", add1.ID, add3.ID, pastIDs)
+	}
+	noSpreadIDs := decodeSearchIDs("4")
+	if noSpreadIDs[add1.ID] {
+		t.Errorf("spread_hops=-1 should not surface linked neighbor %s: %v", add1.ID, noSpreadIDs)
+	}
+	spreadIDs := decodeSearchIDs("5")
+	if !spreadIDs[add2.ID] || !spreadIDs[add1.ID] {
+		t.Errorf("spread_hops=1 should surface seed %s and linked neighbor %s, got %v", add2.ID, add1.ID, spreadIDs)
+	}
+	txtBudget, isErr := toolResultText(t, respByID(t, resps, "6"))
+	if isErr {
+		t.Fatalf("budget_chars search failed: %s", txtBudget)
+	}
+	var bOut struct {
+		Results []exp.CompactSearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(txtBudget), &bOut); err != nil {
+		t.Fatalf("decode budget_chars: %v", err)
+	}
+	if rawRes, err := json.Marshal(bOut.Results); err != nil || len(rawRes) > 300 {
+		t.Errorf("budget_chars=300 exceeded: len=%d err=%v body=%s", len(rawRes), err, string(rawRes))
+	}
+	txtTok, isErr := toolResultText(t, respByID(t, resps, "7"))
+	if isErr {
+		t.Fatalf("max_tokens search failed: %s", txtTok)
+	}
+	var tOut struct {
+		Results []exp.CompactSearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(txtTok), &tOut); err != nil {
+		t.Fatalf("decode max_tokens: %v", err)
+	}
+	if rawRes, err := json.Marshal(tOut.Results); err != nil || len(rawRes) > 320 {
+		t.Errorf("max_tokens=80 (320 chars) exceeded: len=%d err=%v body=%s", len(rawRes), err, string(rawRes))
+	}
+
+	// 4. Add a duplicate record and a stale record, then test consolidate dry-run/read-only/apply.
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"ops","cue":"cache flush stale lock cleanup","lesson":"Remove lock file after timeout","evidence":"ops check","confidence":"medium"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"ops","cue":"cache flush stale lock cleanups","lesson":"Remove lock file after timeout","evidence":"ops check 2","confidence":"low"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_add","arguments":{"domain":"ops","cue":"old deprecated flag warning","lesson":"Ignore deprecated flag","evidence":"legacy","confidence":"medium"}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("ops seed exit=%d", code)
+	}
+	var staleRec exp.ExperienceRecord
+	sTxt, isErr := toolResultText(t, respByID(t, resps, "3"))
+	if isErr || json.Unmarshal([]byte(sTxt), &staleRec) != nil {
+		t.Fatalf("ops stale seed failed: isErr=%v txt=%s", isErr, sTxt)
+	}
+	for i := 0; i < 3; i++ {
+		resps, _, code = runMCPLines(t, reg,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_feedback","arguments":{"domain":"ops","id":%q,"outcome":"stale"}}}`, staleRec.ID),
+		)
+		if code != 0 {
+			t.Fatalf("stale feedback %d exit=%d", i, code)
+		}
+		if txt, isErr := toolResultText(t, respByID(t, resps, "1")); isErr {
+			t.Fatalf("stale feedback %d failed: %s", i, txt)
+		}
+	}
+
+	roCfg := defaultMCPConfig()
+	roCfg.readOnly = true
+	resps, _, _, code = runMCPLinesWithConfig(t, reg, roCfg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"domain":"ops"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"domain":"ops","apply":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"domain":"ops","apply":false,"min_similarity":0.5,"max_lesson_runes":200,"stale_threshold":1}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("read-only consolidate exit=%d", code)
+	}
+	dryTxt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("read-only dry-run consolidate failed: %s", dryTxt)
+	}
+	var dryRep exp.ConsolidateReport
+	if err := json.Unmarshal([]byte(dryTxt), &dryRep); err != nil {
+		t.Fatalf("decode dryRep: %v", err)
+	}
+	if !dryRep.DryRun || dryRep.ArchivedCount != 0 || dryRep.MergedCount != 0 || len(dryRep.StaleCandidates) == 0 {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+	if r := respByID(t, resps, "2"); r.Error == nil || r.Error.Code != -32602 || !strings.Contains(r.Error.Message, "read-only") {
+		t.Fatalf("expected apply:true blocked in read-only mode, got %+v", r)
+	}
+	if txt, isErr := toolResultText(t, respByID(t, resps, "3")); isErr || !strings.Contains(txt, `"dry_run": true`) {
+		t.Fatalf("apply:false should succeed in read-only mode: isErr=%v txt=%s", isErr, txt)
+	}
+
+	// Writable apply archives stale record and merges high-similarity duplicates.
+	resps, _, code = runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"domain":"ops","apply":true,"min_similarity":0.5}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"budget_chars":0}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"max_tokens":50001}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_exp_search","arguments":{"spread_hops":3}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"min_similarity":0.05}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"max_lesson_runes":50}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"harness2_exp_consolidate","arguments":{"stale_threshold":0}}}`,
+	)
+	if code != 0 {
+		t.Fatalf("apply/validation exit=%d", code)
+	}
+	applyTxt, isErr := toolResultText(t, respByID(t, resps, "1"))
+	if isErr {
+		t.Fatalf("apply consolidate failed: %s", applyTxt)
+	}
+	var applyRep exp.ConsolidateReport
+	if err := json.Unmarshal([]byte(applyTxt), &applyRep); err != nil {
+		t.Fatalf("decode applyRep: %v", err)
+	}
+	if applyRep.DryRun || applyRep.ArchivedCount != 1 {
+		t.Fatalf("expected apply to archive 1 stale record, got %+v", applyRep)
+	}
+	for _, id := range []string{"2", "3", "4", "5", "6", "7"} {
+		if txt, isErr := toolResultText(t, respByID(t, resps, id)); !isErr {
+			t.Errorf("validation id=%s expected isError=true, got ok: %s", id, txt)
+		}
+	}
+
+	// Archived record still exists (never hard-deleted).
+	gotStale, found, err := expStore().Get("ops", staleRec.ID)
+	if err != nil || !found || gotStale.Status != "archived" {
+		t.Fatalf("expected stale record %s archived (not deleted), got found=%v status=%q err=%v", staleRec.ID, found, gotStale.Status, err)
+	}
+}
+
+func TestMCPPluginCallTimeoutAndDoctorHealth(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	t.Setenv("HARNESS2_HOME", home)
+	writeFakePlugin(t, pluginsDir, "echoer", "ok", nil)
+
+	reg := newTestRegistry(t)
+	prof, err := plugin.LoadProfile("")
+	if err != nil {
+		t.Fatalf("LoadProfile: %v", err)
+	}
+	if _, err := reg.LoadProfileLazy(prof); err != nil {
+		t.Fatalf("LoadProfileLazy: %v", err)
+	}
+
+	resps, _, code := runMCPLines(t, reg,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"harness2_plugin_call","arguments":{"plugin":"echoer","tool":"echo","arguments":{"text":"timed"},"timeout_ms":5000}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"harness2_plugin_call","arguments":{"plugin":"echoer","tool":"slow","arguments":{},"timeout_ms":100}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"harness2_plugin_call","arguments":{"plugin":"echoer","tool":"echo","arguments":{"text":"x"},"timeout_ms":50}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"harness2_plugin_doctor"}}`,
+	)
+	if code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+	if txt, isErr := toolResultText(t, respByID(t, resps, "1")); isErr || txt != "echo:timed" {
+		t.Errorf("timeout_ms=5000 echo failed: isErr=%v txt=%q", isErr, txt)
+	}
+	if txt, isErr := toolResultText(t, respByID(t, resps, "2")); !isErr {
+		t.Errorf("timeout_ms=100 slow expected timeout error, got ok: %q", txt)
+	}
+	if txt, isErr := toolResultText(t, respByID(t, resps, "3")); !isErr {
+		t.Errorf("timeout_ms=50 expected range error, got ok: %q", txt)
+	}
+	docTxt, isErr := toolResultText(t, respByID(t, resps, "4"))
+	if isErr {
+		t.Fatalf("doctor failed: %s", docTxt)
+	}
+	var doc struct {
+		OK     bool                  `json:"ok"`
+		Health []plugin.PluginHealth `json:"health"`
+	}
+	if err := json.Unmarshal([]byte(docTxt), &doc); err != nil {
+		t.Fatalf("decode doctor: %v", err)
+	}
+	foundEchoer := false
+	for _, h := range doc.Health {
+		if h.Name == "echoer" && h.External {
+			foundEchoer = true
+		}
+	}
+	if !foundEchoer {
+		t.Fatalf("expected echoer in doctor health: %+v", doc.Health)
+	}
+}
+
+func TestCLIV05ExpAndPluginFlags(t *testing.T) {
+	home := t.TempDir()
+	pluginsDir := filepath.Join(home, "plugins")
+	t.Setenv("HARNESS2_HOME", home)
+	writeFakePlugin(t, pluginsDir, "echoer", "ok", nil)
+
+	code, out := captureStdout(t, func() int {
+		return cmdExp([]string{"add", "--domain", "cli2", "--cue", "timeout retry backoff policy", "--lesson", "Always retry idempotent GET", "--evidence", "ok", "--confidence", "high"})
+	})
+	if code != 0 {
+		t.Fatalf("cli add #1 exit=%d out=%s", code, out)
+	}
+	var rec1 exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(out), &rec1); err != nil {
+		t.Fatalf("decode rec1: %v", err)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return cmdExp([]string{"add", "--domain", "cli2", "--cue", "timeout retry jitter policy", "--lesson", "Never retry non-idempotent POST", "--evidence", "ok", "--auto-link"})
+	})
+	if code != 0 {
+		t.Fatalf("cli add #2 exit=%d out=%s", code, out)
+	}
+	if !strings.Contains(out, `"conflicts"`) {
+		t.Errorf("expected conflicts in cli add output, got %s", out)
+	}
+	var rec2 exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(out), &rec2); err != nil {
+		t.Fatalf("decode rec2: %v", err)
+	}
+	if len(rec2.Links) == 0 {
+		t.Errorf("expected --auto-link to populate links on rec2: %+v", rec2)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return cmdExp([]string{"add", "--domain", "cli2", "--cue", "timeout retry backoff v2 policy", "--lesson", "Always respect Retry-After header", "--evidence", "ok", "--supersedes", rec1.ID})
+	})
+	if code != 0 {
+		t.Fatalf("cli add #3 supersede exit=%d out=%s", code, out)
+	}
+	var rec3 exp.ExperienceRecord
+	if err := json.Unmarshal([]byte(out), &rec3); err != nil {
+		t.Fatalf("decode rec3: %v", err)
+	}
+	if len(rec3.Supersedes) != 1 || rec3.Supersedes[0] != rec1.ID {
+		t.Errorf("expected supersedes=[%s] on rec3, got %+v", rec1.ID, rec3.Supersedes)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return cmdExp([]string{"search", "--domain", "cli2", "--include-superseded", "--budget-chars", "500", "--max-tokens", "200", "--spread-hops", "-1", "--as-of", time.Now().UTC().Add(time.Second).Format(time.RFC3339), "backoff"})
+	})
+	if code != 0 || !strings.Contains(out, rec1.ID) {
+		t.Fatalf("cli search v0.5 flags exit=%d out=%s", code, out)
+	}
+
+	code, out = captureStdout(t, func() int {
+		return cmdExp([]string{"consolidate", "--domain", "cli2", "--min-similarity", "0.5", "--max-lesson-runes", "200", "--stale-threshold", "1"})
+	})
+	if code != 0 || !strings.Contains(out, `"dry_run": true`) {
+		t.Fatalf("cli consolidate dry-run exit=%d out=%s", code, out)
+	}
+	code, out = captureStdout(t, func() int {
+		return cmdExp([]string{"consolidate", "--domain", "cli2", "--apply"})
+	})
+	if code != 0 || !strings.Contains(out, `"dry_run": false`) {
+		t.Fatalf("cli consolidate --apply exit=%d out=%s", code, out)
+	}
+
+	for _, bad := range [][]string{
+		{"consolidate", "--dry-run", "--apply"},
+		{"consolidate", "--min-similarity", "0"},
+		{"consolidate", "--min-similarity", "1.5"},
+		{"consolidate", "--max-lesson-runes", "99"},
+		{"consolidate", "--stale-threshold", "0"},
+		{"search", "--budget-chars", "0"},
+		{"search", "--max-tokens", "0"},
+		{"search", "--spread-hops", "3"},
+	} {
+		if rc := cmdExp(bad); rc == 0 {
+			t.Errorf("cmdExp(%v) expected non-zero exit", bad)
+		}
+	}
+
+	code, out = captureStdout(t, func() int {
+		return cmdPlugin([]string{"health"})
+	})
+	if code != 0 || !strings.Contains(out, `"echoer"`) {
+		t.Fatalf("cmdPlugin health exit=%d out=%s", code, out)
+	}
+	code, out = captureStdout(t, func() int {
+		return cmdPlugin([]string{"call", "--timeout=5s", "echoer", "echo", `{"text":"cli-ok"}`})
+	})
+	if code != 0 || strings.TrimSpace(out) != "echo:cli-ok" {
+		t.Fatalf("cmdPlugin call --timeout=5s exit=%d out=%q", code, out)
+	}
+	if rc := cmdPlugin([]string{"call", "--timeout", "100ms", "echoer", "slow", `{}`}); rc == 0 {
+		t.Errorf("cmdPlugin call --timeout 100ms slow expected timeout error")
+	}
+	for _, bad := range [][]string{
+		{"call", "--timeout", "0s", "echoer", "echo", `{}`},
+		{"call", "--timeout", "bogus", "echoer", "echo", `{}`},
+	} {
+		if rc := cmdPlugin(bad); rc == 0 {
+			t.Errorf("cmdPlugin(%v) expected non-zero exit", bad)
+		}
 	}
 }

@@ -38,6 +38,13 @@ const (
 	maxLinksCount           = 20
 	maxLinkRunes            = 120
 	maxRecordsPerDomain     = 1000
+	autoLinkMinSim          = 0.35
+	autoLinkMaxSim          = 0.85
+	autoLinkMaxCount        = 3
+	conflictCueMinSim       = 0.45
+	statusActive            = "active"
+	statusSuperseded        = "superseded"
+	statusArchived          = "archived"
 )
 
 var (
@@ -78,6 +85,11 @@ type ExperienceRecord struct {
 	HelpfulCount   int      `json:"helpful_count,omitempty"`
 	StaleCount     int      `json:"stale_count,omitempty"`
 	LastRecalledAt string   `json:"last_recalled_at,omitempty"`
+	Status         string   `json:"status,omitempty"`
+	ValidFrom      string   `json:"valid_from,omitempty"`
+	ValidTo        string   `json:"valid_to,omitempty"`
+	SupersededBy   string   `json:"superseded_by,omitempty"`
+	Supersedes     []string `json:"supersedes,omitempty"`
 	CreatedAt      string   `json:"created_at"`
 	UpdatedAt      string   `json:"updated_at"`
 }
@@ -102,6 +114,8 @@ type CompactSearchResult struct {
 	Hits         int      `json:"hits,omitempty"`
 	HelpfulCount int      `json:"helpful_count,omitempty"`
 	StaleCount   int      `json:"stale_count,omitempty"`
+	Status       string   `json:"status,omitempty"`
+	Links        []string `json:"links,omitempty"`
 	UpdatedAt    string   `json:"updated_at"`
 }
 
@@ -121,6 +135,8 @@ func ToCompact(results []SearchResult) []CompactSearchResult {
 			Hits:         r.Record.Hits,
 			HelpfulCount: r.Record.HelpfulCount,
 			StaleCount:   r.Record.StaleCount,
+			Status:       r.Record.Status,
+			Links:        cloneStrings(r.Record.Links),
 			UpdatedAt:    r.Record.UpdatedAt,
 		})
 	}
@@ -137,11 +153,18 @@ type SearchOptions struct {
 	Limit               int    `json:"limit,omitempty"`
 	Compact             bool   `json:"compact,omitempty"`
 	IncludeScoreDetails bool   `json:"include_score_details,omitempty"`
+	IncludeSuperseded   bool   `json:"include_superseded,omitempty"`
+	AsOf                string `json:"as_of,omitempty"`
+	SpreadHops          int    `json:"spread_hops,omitempty"`
+	BudgetChars         int    `json:"budget_chars,omitempty"`
+	MaxTokens           int    `json:"max_tokens,omitempty"`
 }
 
 // AddRecordOptions configures AddWithOptions behavior.
 type AddRecordOptions struct {
-	SkipSimilarCheck bool `json:"skip_similar_check,omitempty"`
+	SkipSimilarCheck bool     `json:"skip_similar_check,omitempty"`
+	AutoLink         bool     `json:"auto_link,omitempty"`
+	Supersedes       []string `json:"supersedes,omitempty"`
 }
 
 // SimilarHint reports a potential near-duplicate record detected on write.
@@ -152,11 +175,22 @@ type SimilarHint struct {
 	Similarity float64 `json:"similarity"`
 }
 
+// ConflictHint reports an active record with high cue overlap and an opposing
+// directive compared to the newly added record.
+type ConflictHint struct {
+	ID         string  `json:"id"`
+	Domain     string  `json:"domain"`
+	Cue        string  `json:"cue"`
+	Reason     string  `json:"reason"`
+	Similarity float64 `json:"similarity"`
+}
+
 // AddResult summarizes the outcome of AddWithOptions.
 type AddResult struct {
-	Record   ExperienceRecord `json:"record"`
-	Upserted bool             `json:"upserted"`
-	Similar  []SimilarHint    `json:"similar,omitempty"`
+	Record    ExperienceRecord `json:"record"`
+	Upserted  bool             `json:"upserted"`
+	Similar   []SimilarHint    `json:"similar,omitempty"`
+	Conflicts []ConflictHint   `json:"conflicts,omitempty"`
 }
 
 // MergeReport summarizes a MergeDomain operation.
@@ -206,10 +240,17 @@ type DomainSummary struct {
 //	<root>/<domainDir>/records.json
 //	<root>/<domainDir>/EXPERIENCE.md
 type Store struct {
-	Root    string
-	mu      sync.RWMutex
-	cacheMu sync.Mutex // always acquired after mu, never before
-	cache   map[string]*cachedDomain
+	Root         string
+	mu           sync.RWMutex
+	cacheMu      sync.Mutex // always acquired after mu, never before
+	cache        map[string]*cachedDomain
+	cachedDirs   []*cachedDomain
+	corpusIdx    *corpusIndex
+	rootModTime  time.Time
+	hasRootStat  bool
+	hasExtraDirs bool
+	cacheTTL     time.Duration
+	lastCheck    time.Time
 }
 
 // NewStore creates a Store backed by root.
@@ -226,8 +267,12 @@ func (s *Store) Add(rec ExperienceRecord) (ExperienceRecord, error) {
 }
 
 // AddWithOptions validates, upserts, and persists rec under both in-process
-// and cross-process locks, optionally returning near-duplicate hints.
+// and cross-process locks, optionally handling auto-linking, superseding,
+// near-duplicate hints, and opposing-directive conflict hints.
 func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (AddResult, error) {
+	if len(opts.Supersedes) > 0 {
+		rec.Supersedes = append(cloneStrings(rec.Supersedes), opts.Supersedes...)
+	}
 	normRec, dirName, dirPath, err := s.validateAndNormalizeRecord(rec)
 	if err != nil {
 		return AddResult{}, err
@@ -261,11 +306,21 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 			normRec.CreatedAt = now
 		}
 		normRec.UpdatedAt = now
+		if normRec.ValidFrom == "" {
+			if strings.TrimSpace(existing.ValidFrom) != "" {
+				normRec.ValidFrom = existing.ValidFrom
+			} else {
+				normRec.ValidFrom = normRec.CreatedAt
+			}
+		}
 		if normRec.Project == "" {
 			normRec.Project = existing.Project
 		}
 		if len(normRec.Links) == 0 && len(existing.Links) > 0 {
 			normRec.Links = cloneStrings(existing.Links)
+		}
+		if len(normRec.Supersedes) == 0 && len(existing.Supersedes) > 0 {
+			normRec.Supersedes = cloneStrings(existing.Supersedes)
 		}
 		normRec.Hits = maxInt(normRec.Hits, existing.Hits)
 		normRec.HelpfulCount = maxInt(normRec.HelpfulCount, existing.HelpfulCount)
@@ -280,7 +335,60 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 		}
 		normRec.CreatedAt = now
 		normRec.UpdatedAt = now
+		if normRec.ValidFrom == "" {
+			normRec.ValidFrom = normRec.CreatedAt
+		}
 		records = append(records, normRec)
+		matchIdx = len(records) - 1
+	}
+
+	// Atomically mark superseded targets in same domain (and collect cross-domain targets).
+	newRef := normRec.Domain + "/" + normRec.ID
+	var crossDomainTargets []struct {
+		domain string
+		id     string
+	}
+	if len(normRec.Supersedes) > 0 {
+		for _, rawTarget := range normRec.Supersedes {
+			tDom, tID := splitRecordRef(rawTarget, normRec.Domain)
+			if tID == "" {
+				continue
+			}
+			if strings.EqualFold(tDom, normRec.Domain) {
+				if tID == normRec.ID {
+					continue
+				}
+				for i := range records {
+					if records[i].ID == tID {
+						records[i].Status = statusSuperseded
+						records[i].ValidTo = now
+						records[i].SupersededBy = newRef
+						records[i].UpdatedAt = now
+					}
+				}
+			} else {
+				crossDomainTargets = append(crossDomainTargets, struct {
+					domain string
+					id     string
+				}{domain: tDom, id: tID})
+			}
+		}
+	}
+
+	// AutoLink attaches up to 3 related active "domain/id" refs (0.35 <= sim < 0.85).
+	if opts.AutoLink {
+		autoLinks, err := s.findAutoLinksLocked(dirName, normRec.ID, normRec.Cue, normRec.Links)
+		if err != nil {
+			return AddResult{}, err
+		}
+		if len(autoLinks) > 0 {
+			combined := normalizeLinks(append(append([]string{}, normRec.Links...), autoLinks...))
+			if len(combined) > maxLinksCount {
+				combined = combined[:maxLinksCount]
+			}
+			normRec.Links = combined
+			records[matchIdx].Links = cloneStrings(combined)
+		}
 	}
 
 	sortRecordsByUpdatedDesc(records)
@@ -289,6 +397,50 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 		return AddResult{}, err
 	}
 	s.setCachedDomain(dirName, records, recPath)
+
+	// Persist cross-domain supersede mutations under the same file lock.
+	if len(crossDomainTargets) > 0 {
+		byDir := make(map[string][]string)
+		dirPaths := make(map[string]string)
+		for _, tgt := range crossDomainTargets {
+			tdName, tdPath, rErr := s.resolveDomainDir(tgt.domain)
+			if rErr != nil {
+				continue
+			}
+			byDir[tdName] = append(byDir[tdName], tgt.id)
+			dirPaths[tdName] = tdPath
+		}
+		for tdName, ids := range byDir {
+			tdPath := dirPaths[tdName]
+			tRecPath := filepath.Join(tdPath, recordsFileName)
+			tRecs, tSnap, lErr := readRecordsFileWithStat(tRecPath)
+			if lErr != nil {
+				return AddResult{}, lErr
+			}
+			changed := false
+			for i := range tRecs {
+				if slices.Contains(ids, tRecs[i].ID) {
+					tRecs[i].Status = statusSuperseded
+					tRecs[i].ValidTo = now
+					tRecs[i].SupersededBy = newRef
+					tRecs[i].UpdatedAt = now
+					changed = true
+				}
+			}
+			if changed {
+				sortRecordsByUpdatedDesc(tRecs)
+				displayDom := tRecs[0].Domain
+				if strings.TrimSpace(displayDom) == "" {
+					displayDom = tdName
+				}
+				if err := s.writeDomainFiles(tdName, tdPath, displayDom, tRecs, &tSnap); err != nil {
+					return AddResult{}, err
+				}
+				s.setCachedDomain(tdName, tRecs, tRecPath)
+			}
+		}
+	}
+
 	if err := s.rebuildIndexLocked(); err != nil {
 		return AddResult{}, err
 	}
@@ -298,11 +450,12 @@ func (s *Store) AddWithOptions(rec ExperienceRecord, opts AddRecordOptions) (Add
 		Upserted: upserted,
 	}
 	if !opts.SkipSimilarCheck {
-		hints, err := s.findSimilarHintsLocked(dirName, normRec.ID, normRec.Cue, defaultSimilarThreshold, defaultSimilarLimit)
+		hints, conflicts, err := s.findSimilarAndConflictsLocked(dirName, normRec, defaultSimilarThreshold, defaultSimilarLimit)
 		if err != nil {
 			return AddResult{}, err
 		}
 		res.Similar = hints
+		res.Conflicts = conflicts
 	}
 	return res, nil
 }
@@ -318,7 +471,8 @@ func (s *Store) Search(query, domain string, limit int) ([]SearchResult, error) 
 }
 
 // SearchWithOptions searches records applying optional domain, project, tag,
-// and minimum confidence filters using hybrid BM25F + trigram RRF + ACT-R.
+// minimum confidence, bi-temporal status/as_of, causal spreading activation,
+// optional dense vector RRF fusion, and strict output budget packing.
 func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -338,12 +492,26 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 		}
 		minConfRank = confidenceRank(normConf)
 	}
+	var asOfTime time.Time
+	hasAsOf := strings.TrimSpace(opts.AsOf) != ""
+	if hasAsOf {
+		parsed, err := parseTimestamp(strings.TrimSpace(opts.AsOf))
+		if err != nil {
+			return nil, fmt.Errorf("invalid as_of timestamp %q: must be RFC3339", opts.AsOf)
+		}
+		asOfTime = parsed
+	}
 	filterTag := strings.ToLower(strings.TrimSpace(opts.Tag))
 	filterProject := strings.TrimSpace(opts.Project)
+	budgetChars := opts.BudgetChars
+	if budgetChars <= 0 && opts.MaxTokens > 0 {
+		budgetChars = opts.MaxTokens * 4
+	}
 
 	trimmedDomain := strings.TrimSpace(opts.Domain)
 	var targetDirName string
 	var entries []*cachedDomain
+	var idx *corpusIndex
 
 	if trimmedDomain != "" {
 		dirName, dirPath, err := s.resolveDomainDir(trimmedDomain)
@@ -359,71 +527,65 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 			return []SearchResult{}, nil
 		}
 		entries = []*cachedDomain{entry}
+		idx = buildSingleDomainIndex(entry)
 	} else {
 		var err error
-		entries, err = s.readAllDomainEntriesCachedLocked()
+		entries, idx, err = s.readAllDomainEntriesAndIndexLocked()
 		if err != nil {
 			return nil, err
 		}
-		if len(entries) == 0 {
+		if len(entries) == 0 || idx == nil || len(idx.docs) == 0 {
 			return []SearchResult{}, nil
 		}
 	}
 
-	hasFilter := filterTag != "" || filterProject != "" || minConfRank > 0
-	var filtered []*indexedRecord
-	if hasFilter {
-		total := 0
-		for _, e := range entries {
-			total += len(e.docs)
+	allowed := func(_ int, d *indexedRecord) bool {
+		if minConfRank > 0 && d.confRank < minConfRank {
+			return false
 		}
-		filtered = make([]*indexedRecord, 0, total)
-		for _, e := range entries {
-			for i := range e.docs {
-				d := &e.docs[i]
-				if minConfRank > 0 && d.confRank < minConfRank {
-					continue
-				}
-				if filterProject != "" && !strings.EqualFold(d.projectTrim, filterProject) {
-					continue
-				}
-				if filterTag != "" && !d.hasTagLower(filterTag) {
-					continue
-				}
-				filtered = append(filtered, d)
-			}
+		if filterProject != "" && !strings.EqualFold(d.projectTrim, filterProject) {
+			return false
 		}
-		if len(filtered) == 0 {
-			return []SearchResult{}, nil
+		if filterTag != "" && !d.hasTagLower(filterTag) {
+			return false
 		}
+		if hasAsOf {
+			return d.visibleAsOf(asOfTime)
+		}
+		if opts.IncludeSuperseded {
+			return !d.isArchived
+		}
+		return d.isActive
 	}
+	statusFiltered := hasAsOf || (!opts.IncludeSuperseded && !idx.allActive) || (opts.IncludeSuperseded && !idx.noArchived)
+	hasFilter := filterTag != "" || filterProject != "" || minConfRank > 0 || statusFiltered
 
 	qTrim := strings.TrimSpace(opts.Query)
 	if qTrim == "" {
+		var docs []*indexedRecord
 		if !hasFilter && len(entries) == 1 {
-			docs := entries[0].docs
-			outN := minInt(limit, len(docs))
+			rawDocs := entries[0].docs
+			outN := minInt(limit, len(rawDocs))
 			results := make([]SearchResult, outN)
 			for i := 0; i < outN; i++ {
 				results[i] = SearchResult{
-					Record: cloneRecord(docs[i].rec),
+					Record: cloneRecord(rawDocs[i].rec),
 					Score:  1.0,
 				}
 			}
+			if budgetChars > 0 {
+				results = packResultsToBudget(results, budgetChars, opts.Compact)
+			}
 			return results, nil
 		}
-		docs := filtered
-		if !hasFilter {
-			total := 0
-			for _, e := range entries {
-				total += len(e.docs)
+		docs = make([]*indexedRecord, 0, len(idx.docs))
+		for i, d := range idx.docs {
+			if !hasFilter || allowed(i, d) {
+				docs = append(docs, d)
 			}
-			docs = make([]*indexedRecord, 0, total)
-			for _, e := range entries {
-				for i := range e.docs {
-					docs = append(docs, &e.docs[i])
-				}
-			}
+		}
+		if len(docs) == 0 {
+			return []SearchResult{}, nil
 		}
 		slices.SortStableFunc(docs, func(a, b *indexedRecord) int {
 			if c := compareIndexedTimestampsDesc(a, b); c != 0 {
@@ -439,10 +601,17 @@ func (s *Store) SearchWithOptions(opts SearchOptions) ([]SearchResult, error) {
 				Score:  1.0,
 			}
 		}
+		if budgetChars > 0 {
+			results = packResultsToBudget(results, budgetChars, opts.Compact)
+		}
 		return results, nil
 	}
 
-	return rankIndexedHybrid(entries, filtered, hasFilter, qTrim, targetDirName, limit, opts.IncludeScoreDetails), nil
+	results := rankCorpusHybrid(s.Root, idx, allowed, hasFilter, opts.IncludeSuperseded && !hasAsOf, opts.SpreadHops, qTrim, targetDirName, limit, opts.IncludeScoreDetails)
+	if budgetChars > 0 {
+		results = packResultsToBudget(results, budgetChars, opts.Compact)
+	}
+	return results, nil
 }
 
 // Get retrieves a single record by id within domain (or across all domains
@@ -1213,6 +1382,41 @@ func (s *Store) validateAndNormalizeRecord(rec ExperienceRecord) (ExperienceReco
 	}
 	rec.Confidence = conf
 
+	status, err := normalizeStatus(rec.Status)
+	if err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+	rec.Status = status
+	rec.ValidFrom = strings.TrimSpace(rec.ValidFrom)
+	if rec.ValidFrom != "" {
+		if _, err := parseTimestamp(rec.ValidFrom); err != nil {
+			return ExperienceRecord{}, "", "", fmt.Errorf("invalid valid_from timestamp %q: must be RFC3339", rec.ValidFrom)
+		}
+	}
+	rec.ValidTo = strings.TrimSpace(rec.ValidTo)
+	if rec.ValidTo != "" {
+		if _, err := parseTimestamp(rec.ValidTo); err != nil {
+			return ExperienceRecord{}, "", "", fmt.Errorf("invalid valid_to timestamp %q: must be RFC3339", rec.ValidTo)
+		}
+	}
+	rec.SupersededBy = strings.TrimSpace(rec.SupersededBy)
+	if err := rejectSecrets("superseded_by", rec.SupersededBy); err != nil {
+		return ExperienceRecord{}, "", "", err
+	}
+
+	rec.Supersedes = normalizeLinks(rec.Supersedes)
+	if len(rec.Supersedes) > maxLinksCount {
+		return ExperienceRecord{}, "", "", fmt.Errorf("supersedes exceeds maximum count of %d items", maxLinksCount)
+	}
+	for _, sup := range rec.Supersedes {
+		if utf8.RuneCountInString(sup) > maxLinkRunes {
+			return ExperienceRecord{}, "", "", fmt.Errorf("supersedes entry exceeds maximum length of %d characters", maxLinkRunes)
+		}
+		if err := rejectSecrets("supersedes", sup); err != nil {
+			return ExperienceRecord{}, "", "", err
+		}
+	}
+
 	rec.Tags = normalizeTags(rec.Tags)
 	if len(rec.Tags) > maxTagsCount {
 		return ExperienceRecord{}, "", "", fmt.Errorf("tags exceeds maximum count of %d items", maxTagsCount)
@@ -1299,51 +1503,200 @@ func mergeRecord(dst, src ExperienceRecord, toDomain string) ExperienceRecord {
 		links = links[:maxLinksCount]
 	}
 	merged.Links = links
+	sups := normalizeLinks(append(append([]string{}, merged.Supersedes...), src.Supersedes...))
+	if len(sups) > maxLinksCount {
+		sups = sups[:maxLinksCount]
+	}
+	merged.Supersedes = sups
+	if merged.ValidFrom == "" || (src.ValidFrom != "" && compareTimestampsDesc(src.ValidFrom, merged.ValidFrom) > 0) {
+		merged.ValidFrom = src.ValidFrom
+	}
 	return merged
 }
 
-func (s *Store) findSimilarHintsLocked(excludeDir, excludeID, cue string, threshold float64, limit int) ([]SimilarHint, error) {
+func (s *Store) findAutoLinksLocked(selfDir, selfID, cue string, existingLinks []string) ([]string, error) {
 	qSet := tokenSet(tokenizeCodeAware(cue))
 	if len(qSet) == 0 {
 		return nil, nil
 	}
-	buckets, err := s.readAllDomainRecordsCachedLocked()
+	existing := make(map[string]struct{}, len(existingLinks))
+	for _, l := range existingLinks {
+		existing[strings.ToLower(strings.TrimSpace(l))] = struct{}{}
+	}
+	entries, err := s.readAllDomainEntriesCachedLocked()
 	if err != nil {
 		return nil, err
 	}
-	hints := make([]SimilarHint, 0)
-	for _, b := range buckets {
-		for _, cand := range b.records {
-			if b.dirName == excludeDir && cand.ID == excludeID {
+	type linkCand struct {
+		ref string
+		sim float64
+	}
+	var cands []linkCand
+	for _, e := range entries {
+		for i := range e.docs {
+			d := &e.docs[i]
+			if !d.isActive {
 				continue
 			}
-			sim := jaccardSimilarity(qSet, tokenSet(tokenizeCodeAware(cand.Cue)))
+			if e.dirName == selfDir && d.rec.ID == selfID {
+				continue
+			}
+			ref := d.rec.Domain + "/" + d.rec.ID
+			if _, ok := existing[strings.ToLower(ref)]; ok {
+				continue
+			}
+			sim := jaccardSimilarity(qSet, tokenSet(tokenizeCodeAware(d.rec.Cue)))
+			if sim >= autoLinkMinSim && sim < autoLinkMaxSim {
+				cands = append(cands, linkCand{ref: ref, sim: sim})
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].sim != cands[j].sim {
+			return cands[i].sim > cands[j].sim
+		}
+		return cands[i].ref < cands[j].ref
+	})
+	if len(cands) > autoLinkMaxCount {
+		cands = cands[:autoLinkMaxCount]
+	}
+	out := make([]string, len(cands))
+	for i, c := range cands {
+		out[i] = c.ref
+	}
+	return out, nil
+}
+
+func (s *Store) findSimilarAndConflictsLocked(excludeDir string, rec ExperienceRecord, threshold float64, limit int) ([]SimilarHint, []ConflictHint, error) {
+	qSet := tokenSet(tokenizeCodeAware(rec.Cue))
+	if len(qSet) == 0 {
+		return nil, nil, nil
+	}
+	recBody := foldDiacritics(rec.Cue + " " + rec.Lesson)
+	entries, err := s.readAllDomainEntriesCachedLocked()
+	if err != nil {
+		return nil, nil, err
+	}
+	var hints []SimilarHint
+	var conflicts []ConflictHint
+	for _, e := range entries {
+		for i := range e.docs {
+			d := &e.docs[i]
+			if e.dirName == excludeDir && d.rec.ID == rec.ID {
+				continue
+			}
+			sim := jaccardSimilarity(qSet, tokenSet(tokenizeCodeAware(d.rec.Cue)))
 			if sim >= threshold {
 				hints = append(hints, SimilarHint{
-					ID:         cand.ID,
-					Domain:     cand.Domain,
-					Cue:        cand.Cue,
+					ID:         d.rec.ID,
+					Domain:     d.rec.Domain,
+					Cue:        d.rec.Cue,
 					Similarity: roundScore(sim),
 				})
 			}
+			if d.isActive && sim >= conflictCueMinSim {
+				candBody := d.cueF + " " + d.lessonF
+				if reason := detectOpposingDirective(recBody, candBody); reason != "" {
+					conflicts = append(conflicts, ConflictHint{
+						ID:         d.rec.ID,
+						Domain:     d.rec.Domain,
+						Cue:        d.rec.Cue,
+						Reason:     reason,
+						Similarity: roundScore(sim),
+					})
+				}
+			}
 		}
 	}
-	if len(hints) == 0 {
-		return nil, nil
-	}
-	sort.SliceStable(hints, func(i, j int) bool {
-		if hints[i].Similarity != hints[j].Similarity {
-			return hints[i].Similarity > hints[j].Similarity
+	if len(hints) > 0 {
+		sort.SliceStable(hints, func(i, j int) bool {
+			if hints[i].Similarity != hints[j].Similarity {
+				return hints[i].Similarity > hints[j].Similarity
+			}
+			if hints[i].Domain != hints[j].Domain {
+				return hints[i].Domain < hints[j].Domain
+			}
+			return hints[i].ID < hints[j].ID
+		})
+		if len(hints) > limit {
+			hints = hints[:limit]
 		}
-		if hints[i].Domain != hints[j].Domain {
-			return hints[i].Domain < hints[j].Domain
-		}
-		return hints[i].ID < hints[j].ID
-	})
-	if len(hints) > limit {
-		hints = hints[:limit]
 	}
-	return hints, nil
+	if len(conflicts) > 0 {
+		sort.SliceStable(conflicts, func(i, j int) bool {
+			if conflicts[i].Similarity != conflicts[j].Similarity {
+				return conflicts[i].Similarity > conflicts[j].Similarity
+			}
+			if conflicts[i].Domain != conflicts[j].Domain {
+				return conflicts[i].Domain < conflicts[j].Domain
+			}
+			return conflicts[i].ID < conflicts[j].ID
+		})
+		if len(conflicts) > limit {
+			conflicts = conflicts[:limit]
+		}
+	}
+	return hints, conflicts, nil
+}
+
+func detectOpposingDirective(aFolded, bFolded string) string {
+	type dirPair struct {
+		pos   []string
+		neg   []string
+		label string
+	}
+	pairs := []dirPair{
+		{pos: []string{"always"}, neg: []string{"never"}, label: "opposing directive: always vs never"},
+		{pos: []string{"use"}, neg: []string{"avoid", "do not", "dont"}, label: "opposing directive: use vs avoid/do not"},
+		{pos: []string{"enable"}, neg: []string{"disable"}, label: "opposing directive: enable vs disable"},
+		{pos: []string{"sync", "synchronous"}, neg: []string{"async", "asynchronous"}, label: "opposing directive: sync vs async"},
+	}
+	hasAny := func(text string, terms []string) bool {
+		for _, term := range terms {
+			if containsMatch(text, term) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range pairs {
+		if (hasAny(aFolded, p.pos) && hasAny(bFolded, p.neg)) ||
+			(hasAny(aFolded, p.neg) && hasAny(bFolded, p.pos)) {
+			return p.label
+		}
+	}
+	return ""
+}
+
+func splitRecordRef(rawRef, defaultDomain string) (string, string) {
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" {
+		return "", ""
+	}
+	if dom, id, ok := strings.Cut(ref, "/"); ok {
+		return strings.TrimSpace(dom), strings.TrimSpace(id)
+	}
+	return strings.TrimSpace(defaultDomain), ref
+}
+
+func normalizeStatus(raw string) (string, error) {
+	st := strings.ToLower(strings.TrimSpace(raw))
+	switch st {
+	case "", statusActive:
+		return st, nil
+	case statusSuperseded, statusArchived:
+		return st, nil
+	default:
+		return "", fmt.Errorf("invalid status %q: must be active, superseded, or archived", raw)
+	}
+}
+
+func isRecordActive(rec ExperienceRecord) bool {
+	st := strings.ToLower(strings.TrimSpace(rec.Status))
+	return st == "" || st == statusActive
 }
 
 func (s *Store) removeDomainFiles(dirName, dirPath string) error {
@@ -1708,6 +2061,25 @@ func renderExperienceMD(domain string, records []ExperienceRecord) string {
 		b.WriteString("\n\n")
 		b.WriteString(fmt.Sprintf("- **id**: `%s`\n", rec.ID))
 		b.WriteString(fmt.Sprintf("- **confidence**: %s\n", rec.Confidence))
+		if st := singleLine(rec.Status); st != "" && st != statusActive {
+			b.WriteString(fmt.Sprintf("- **status**: %s\n", st))
+		}
+		if vf := singleLine(rec.ValidFrom); vf != "" {
+			b.WriteString(fmt.Sprintf("- **valid_from**: %s\n", vf))
+		}
+		if vt := singleLine(rec.ValidTo); vt != "" {
+			b.WriteString(fmt.Sprintf("- **valid_to**: %s\n", vt))
+		}
+		if sb := singleLine(rec.SupersededBy); sb != "" {
+			b.WriteString(fmt.Sprintf("- **superseded_by**: %s\n", sb))
+		}
+		if len(rec.Supersedes) > 0 {
+			safeSup := make([]string, len(rec.Supersedes))
+			for i, sp := range rec.Supersedes {
+				safeSup[i] = singleLine(sp)
+			}
+			b.WriteString(fmt.Sprintf("- **supersedes**: %s\n", strings.Join(safeSup, ", ")))
+		}
 		b.WriteString(fmt.Sprintf("- **updated_at**: %s\n", rec.UpdatedAt))
 		if rec.Project != "" {
 			b.WriteString(fmt.Sprintf("- **project**: %s\n", singleLine(rec.Project)))
@@ -1812,6 +2184,9 @@ func renderIndexMD(buckets []domainBucket) string {
 }
 
 func isCJKRune(r rune) bool {
+	if r < 0x1100 {
+		return false
+	}
 	return unicode.Is(unicode.Han, r) ||
 		unicode.Is(unicode.Hiragana, r) ||
 		unicode.Is(unicode.Katakana, r) ||
@@ -1819,15 +2194,23 @@ func isCJKRune(r rune) bool {
 }
 
 func hasCJKRune(s string) bool {
-	for _, r := range s {
-		if isCJKRune(r) {
-			return true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			for _, r := range s[i:] {
+				if isCJKRune(r) {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	return false
 }
 
 func isWordChar(r rune) bool {
+	if r < utf8.RuneSelf {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+	}
 	if isCJKRune(r) {
 		return false
 	}

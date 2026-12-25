@@ -18,6 +18,7 @@ package plugin
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,9 +59,8 @@ var (
 )
 
 const (
-	maxStderrBytes   = 8 * 1024
-	maxPendingRPC    = 256
-	startErrCooldown = 5 * time.Second
+	maxStderrBytes = 8 * 1024
+	maxPendingRPC  = 256
 )
 
 var (
@@ -264,11 +264,19 @@ type loaded struct {
 	external bool
 	env      map[string]string
 
-	startMu    sync.Mutex
-	client     *MCPClient // non-nil once an external MCP plugin has started
-	closed     bool
-	startErr   error
-	startErrAt time.Time
+	startMu      sync.Mutex
+	client       *MCPClient // non-nil once an external MCP plugin has started
+	closed       bool
+	startErr     error
+	startErrAt   time.Time
+	backoffUntil time.Time
+	failCount    int
+	restarts     int
+
+	toolsMu       sync.Mutex
+	cachedTools   []map[string]any
+	toolsCachedAt time.Time
+	toolsGen      uint64
 }
 
 func (l *loaded) ensureStarted() (*MCPClient, error) {
@@ -277,29 +285,42 @@ func (l *loaded) ensureStarted() (*MCPClient, error) {
 	if l.closed {
 		return nil, fmt.Errorf("plugin %q is closed", l.manifest.Name)
 	}
+	var deadClient *MCPClient
 	if l.client != nil {
-		return l.client, nil
+		if l.client.Alive() {
+			return l.client, nil
+		}
+		deadClient = l.client
+		l.client = nil
+		l.invalidateToolsCache()
+		l.restarts++
 	}
-	if l.startErr != nil && time.Since(l.startErrAt) < startErrCooldown {
+	if l.startErr != nil && time.Now().Before(l.backoffUntil) {
+		if deadClient != nil {
+			_ = deadClient.Close()
+		}
 		return nil, l.startErr
+	}
+	if deadClient != nil {
+		_ = deadClient.Close()
 	}
 	if l.manifest.Entry == "" {
 		return nil, errors.New("external plugin needs an entry command")
 	}
 	entry, err := resolveEntry(l.manifest)
 	if err != nil {
-		l.startErr = err
-		l.startErrAt = time.Now()
+		l.recordStartFailure(err)
 		return nil, err
 	}
-	client, err := startMCPClientWithOptions(entry, l.manifest.Args, l.manifest.Dir, l.manifest.Config, l.env)
+	client, err := startMCPClientWithOptions(entry, l.manifest.Args, l.manifest.Dir, l.manifest.Config, l.env, l.invalidateToolsCache)
 	if err != nil {
-		l.startErr = err
-		l.startErrAt = time.Now()
+		l.recordStartFailure(err)
 		return nil, err
 	}
+	l.failCount = 0
 	l.startErr = nil
 	l.startErrAt = time.Time{}
+	l.backoffUntil = time.Time{}
 	l.client = client
 	return client, nil
 }
@@ -483,7 +504,7 @@ func (r *Registry) loadExternalWithEnv(m Manifest, env map[string]string) error 
 	r.order = append(r.order, m.Name)
 	r.mu.Unlock()
 
-	client, err := entry.ensureStarted()
+	_, err := entry.ensureStarted()
 	if err != nil {
 		r.mu.Lock()
 		delete(r.plugins, m.Name)
@@ -491,7 +512,7 @@ func (r *Registry) loadExternalWithEnv(m Manifest, env map[string]string) error 
 		r.mu.Unlock()
 		return err
 	}
-	r.subscribeExternalHooks(m.Name, m.Hooks, entry, client)
+	r.subscribeExternalHooks(m.Name, m.Hooks, entry)
 	return nil
 }
 
@@ -512,21 +533,17 @@ func (r *Registry) registerExternalLazy(m Manifest, env map[string]string) error
 	r.order = append(r.order, m.Name)
 	r.mu.Unlock()
 
-	r.subscribeExternalHooks(m.Name, m.Hooks, entry, nil)
+	r.subscribeExternalHooks(m.Name, m.Hooks, entry)
 	return nil
 }
 
-func (r *Registry) subscribeExternalHooks(name string, hooks []string, entry *loaded, started *MCPClient) {
+func (r *Registry) subscribeExternalHooks(name string, hooks []string, entry *loaded) {
 	for _, ev := range hooks {
 		ev := ev
 		r.bus.On(ev, name, func(payload map[string]any) error {
-			client := started
-			if client == nil {
-				var err error
-				client, err = entry.ensureStarted()
-				if err != nil {
-					return err
-				}
+			client, err := entry.ensureStarted()
+			if err != nil {
+				return err
 			}
 			return client.Notify("harness2/hook", map[string]any{"event": ev, "payload": payload})
 		})
@@ -591,24 +608,13 @@ func (r *Registry) Get(name string) (Manifest, bool) {
 // CallTool invokes a tool on an external plugin (an MCP server), lazily
 // starting it if registered via LoadProfileLazy.
 func (r *Registry) CallTool(name, tool string, args map[string]any) (string, error) {
-	r.mu.RLock()
-	l, ok := r.plugins[name]
-	r.mu.RUnlock()
-	if !ok {
-		return "", fmt.Errorf("no plugin %q", name)
-	}
-	if !l.external {
-		return "", fmt.Errorf("plugin %q is builtin; it has no MCP tools", name)
-	}
-	client, err := l.ensureStarted()
-	if err != nil {
-		return "", err
-	}
-	return client.CallTool(tool, args)
+	return r.CallToolWithTimeout(context.Background(), name, tool, args, MCPRequestTimeout)
 }
 
 // Tools lists the tools an external plugin exposes, lazily starting it if
-// registered via LoadProfileLazy.
+// registered via LoadProfileLazy. Results are cached for ToolsCacheTTL and
+// deep-cloned on return; if the child died mid-request, Tools restarts it once
+// and retries (tools/list is idempotent).
 func (r *Registry) Tools(name string) ([]map[string]any, error) {
 	r.mu.RLock()
 	l, ok := r.plugins[name]
@@ -619,11 +625,30 @@ func (r *Registry) Tools(name string) ([]map[string]any, error) {
 	if !l.external {
 		return nil, nil
 	}
+	if cached, hit := l.getCachedTools(); hit {
+		return cached, nil
+	}
 	client, err := l.ensureStarted()
 	if err != nil {
 		return nil, err
 	}
-	return client.ListTools()
+	gen := l.toolsGeneration()
+	tools, err := client.ListToolsWithTimeout(context.Background(), MCPRequestTimeout)
+	if err != nil && !client.Alive() {
+		if l.clearDeadClient(client) {
+			client, err = l.ensureStarted()
+			if err != nil {
+				return nil, err
+			}
+			gen = l.toolsGeneration()
+			tools, err = client.ListToolsWithTimeout(context.Background(), MCPRequestTimeout)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.setCachedToolsIfGen(tools, gen)
+	return deepCloneToolList(tools), nil
 }
 
 // Close disposes every plugin and stops external clients in reverse (LIFO)
@@ -649,6 +674,7 @@ func (r *Registry) Close() error {
 			l.closed = true
 			client := l.client
 			l.client = nil
+			l.invalidateToolsCache()
 			l.startMu.Unlock()
 			if client != nil {
 				if err := client.Close(); err != nil {
@@ -823,6 +849,7 @@ func (r *Registry) ReloadProfile(p Profile) (ReloadResult, error) {
 		item.loaded.closed = true
 		client := item.loaded.client
 		item.loaded.client = nil
+		item.loaded.invalidateToolsCache()
 		item.loaded.startMu.Unlock()
 		if client != nil {
 			if err := client.Close(); err != nil {
@@ -951,10 +978,11 @@ type MCPClient struct {
 	stdin   *bufio.Writer
 	closed  atomic.Bool
 
-	mu        sync.Mutex
-	nextID    int
-	pending   map[string]chan rpcResponse
-	readerErr error
+	mu             sync.Mutex
+	nextID         int
+	pending        map[string]chan rpcResponse
+	readerErr      error
+	onToolsChanged func()
 
 	readerDone chan struct{}
 	closeOnce  sync.Once
@@ -1036,10 +1064,10 @@ func buildPluginEnv(cfg map[string]any, extraEnv map[string]string) []string {
 
 // StartMCPClient starts an external plugin process and initializes the session.
 func StartMCPClient(entry string, args []string, config map[string]any) (*MCPClient, error) {
-	return startMCPClientWithOptions(entry, args, "", config, nil)
+	return startMCPClientWithOptions(entry, args, "", config, nil, nil)
 }
 
-func startMCPClientWithOptions(entry string, args []string, dir string, cfg map[string]any, extraEnv map[string]string) (*MCPClient, error) {
+func startMCPClientWithOptions(entry string, args []string, dir string, cfg map[string]any, extraEnv map[string]string, onToolsChanged func()) (*MCPClient, error) {
 	cmd := exec.Command(entry, args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -1064,12 +1092,13 @@ func startMCPClientWithOptions(entry string, args []string, dir string, cfg map[
 		return nil, err
 	}
 	c := &MCPClient{
-		cmd:        cmd,
-		stdinPipe:  stdin,
-		stdin:      bufio.NewWriter(stdin),
-		stderr:     stderr,
-		pending:    map[string]chan rpcResponse{},
-		readerDone: make(chan struct{}),
+		cmd:            cmd,
+		stdinPipe:      stdin,
+		stdin:          bufio.NewWriter(stdin),
+		stderr:         stderr,
+		pending:        map[string]chan rpcResponse{},
+		onToolsChanged: onToolsChanged,
+		readerDone:     make(chan struct{}),
 	}
 	go c.readLoop(stdout)
 
@@ -1098,6 +1127,16 @@ func (c *MCPClient) attachStderr(err error) error {
 }
 
 func (c *MCPClient) writeJSON(msg any, timeout time.Duration) error {
+	return c.writeJSONCtx(context.Background(), msg, timeout)
+}
+
+func (c *MCPClient) writeJSONCtx(ctx context.Context, msg any, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.closed.Load() {
 		return errors.New("plugin client is closed")
 	}
@@ -1131,6 +1170,8 @@ func (c *MCPClient) writeJSON(msg any, timeout time.Duration) error {
 	select {
 	case err := <-done:
 		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-timer.C:
 		c.closed.Store(true)
 		if c.stdinPipe != nil {
@@ -1206,6 +1247,14 @@ func (c *MCPClient) readLoop(stdout io.ReadCloser) {
 			continue
 		}
 		if idStr == "" || idStr == "null" {
+			if resp.Method == "notifications/tools/list_changed" {
+				c.mu.Lock()
+				cb := c.onToolsChanged
+				c.mu.Unlock()
+				if cb != nil {
+					cb()
+				}
+			}
 			continue
 		}
 		c.mu.Lock()
@@ -1247,10 +1296,23 @@ func (c *MCPClient) readLoop(stdout io.ReadCloser) {
 }
 
 func (c *MCPClient) requestRaw(method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	return c.requestRawCtx(context.Background(), method, params, timeout)
+}
+
+func (c *MCPClient) requestRawCtx(ctx context.Context, method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if timeout <= 0 {
 		timeout = MCPRequestTimeout
 	}
 	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
 	c.mu.Lock()
 	if c.readerErr != nil {
 		err := c.readerErr
@@ -1268,6 +1330,12 @@ func (c *MCPClient) requestRaw(method string, params any, timeout time.Duration)
 	c.pending[idKey] = ch
 	c.mu.Unlock()
 
+	removePending := func() {
+		c.mu.Lock()
+		delete(c.pending, idKey)
+		c.mu.Unlock()
+	}
+
 	msg := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
 	if params != nil {
 		msg["params"] = params
@@ -1276,10 +1344,8 @@ func (c *MCPClient) requestRaw(method string, params any, timeout time.Duration)
 	if writeTimeout <= 0 {
 		writeTimeout = time.Millisecond
 	}
-	if err := c.writeJSON(msg, writeTimeout); err != nil {
-		c.mu.Lock()
-		delete(c.pending, idKey)
-		c.mu.Unlock()
+	if err := c.writeJSONCtx(ctx, msg, writeTimeout); err != nil {
+		removePending()
 		return nil, c.attachStderr(err)
 	}
 
@@ -1289,9 +1355,10 @@ func (c *MCPClient) requestRaw(method string, params any, timeout time.Duration)
 		case resp := <-ch:
 			return resp.result, resp.err
 		default:
-			c.mu.Lock()
-			delete(c.pending, idKey)
-			c.mu.Unlock()
+			removePending()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, c.attachStderr(fmt.Errorf("MCP request %q timed out after %s", method, timeout))
 		}
 	}
@@ -1300,16 +1367,24 @@ func (c *MCPClient) requestRaw(method string, params any, timeout time.Duration)
 	select {
 	case resp := <-ch:
 		return resp.result, resp.err
+	case <-ctx.Done():
+		removePending()
+		return nil, ctx.Err()
 	case <-timer.C:
-		c.mu.Lock()
-		delete(c.pending, idKey)
-		c.mu.Unlock()
+		removePending()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, c.attachStderr(fmt.Errorf("MCP request %q timed out after %s", method, timeout))
 	}
 }
 
 func (c *MCPClient) requestObject(method string, params any, timeout time.Duration) (map[string]any, error) {
-	raw, err := c.requestRaw(method, params, timeout)
+	return c.requestObjectCtx(context.Background(), method, params, timeout)
+}
+
+func (c *MCPClient) requestObjectCtx(ctx context.Context, method string, params any, timeout time.Duration) (map[string]any, error) {
+	raw, err := c.requestRawCtx(ctx, method, params, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1338,40 +1413,12 @@ func (c *MCPClient) Notify(method string, params any) error {
 
 // ListTools asks the plugin for its tool list.
 func (c *MCPClient) ListTools() ([]map[string]any, error) {
-	res, err := c.requestObject("tools/list", map[string]any{}, MCPRequestTimeout)
-	if err != nil {
-		return nil, err
-	}
-	raw, _ := res["tools"].([]any)
-	out := make([]map[string]any, 0, len(raw))
-	for _, t := range raw {
-		if m, ok := t.(map[string]any); ok {
-			out = append(out, m)
-		}
-	}
-	return out, nil
+	return c.ListToolsWithTimeout(context.Background(), MCPRequestTimeout)
 }
 
 // CallTool invokes one tool on the plugin.
 func (c *MCPClient) CallTool(tool string, args map[string]any) (string, error) {
-	res, err := c.requestObject("tools/call", map[string]any{"name": tool, "arguments": args}, MCPRequestTimeout)
-	if err != nil {
-		return "", err
-	}
-	content, _ := res["content"].([]any)
-	var parts []string
-	for _, item := range content {
-		if m, ok := item.(map[string]any); ok {
-			if text, ok := m["text"].(string); ok {
-				parts = append(parts, text)
-			}
-		}
-	}
-	text := strings.Join(parts, "\n")
-	if isErr, _ := res["isError"].(bool); isErr {
-		return "", fmt.Errorf("tool %s failed: %s", tool, text)
-	}
-	return text, nil
+	return c.CallToolWithTimeout(context.Background(), tool, args, MCPRequestTimeout)
 }
 
 // Close stops the plugin process tree, waits for the reader goroutine to exit,

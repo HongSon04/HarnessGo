@@ -179,10 +179,30 @@ func verifyDiskSnapshot(path string, snap diskSnapshot) error {
 	return nil
 }
 
+// SetCacheTTL configures an optional freshness TTL during which cached corpus
+// snapshots may be reused without statting domain files. The default (0) always
+// verifies root mtime and cached domain records.json mtime/size on every read.
+func (s *Store) SetCacheTTL(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	s.cacheMu.Lock()
+	s.cacheTTL = d
+	s.cacheMu.Unlock()
+}
+
 func (s *Store) ensureCacheLocked() {
 	if s.cache == nil {
 		s.cache = make(map[string]*cachedDomain)
 	}
+}
+
+func (s *Store) invalidateSnapshotLocked() {
+	s.cachedDirs = nil
+	s.corpusIdx = nil
+	s.hasRootStat = false
+	s.hasExtraDirs = false
+	s.lastCheck = time.Time{}
 }
 
 func (s *Store) setCachedDomain(dirName string, records []ExperienceRecord, recPath string) {
@@ -195,6 +215,7 @@ func (s *Store) setCachedDomain(dirName string, records []ExperienceRecord, recP
 	s.cacheMu.Lock()
 	s.ensureCacheLocked()
 	s.cache[dirName] = entry
+	s.invalidateSnapshotLocked()
 	s.cacheMu.Unlock()
 }
 
@@ -203,12 +224,14 @@ func (s *Store) deleteCachedDomain(dirName string) {
 	if s.cache != nil {
 		delete(s.cache, dirName)
 	}
+	s.invalidateSnapshotLocked()
 	s.cacheMu.Unlock()
 }
 
 func (s *Store) clearCache() {
 	s.cacheMu.Lock()
 	s.cache = nil
+	s.invalidateSnapshotLocked()
 	s.cacheMu.Unlock()
 }
 
@@ -242,6 +265,7 @@ func (s *Store) loadDomainCachedEntry(dirName, recPath string) (*cachedDomain, e
 	s.cacheMu.Lock()
 	s.ensureCacheLocked()
 	s.cache[dirName] = entry
+	s.invalidateSnapshotLocked()
 	s.cacheMu.Unlock()
 
 	return entry, nil
@@ -261,21 +285,76 @@ func (s *Store) loadDomainCached(dirName, recPath string) ([]ExperienceRecord, e
 	return cloneRecordsFromDocs(entry.docs), nil
 }
 
-// readAllDomainEntriesCachedLocked scans s.Root, reloads only changed or new
-// domains, drops deleted domains from cache, and returns immutable entries
-// sorted by display domain without cloning records.
+// readAllDomainEntriesAndIndexLocked returns immutable cached domain entries
+// sorted by display domain together with the immutable *corpusIndex.
+// When s.Root's mtime is unchanged and cached domains stat cleanly with intact
+// mtime/size, os.ReadDir and index rebuilds are skipped entirely.
 // Callers must hold s.mu.RLock() or s.mu.Lock().
-func (s *Store) readAllDomainEntriesCachedLocked() ([]*cachedDomain, error) {
+func (s *Store) readAllDomainEntriesAndIndexLocked() ([]*cachedDomain, *corpusIndex, error) {
+	s.cacheMu.Lock()
+	ttl := s.cacheTTL
+	lastCheck := s.lastCheck
+	cachedDirs := s.cachedDirs
+	cachedIdx := s.corpusIdx
+	hasRoot := s.hasRootStat
+	prevRootMod := s.rootModTime
+	hasExtra := s.hasExtraDirs
+	s.cacheMu.Unlock()
+
+	// Opt-in TTL fast path (default 0 skips this check).
+	if ttl > 0 && cachedIdx != nil && cachedDirs != nil && !lastCheck.IsZero() && time.Since(lastCheck) < ttl {
+		return cachedDirs, cachedIdx, nil
+	}
+
+	rootInfo, err := os.Stat(s.Root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.clearCache()
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+
+	// Fast path: root mtime unchanged, no unindexed subdirs, stat only cached records.json files.
+	if hasRoot && !hasExtra && cachedDirs != nil && rootInfo.ModTime().Equal(prevRootMod) {
+		fresh := true
+		for _, e := range cachedDirs {
+			recPath := filepath.Join(s.Root, e.dirName, recordsFileName)
+			info, statErr := os.Stat(recPath)
+			if statErr != nil || !info.ModTime().Equal(e.modTime) || info.Size() != e.size {
+				fresh = false
+				break
+			}
+		}
+		if fresh {
+			if cachedIdx == nil {
+				cachedIdx = buildCorpusIndex(cachedDirs)
+			}
+			s.cacheMu.Lock()
+			// Only update snapshot fields if no concurrent writer invalidated them.
+			if s.cachedDirs != nil && len(s.cachedDirs) == len(cachedDirs) && s.hasRootStat && s.rootModTime.Equal(prevRootMod) {
+				s.corpusIdx = cachedIdx
+				if ttl > 0 {
+					s.lastCheck = time.Now()
+				}
+			}
+			s.cacheMu.Unlock()
+			return cachedDirs, cachedIdx, nil
+		}
+	}
+
+	// Full directory scan fallback: reloads only changed/new domains, drops deleted ones.
 	dirEntries, err := os.ReadDir(s.Root)
 	if err != nil {
 		if os.IsNotExist(err) {
 			s.clearCache()
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 
 	result := make([]*cachedDomain, 0, len(dirEntries))
+	extraDir := false
 	for _, dirEntry := range dirEntries {
 		if !dirEntry.IsDir() {
 			continue
@@ -284,15 +363,22 @@ func (s *Store) readAllDomainEntriesCachedLocked() ([]*cachedDomain, error) {
 		recPath := filepath.Join(s.Root, dirName, recordsFileName)
 		entry, err := s.loadDomainCachedEntry(dirName, recPath)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if entry == nil || len(entry.docs) == 0 {
+			extraDir = true
 			continue
 		}
 		result = append(result, entry)
 	}
 
+	slices.SortFunc(result, func(a, b *cachedDomain) int {
+		return cmp.Compare(a.domain, b.domain)
+	})
+	idx := buildCorpusIndex(result)
+
 	s.cacheMu.Lock()
+	s.ensureCacheLocked()
 	if len(s.cache) > len(result) {
 		for dirName := range s.cache {
 			if !entriesContainDir(result, dirName) {
@@ -300,12 +386,27 @@ func (s *Store) readAllDomainEntriesCachedLocked() ([]*cachedDomain, error) {
 			}
 		}
 	}
+	s.cachedDirs = result
+	s.corpusIdx = idx
+	s.rootModTime = rootInfo.ModTime()
+	s.hasRootStat = true
+	s.hasExtraDirs = extraDir
+	if ttl > 0 {
+		s.lastCheck = time.Now()
+	} else {
+		s.lastCheck = time.Time{}
+	}
 	s.cacheMu.Unlock()
 
-	slices.SortFunc(result, func(a, b *cachedDomain) int {
-		return cmp.Compare(a.domain, b.domain)
-	})
-	return result, nil
+	return result, idx, nil
+}
+
+// readAllDomainEntriesCachedLocked returns immutable entries sorted by display
+// domain without cloning records.
+// Callers must hold s.mu.RLock() or s.mu.Lock().
+func (s *Store) readAllDomainEntriesCachedLocked() ([]*cachedDomain, error) {
+	entries, _, err := s.readAllDomainEntriesAndIndexLocked()
+	return entries, err
 }
 
 func entriesContainDir(entries []*cachedDomain, dirName string) bool {
@@ -365,6 +466,7 @@ func cloneStrings(src []string) []string {
 func cloneRecord(rec ExperienceRecord) ExperienceRecord {
 	rec.Tags = cloneStrings(rec.Tags)
 	rec.Links = cloneStrings(rec.Links)
+	rec.Supersedes = cloneStrings(rec.Supersedes)
 	return rec
 }
 

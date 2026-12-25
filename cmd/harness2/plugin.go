@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"harness2/internal/plugin"
 )
@@ -39,7 +41,7 @@ func extractProfileFlag(args []string) (string, []string, error) {
 	return profileName, rest, nil
 }
 
-// cmdPlugin implements the plugin subcommand: list, info, add, remove, doctor, profile, call.
+// cmdPlugin implements the plugin subcommand: list, info, add, remove, doctor, health, profile, call.
 func cmdPlugin(args []string) int {
 	profileName, args, err := extractProfileFlag(args)
 	if err != nil {
@@ -47,15 +49,16 @@ func cmdPlugin(args []string) int {
 		return 1
 	}
 	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, `usage: harness2 plugin [--profile NAME] <list|info|add|remove|doctor|profile|call> ...
+		fmt.Fprint(os.Stderr, `usage: harness2 plugin [--profile NAME] <list|info|add|remove|doctor|health|profile|call> ...
 
-  list [--profile NAME]                      list plugins (builtin + discovered external)
-  info [--profile NAME] <name>               show one plugin's manifest and tools
-  add <dir>                                  install a plugin or bundle directory into the plugin home
-  remove <name>                              remove an installed external plugin from the plugin home
-  doctor [--profile NAME]                    check discovered plugins' manifests and entry executables
-  profile [name]                             show a profile, or the default profile
-  call [--profile NAME] <plugin> <tool> [json]   call a tool on an external MCP plugin
+  list [--profile NAME]                                      list plugins (builtin + discovered external)
+  info [--profile NAME] <name>                               show one plugin's manifest and tools
+  add <dir>                                                  install a plugin or bundle directory into the plugin home
+  remove <name>                                              remove an installed external plugin from the plugin home
+  doctor [--profile NAME]                                    check discovered plugins' manifests and entry executables
+  health [--profile NAME]                                    print runtime supervision health JSON without spawning subprocesses
+  profile [name]                                             show a profile, or the default profile
+  call [--profile NAME] [--timeout DUR] <plugin> <tool> [json]   call a tool on an external MCP plugin
 `)
 		return 1
 	}
@@ -157,6 +160,17 @@ func cmdPlugin(args []string) int {
 	case "doctor":
 		return cmdPluginDoctor(profileName)
 
+	case "health":
+		prof, err := plugin.LoadProfile(profileName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if _, err := reg.LoadProfileLazy(prof); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+		}
+		return printJSON(reg.Health())
+
 	case "profile":
 		name := ""
 		if len(args) > 1 {
@@ -175,8 +189,36 @@ func cmdPlugin(args []string) int {
 		return 0
 
 	case "call":
-		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: harness2 plugin call [--profile NAME] <plugin> <tool> [json-args]")
+		var (
+			timeout time.Duration
+			pos     []string
+		)
+		for i := 1; i < len(args); i++ {
+			if val, ni, ok, err := nextFlagValue(args, i, "--timeout"); ok {
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "error: %v\n", err)
+					return 1
+				}
+				d, parseErr := time.ParseDuration(strings.TrimSpace(val))
+				if parseErr != nil || d <= 0 {
+					fmt.Fprintf(os.Stderr, "error: --timeout must be a positive duration (e.g. 30s, 5000ms), got %q\n", val)
+					return 1
+				}
+				timeout, i = d, ni
+				continue
+			}
+			if strings.HasPrefix(args[i], "-") && args[i] != "-" {
+				fmt.Fprintf(os.Stderr, "error: unknown flag %q\n", args[i])
+				return 1
+			}
+			pos = append(pos, args[i])
+		}
+		if len(pos) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: harness2 plugin call [--profile NAME] [--timeout DUR] <plugin> <tool> [json-args]")
+			return 1
+		}
+		if len(pos) > 3 {
+			fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n", pos[3])
 			return 1
 		}
 		prof, err := plugin.LoadProfile(profileName)
@@ -188,13 +230,18 @@ func cmdPlugin(args []string) int {
 			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
 		}
 		callArgs := map[string]any{}
-		if len(args) > 3 {
-			if err := json.Unmarshal([]byte(args[3]), &callArgs); err != nil {
+		if len(pos) > 2 {
+			if err := json.Unmarshal([]byte(pos[2]), &callArgs); err != nil {
 				fmt.Fprintf(os.Stderr, "error: invalid JSON arguments: %v\n", err)
 				return 1
 			}
 		}
-		out, err := reg.CallTool(args[1], args[2], callArgs)
+		var out string
+		if timeout > 0 {
+			out, err = reg.CallToolWithTimeout(context.Background(), pos[0], pos[1], callArgs, timeout)
+		} else {
+			out, err = reg.CallTool(pos[0], pos[1], callArgs)
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			return 1

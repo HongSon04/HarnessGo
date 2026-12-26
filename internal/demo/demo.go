@@ -12,11 +12,11 @@ import (
 	"strings"
 	"sync"
 
-	"harness2/internal/config"
-	"harness2/internal/model"
-	"harness2/internal/proposer"
-	"harness2/internal/substrate/opencode"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/proposer"
+	"github.com/HongSon04/HarnessGo/v2/internal/substrate/opencode"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // BaseScript is the harness script the demo starts from.

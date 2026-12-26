@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
-	"harness2/internal/exp"
-	"harness2/internal/plugin"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 const doctorStaleLockAge = 30 * time.Second

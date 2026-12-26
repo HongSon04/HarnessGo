@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"harness2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
 )
 
 func doMCPHTTP(t *testing.T, method, url string, body string, headers map[string]string) *http.Response {

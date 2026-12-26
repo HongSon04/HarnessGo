@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // MaxCharsPerFile is _MAX_CHARS_PER_FILE: the per-file clip in the raw extractor.

@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"harness2/internal/exp"
-	"harness2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
 )
 
 func doUIRequest(t *testing.T, method, url, body string, headers map[string]string) *http.Response {

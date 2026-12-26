@@ -35,7 +35,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // Kind is what a plugin provides.

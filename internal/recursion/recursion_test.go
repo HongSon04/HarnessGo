@@ -9,9 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"harness2/internal/ledger"
-	"harness2/internal/model"
-	"harness2/internal/proposer"
+	"github.com/HongSon04/HarnessGo/v2/internal/ledger"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/proposer"
 )
 
 type fakeSub struct {

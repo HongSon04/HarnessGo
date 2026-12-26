@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 type stubSubstrate struct {

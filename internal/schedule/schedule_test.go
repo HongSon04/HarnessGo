@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"harness2/internal/exp"
-	"harness2/internal/model"
-	"harness2/internal/runmark"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/runmark"
 )
 
 type stubSub struct {

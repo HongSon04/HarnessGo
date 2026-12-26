@@ -60,6 +60,8 @@ harness2 doctor --fix
 
 ### 4. Antigravity App & `agy` CLI（`~/.gemini/config/plugins/harness2/mcp_config.json`）
 
+执行 `harness2 install antigravity` 会自动从 `plugins/antigravity/` 解压完整内嵌插件包（包含 skills、`rules/AGENTS.md`、`README.md`、`assets/logo.jpg` 与 `plugin.json`），并将实际二进制路径写入 `mcp_config.json`。GitHub Release 亦独立附带 `harness2_antigravity_plugin_v2.3.0.zip`。
+
 使用相同 `mcpServers` 配置块。校验命令：
 
 ```bash
@@ -122,7 +124,7 @@ HARNESS2_MCP_TOKEN="替换为强随机令牌" \
   - **IDE Audit：** 5 IDE 常驻 Token 仪表盘及可筛选发现列表（严格限定在服务端工作区根目录）。
   - **Plugins：** 运行时监督健康状态（`config` 值脱敏为 `<redacted>`）。
 - **16 个受保护的 JSON API 路由（`/api/*`）：**
-  - `GET /api/overview` — 版本（`2.2.0`）、只读/鉴权模式、库统计、插件健康数、活跃 SSE 会话及监听器状态
+  - `GET /api/overview` — 版本（`2.3.0`）、只读/鉴权模式、库统计、插件健康数、活跃 SSE 会话及监听器状态
   - `GET /api/search` — 混合检索并附带得分明细（`--read-only` 下跳过向量缓存写入）
   - `GET /api/record` — 按 `id`（可选 `domain`）读取单条记录
   - `POST /api/record/save` — 创建、更新或替代（supersede）记录，支持 `files`、`symbols`、`supersedes`、`auto_link`；返回 `{record, upserted, similar_hints, conflicts}`（校验/密钥错误返回 `400`，不回显密钥；广播 `notifications/resources/list_changed`）

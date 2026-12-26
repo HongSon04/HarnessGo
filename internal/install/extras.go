@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // ShareWithContainers makes the staged dist readable by the container user it

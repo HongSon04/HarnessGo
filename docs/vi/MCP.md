@@ -60,6 +60,8 @@ Dùng cùng cấu hình `mcpServers` như Cursor.
 
 ### 4. Antigravity App & `agy` CLI (`~/.gemini/config/plugins/harness2/mcp_config.json`)
 
+Lệnh `harness2 install antigravity` tự giải nén trọn bộ plugin di động nhúng sẵn từ `plugins/antigravity/` (skills, `rules/AGENTS.md`, `README.md`, `assets/logo.jpg`, `plugin.json`) và tự gắn đúng đường dẫn binary vào `mcp_config.json`. Bản Release cũng phát hành kèm `harness2_antigravity_plugin_v2.3.0.zip`.
+
 Dùng cùng block `mcpServers`. Kiểm tra hợp lệ bằng:
 
 ```bash
@@ -122,7 +124,7 @@ HARNESS2_MCP_TOKEN="thay-bang-token-manh" \
   - **IDE Audit:** đồng hồ token luôn nạp cho 5 IDE & bảng kết quả lọc theo mức độ trên workspace của server.
   - **Plugins:** bảng giám sát sức khỏe runtime (giá trị `config` bị che `<redacted>`).
 - **16 JSON API route có bảo vệ (`/api/*`):**
-  - `GET /api/overview` — phiên bản (`2.2.0`), chế độ, thống kê kho, số plugin khỏe, phiên SSE và trạng thái watcher
+  - `GET /api/overview` — phiên bản (`2.3.0`), chế độ, thống kê kho, số plugin khỏe, phiên SSE và trạng thái watcher
   - `GET /api/search` — tìm kiếm lai kèm chi tiết điểm (tôn trọng `--read-only` khi ghi cache vector)
   - `GET /api/record` — lấy chi tiết một bản ghi theo `id` (tùy chọn `domain`)
   - `POST /api/record/save` — tạo mới, upsert hoặc supersede kèm `files`, `symbols`, `supersedes`, `auto_link`; trả về `{record, upserted, similar_hints, conflicts}` (`400` khi lỗi dữ liệu/secret, không lặp lại secret; phát `notifications/resources/list_changed`)

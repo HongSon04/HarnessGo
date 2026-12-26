@@ -14,13 +14,13 @@ import (
 	"strings"
 	"sync"
 
-	"harness2/internal/context"
-	"harness2/internal/ledger"
-	"harness2/internal/model"
-	"harness2/internal/plugin"
-	"harness2/internal/prompts"
-	"harness2/internal/proposer"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/context"
+	"github.com/HongSon04/HarnessGo/v2/internal/ledger"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/prompts"
+	"github.com/HongSon04/HarnessGo/v2/internal/proposer"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // StageAttempts is the number of tries one improvement stage gets.

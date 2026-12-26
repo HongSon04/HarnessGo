@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"harness2/internal/config"
-	"harness2/internal/install"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/install"
 )
 
 // cmdSetup implements `harness2 setup <benchmark>`: install a benchmark's

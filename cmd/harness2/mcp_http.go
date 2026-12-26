@@ -22,7 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"harness2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
 )
 
 const (

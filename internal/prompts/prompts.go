@@ -18,7 +18,7 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // ProposeOptions are the per-call knobs of Propose. K and Index default to 1

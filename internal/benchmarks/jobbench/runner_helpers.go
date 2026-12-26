@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // configOpencodeDir is config.OpencodeDir().

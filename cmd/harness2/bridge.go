@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 var validBridgeModelID = regexp.MustCompile(`^[A-Za-z0-9._:/-]+$`)

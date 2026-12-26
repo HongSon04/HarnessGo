@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "harness2": {
+      "command": "harness2",
+      "args": ["mcp"]
+    }
+  }
+}

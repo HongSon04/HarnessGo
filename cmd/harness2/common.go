@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"harness2/internal/exp"
-	"harness2/internal/model"
-	"harness2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
 )
 
 // parseModes is parse_modes: 'parallel,sequential' (or the on-disk tokens

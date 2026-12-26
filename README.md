@@ -10,11 +10,11 @@
 
 <p align="center">
   <strong>Recursive Agent Harnessing · Universal MCP <code>2025-11-25</code> Server &amp; Web Dashboard · Native Go (Zero External Dependencies)</strong><br>
-  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping <code>v2.2.0</code> as a single ~15 MB pure-stdlib binary (0 external Go dependencies, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) with code-anchored Cognitive Retrieval v2 memory, native TLS, a background <code>daemon</code>, a full-CRUD embedded <code>/ui/</code> workbench, real-time SSE watcher, live reflexion hooks, 6-check <code>doctor</code>, multi-IDE SARIF auditor, and a supervised MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
+  A native Go port of <a href="https://github.com/google-research/harness2">Google Research's Harness²</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), shipping <code>v2.3.0</code> as a single ~15 MB pure-stdlib binary (0 external Go dependencies, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>, direct <code>go install</code> support via <code>/v2</code>) with code-anchored Cognitive Retrieval v2 memory, native TLS, a background <code>daemon</code>, a full-CRUD embedded <code>/ui/</code> workbench, real-time SSE watcher, embedded Antigravity plugin bundle, live reflexion hooks, 6-check <code>doctor</code>, multi-IDE SARIF auditor, and a supervised MCP plugin host for <strong>9 IDEs &amp; AI clients</strong>.
 </p>
 
 <p align="center">
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white" alt="CI"></a>
+  <a href="https://github.com/HongSon04/HarnessGo/actions/workflows/ci.yml"><img src="https://github.com/HongSon04/HarnessGo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B%20stdlib-00ADD8?logo=go&logoColor=white" alt="Go"></a>
   <a href="docs/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP%20%2B%20UI-10B981" alt="MCP"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34A853" alt="License"></a>
@@ -37,7 +37,19 @@ A **harness** is everything around an AI model that makes it an effective agent:
 
 ---
 
-## What's New in `v2.2.0`
+## What's New in `v2.3.0`
+
+- **6-Target Release Parity (`windows/arm64` Added):** Releases now ship pre-built `CGO_ENABLED=0` archives for **`windows/amd64`, `windows/arm64`, `darwin/arm64`, `darwin/amd64`, `linux/amd64`, and `linux/arm64`**, plus `install.ps1` automatic Windows ARM64/AMD64 detection.
+- **Canonical Embedded & Packaged Antigravity Plugin:** Added portable [`plugins/antigravity/`](plugins/antigravity/) (manifest, `skills/harness2`, `skills/harness2-evolve`, `rules/AGENTS.md`, `README.md`, `assets/logo.jpg`) — embedded directly into the binary so `harness2 install antigravity` installs the full bundle offline, and published standalone as `harness2_antigravity_plugin_v2.3.0.zip` (`plugin.json` at zip root, audited with `--strict` and `agy plugin validate --strict`).
+- **Direct `go install` from Source (`/v2` SIV):** Switched `go.mod` to `module github.com/HongSon04/HarnessGo/v2` so Go 1.24+ users can install directly with:
+  ```bash
+  go install github.com/HongSon04/HarnessGo/v2/cmd/harness2@latest
+  ```
+- **Test-Gated Release & Green 3-OS CI:** `release.yml` now runs a `vet` + `test` + `-race` gate before building and packaging; `ci.yml` runs native tests on **`ubuntu-latest` (`-race`)**, **`windows-latest`**, and **`macos-15-intel` (`-race`)** (avoiding GitHub's congested ARM64 macOS queue), plus a mandatory **6-target `CGO_ENABLED=0` cross-compile check** and an optional manual `workflow_dispatch` job for native `macos-latest` (ARM64).
+
+---
+
+## Highlights from `v2.2.0`
 
 ### Full CRUD, Upgrade, Auto-Link & Code Drift in `/ui/`
 
@@ -197,9 +209,9 @@ For a lightweight stdio/HTTP MCP server, embedded workbench, and plugin host, fa
 
 | OS | Architectures | Installer | CI Status |
 |---|---|---|---|
-| **Windows** | `amd64` | `install.ps1` / `harness2.exe` | Tested on `windows-latest` |
-| **macOS** | `arm64`, `amd64` | `install.sh` | Tested on `macos-latest` (`-race`) |
-| **Ubuntu / Linux** | `amd64`, `arm64` | `install.sh` | Tested on `ubuntu-latest` (`-race`) |
+| **Windows** | `amd64`, `arm64` | `install.ps1` / `harness2.exe` | Tested on `windows-latest` + `arm64` cross-build |
+| **macOS** | `arm64`, `amd64` | `install.sh` | Tested on `macos-15-intel` (`-race`) + `arm64` cross-build |
+| **Ubuntu / Linux** | `amd64`, `arm64` | `install.sh` | Tested on `ubuntu-latest` (`-race`) + `arm64` cross-build |
 
 ---
 
@@ -224,7 +236,10 @@ Both scripts download the latest pre-built release and automatically run `harnes
 Requires **Go 1.24+** (pure stdlib, `CGO_ENABLED=0`, zero external dependencies).
 
 ```bash
-# Build native binaries (~1s)
+# Install directly from GitHub (Go 1.24+, SIV /v2)
+go install github.com/HongSon04/HarnessGo/v2/cmd/harness2@latest
+
+# Or clone & build all native binaries (~1s)
 go build -o harness2 ./cmd/harness2
 go build -o harness2-jb-runner ./cmd/harness2-jb-runner
 go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount

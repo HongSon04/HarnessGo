@@ -23,10 +23,10 @@ import (
 	"strconv"
 	"strings"
 
-	"harness2/internal/config"
-	"harness2/internal/model"
-	"harness2/internal/runmark"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/runmark"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // OutputTokenMax is the output-token ceiling the reference env sets.

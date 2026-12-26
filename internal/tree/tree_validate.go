@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // ValidateOptions are the per-call knobs of Validate.

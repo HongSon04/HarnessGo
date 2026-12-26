@@ -9,14 +9,14 @@ import (
 	"strconv"
 	"strings"
 
-	"harness2/internal/benchmarks/jobbench"
-	"harness2/internal/benchmarks/lab"
-	"harness2/internal/benchmarks/workbuddy"
-	"harness2/internal/config"
-	"harness2/internal/judge"
-	"harness2/internal/model"
-	"harness2/internal/report"
-	"harness2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/jobbench"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/lab"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/workbuddy"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/judge"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/report"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
 )
 
 // cmdJudge implements `harness2 judge`: score the SELECTED run of each finished

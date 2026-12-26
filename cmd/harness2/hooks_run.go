@@ -13,8 +13,8 @@ import (
 	"strconv"
 	"strings"
 
-	"harness2/internal/config"
-	"harness2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
 )
 
 const (

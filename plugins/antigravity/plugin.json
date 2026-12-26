@@ -1,0 +1,14 @@
+{
+  "name": "harness2",
+  "displayName": "Harness²",
+  "version": "2.3.0",
+  "author": "HongSon04",
+  "repository": "https://github.com/HongSon04/HarnessGo",
+  "logo": "assets/logo.jpg",
+  "description": "Recursive agent harnessing for Antigravity: Cognitive Retrieval v2, Code-Anchored Recall & Drift, Auto-Link & Legacy Store Upgrade, full /ui/ CRUD/upgrade/drift workbench, Native TLS & Background Daemon, Live Hooks, Multi-IDE SARIF Auditor, 6-arch releases with embedded plugin bundle, go install support, CI -race hardening, and 27 MCP tools.",
+  "suggestedPrompts": [
+    "/harness2 search past lessons with budget_chars before starting this task",
+    "/harness2-evolve audit our multi-IDE harness and distill verified lessons",
+    "Run harness2_audit_harness with ide='all' and check plugin health"
+  ]
+}

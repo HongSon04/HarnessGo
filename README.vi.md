@@ -10,11 +10,11 @@
 
 <p align="center">
   <strong>Tối ưu hóa Harness Đệ quy · MCP <code>2025-11-25</code> &amp; Web Dashboard Đa IDE · Go Thuần (0 Dependency)</strong><br>
-  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), phát hành <code>v2.2.0</code> trong một binary thuần stdlib duy nhất (~15 MB, 0 dependency ngoài, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>) gồm bộ nhớ Cognitive Retrieval v2 neo mã nguồn, TLS gốc, <code>daemon</code> chạy nền, Web Dashboard nhúng hỗ trợ CRUD đầy đủ tại <code>/ui/</code>, SSE watcher thời gian thực, hook reflexion trực tiếp, lệnh <code>doctor</code> 6 hạng mục, kiểm toán đa IDE xuất SARIF và host plugin MCP có giám sát cho <strong>9 IDE &amp; AI client</strong>.
+  Bản port Go native từ <a href="https://github.com/google-research/harness2">Harness² của Google Research</a> (<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>), phát hành <code>v2.3.0</code> trong một binary thuần stdlib duy nhất (~15 MB, 0 dependency ngoài, <code>go 1.24</code>, <code>CGO_ENABLED=0</code>, hỗ trợ <code>go install</code> qua <code>/v2</code>) gồm bộ nhớ Cognitive Retrieval v2 neo mã nguồn, TLS gốc, <code>daemon</code> chạy nền, Web Dashboard nhúng hỗ trợ CRUD đầy đủ tại <code>/ui/</code>, SSE watcher thời gian thực, gói plugin Antigravity nhúng sẵn, hook reflexion trực tiếp, lệnh <code>doctor</code> 6 hạng mục, kiểm toán đa IDE xuất SARIF và host plugin MCP có giám sát cho <strong>9 IDE &amp; AI client</strong>.
 </p>
 
 <p align="center">
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white" alt="CI"></a>
+  <a href="https://github.com/HongSon04/HarnessGo/actions/workflows/ci.yml"><img src="https://github.com/HongSon04/HarnessGo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B%20stdlib-00ADD8?logo=go&logoColor=white" alt="Go"></a>
   <a href="docs/vi/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP%20%2B%20UI-10B981" alt="MCP"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34A853" alt="License"></a>
@@ -37,7 +37,19 @@
 
 ---
 
-## Điểm mới ở `v2.2.0`
+## Điểm mới ở `v2.3.0`
+
+- **Phát hành đủ 6 kiến trúc (thêm `windows/arm64`):** Release nay cung cấp đủ bản dựng sẵn `CGO_ENABLED=0` cho **`windows/amd64`, `windows/arm64`, `darwin/arm64`, `darwin/amd64`, `linux/amd64` và `linux/arm64`**, kèm `install.ps1` tự nhận diện Windows ARM64/AMD64.
+- **Gói plugin Antigravity chuẩn, nhúng sẵn & đóng zip Release:** Thêm [`plugins/antigravity/`](plugins/antigravity/) di động (gồm `plugin.json`, `skills/harness2`, `skills/harness2-evolve`, `rules/AGENTS.md`, `README.md`, `assets/logo.jpg`) — nhúng thẳng vào binary để `harness2 install antigravity` giải nén offline đầy đủ, đồng thời phát hành riêng `harness2_antigravity_plugin_v2.3.0.zip` (`plugin.json` ở gốc zip, kiểm tra bằng `audit --strict` và `agy plugin validate --strict`).
+- **Cài trực tiếp bằng `go install` (`/v2` SIV):** Đổi `go.mod` sang `module github.com/HongSon04/HarnessGo/v2`, cho phép cài thẳng từ GitHub bằng:
+  ```bash
+  go install github.com/HongSon04/HarnessGo/v2/cmd/harness2@latest
+  ```
+- **Release có test gate & CI xanh cả 3 HĐH:** `release.yml` chạy cổng `vet` + `test` + `-race` trước khi build & đóng gói; `ci.yml` kiểm thử native trên **`ubuntu-latest` (`-race`)**, **`windows-latest`** và **`macos-15-intel` (`-race`)** (tránh nghẽn hàng đợi ARM64 của GitHub), kèm bước bắt buộc **cross-compile 6 đích `CGO_ENABLED=0`** và job thủ công `workflow_dispatch` cho `macos-latest` (ARM64).
+
+---
+
+## Điểm nhấn từ `v2.2.0`
 
 ### CRUD đầy đủ, Nâng cấp kho, Auto-Link & Code Drift ngay trên `/ui/`
 
@@ -197,9 +209,9 @@ Với một MCP server stdio/HTTP, giao diện web nhúng và plugin host vốn 
 
 | Hệ điều hành | Kiến trúc | Trình cài đặt | Kiểm thử CI |
 |---|---|---|---|
-| **Windows** | `amd64` | `install.ps1` / `harness2.exe` | `windows-latest` |
-| **macOS** | `arm64`, `amd64` | `install.sh` | `macos-latest` (`-race`) |
-| **Ubuntu / Linux** | `amd64`, `arm64` | `install.sh` | `ubuntu-latest` (`-race`) |
+| **Windows** | `amd64`, `arm64` | `install.ps1` / `harness2.exe` | `windows-latest` + cross-build `arm64` |
+| **macOS** | `arm64`, `amd64` | `install.sh` | `macos-15-intel` (`-race`) + cross-build `arm64` |
+| **Ubuntu / Linux** | `amd64`, `arm64` | `install.sh` | `ubuntu-latest` (`-race`) + cross-build `arm64` |
 
 ---
 
@@ -224,7 +236,10 @@ Script tự tải bản release mới nhất và tự chạy `harness2 install` 
 Yêu cầu **Go 1.24+** (chỉ dùng Go stdlib, `CGO_ENABLED=0`, không cần tải package ngoài).
 
 ```bash
-# Build các binary Go (~1s)
+# Cài trực tiếp từ GitHub (Go 1.24+, chuẩn /v2)
+go install github.com/HongSon04/HarnessGo/v2/cmd/harness2@latest
+
+# Hoặc clone & build các binary Go (~1s)
 go build -o harness2 ./cmd/harness2
 go build -o harness2-jb-runner ./cmd/harness2-jb-runner
 go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount

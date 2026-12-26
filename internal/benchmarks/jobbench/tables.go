@@ -28,7 +28,7 @@
 package jobbench
 
 import (
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // JobBenchBase is JOBBENCH_BASE: the JobBench-wide prompt profile.

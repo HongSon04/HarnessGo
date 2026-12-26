@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"harness2/internal/judge"
+	"github.com/HongSon04/HarnessGo/v2/internal/judge"
 )
 
 func intP(v int) *int { return &v }

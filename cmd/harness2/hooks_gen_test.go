@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 func TestHooksGenToolNamesAndRunCommands(t *testing.T) {

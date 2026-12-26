@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"harness2/internal/config"
-	"harness2/internal/model"
-	"harness2/internal/plugin"
-	"harness2/internal/preflight"
-	"harness2/internal/proposer"
-	"harness2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/preflight"
+	"github.com/HongSon04/HarnessGo/v2/internal/proposer"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
 )
 
 // preflightCheck is preflight.Check(adapter, judge=true).

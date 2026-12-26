@@ -70,6 +70,8 @@ harness2 doctor --fix
 
 ### 4. Antigravity App & `agy` CLI (`~/.gemini/config/plugins/harness2/mcp_config.json`)
 
+Running `harness2 install antigravity` automatically unpacks the full embedded portable plugin bundle from `plugins/antigravity/` (skills, `rules/AGENTS.md`, `README.md`, `assets/logo.jpg`, and `plugin.json`) while wiring your resolved binary into `mcp_config.json`. Standalone releases also include `harness2_antigravity_plugin_v2.3.0.zip`.
+
 ```json
 {
   "mcpServers": {
@@ -142,7 +144,7 @@ HARNESS2_MCP_TOKEN="replace-with-strong-token" \
   - **IDE Audit:** 5-IDE always-on token gauge & filterable findings table (strictly scoped to server workspace root).
   - **Plugins:** runtime supervision health table (`config` values redacted as `<redacted>`).
 - **16 Guarded JSON API Routes (`/api/*`):**
-  - `GET /api/overview` — version (`2.2.0`), mode, store totals, plugin health counts, active SSE sessions, watcher status
+  - `GET /api/overview` — version (`2.3.0`), mode, store totals, plugin health counts, active SSE sessions, watcher status
   - `GET /api/search` — hybrid search with score details (`SkipVectorWrite` respected in `--read-only`)
   - `GET /api/record` — fetch single record by `id` (optional `domain`)
   - `POST /api/record/save` — create, upsert, or supersede with `files`, `symbols`, `supersedes`, `auto_link`; returns `{record, upserted, similar_hints, conflicts}` (`400` on validation/secret errors without echoing secrets; broadcasts `notifications/resources/list_changed`)

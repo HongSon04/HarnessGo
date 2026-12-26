@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"harness2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
 )
 
 func seedHooksTestStore(t *testing.T) {

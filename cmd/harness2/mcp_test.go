@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"harness2/internal/exp"
-	"harness2/internal/plugin"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 const fakeMCPPluginEnv = "HARNESS2_TEST_FAKE_MCP_PLUGIN"
@@ -1846,8 +1846,8 @@ func TestMCPPluginDoctorAndHotReload(t *testing.T) {
 }
 
 func TestMCPExpV05SearchAddConsolidate(t *testing.T) {
-	if version != "2.2.0" {
-		t.Fatalf("version = %q, want 2.2.0", version)
+	if version != "2.3.0" {
+		t.Fatalf("version = %q, want 2.3.0", version)
 	}
 	t.Setenv("HARNESS2_HOME", t.TempDir())
 	reg := newTestRegistry(t)

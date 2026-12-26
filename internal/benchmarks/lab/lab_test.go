@@ -8,7 +8,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"harness2/internal/runmark"
+	"github.com/HongSon04/HarnessGo/v2/internal/runmark"
 )
 
 func TestNormAndLookup(t *testing.T) {

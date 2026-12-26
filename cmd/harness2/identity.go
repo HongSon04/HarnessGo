@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"sort"
 
-	"harness2/internal/config"
-	"harness2/internal/model"
-	"harness2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
 )
 
 // checkIdentity is _check_identity: prevent a resumed run or library from

@@ -18,14 +18,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"harness2/internal/exp"
-	"harness2/internal/model"
-	"harness2/internal/plugin"
-	"harness2/internal/proposer"
-	"harness2/internal/recursion"
-	"harness2/internal/runmark"
-	"harness2/internal/selection"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/proposer"
+	"github.com/HongSon04/HarnessGo/v2/internal/recursion"
+	"github.com/HongSon04/HarnessGo/v2/internal/runmark"
+	"github.com/HongSon04/HarnessGo/v2/internal/selection"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // Modes are the two recursion modes the method has, as on-disk tokens.

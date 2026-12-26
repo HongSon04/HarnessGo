@@ -6,7 +6,7 @@ package main
 import (
 	"os"
 
-	"harness2/internal/benchmarks/jobbench"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/jobbench"
 )
 
 func main() {

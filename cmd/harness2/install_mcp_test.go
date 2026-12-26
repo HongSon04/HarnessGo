@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 func TestMergeMCPJSONPreservesExistingServers(t *testing.T) {
@@ -306,5 +308,82 @@ func TestCmdInstallWithHooksAndDryRun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(proj, ".claude", "settings.json")); err != nil {
 		t.Fatalf("expected .claude/settings.json: %v", err)
+	}
+}
+
+func TestCmdInstallAntigravityBundleAndAudit(t *testing.T) {
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj := t.TempDir()
+	if err := os.Chdir(proj); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origDir) }()
+
+	pluginDir := filepath.Join(proj, ".gemini", "config", "plugins", "harness2")
+	expected := []string{
+		"mcp_config.json",
+		"plugin.json",
+		"README.md",
+		"rules/AGENTS.md",
+		"skills/harness2/SKILL.md",
+		"skills/harness2-evolve/SKILL.md",
+		"assets/logo.jpg",
+	}
+
+	// Dry-run must write none of the bundle files.
+	rc, out := captureStdout(t, func() int {
+		return cmdInstall([]string{"antigravity", "--scope", "project", "--dry-run"})
+	})
+	if rc != 0 {
+		t.Fatalf("dry-run antigravity failed: rc=%d out=%s", rc, out)
+	}
+	for _, rel := range expected {
+		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("dry-run should not create %s", rel)
+		}
+	}
+
+	// Real install unpacks the full embedded bundle and writes a valid mcp_config.json.
+	rc, out = captureStdout(t, func() int {
+		return cmdInstall([]string{"antigravity", "--scope", "project"})
+	})
+	if rc != 0 {
+		t.Fatalf("install antigravity failed: rc=%d out=%s", rc, out)
+	}
+	for _, rel := range expected {
+		full := filepath.Join(pluginDir, filepath.FromSlash(rel))
+		raw, err := os.ReadFile(full)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", rel, err)
+		}
+		if len(raw) == 0 {
+			t.Fatalf("expected %s to be non-empty", rel)
+		}
+		if filepath.Ext(rel) != ".jpg" && bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+			t.Fatalf("%s must not contain UTF-8 BOM", rel)
+		}
+	}
+
+	rawManifest, err := os.ReadFile(filepath.Join(pluginDir, "plugin.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatalf("invalid plugin.json: %v", err)
+	}
+	if manifest.Name != "harness2" || manifest.Version != "2.3.0" {
+		t.Fatalf("unexpected plugin manifest: %+v", manifest)
+	}
+
+	report := tree.AuditAntigravityHarness(pluginDir)
+	if !report.OK || len(report.Errors) > 0 || len(report.Warnings) > 0 {
+		t.Fatalf("AuditAntigravityHarness(%s) failed: ok=%v errors=%v warnings=%v", pluginDir, report.OK, report.Errors, report.Warnings)
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/judge"
+	"github.com/HongSon04/HarnessGo/v2/internal/judge"
 )
 
 // Summary is one (mode, k) line of the report.

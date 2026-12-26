@@ -6,7 +6,7 @@
 package lab
 
 import (
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // LABBase is LAB_BASE: the LAB-wide prompt profile.

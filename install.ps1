@@ -10,7 +10,23 @@ if (-not $Tag -or $Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-+.0-9A-Za-z]+)?$') 
     throw "Failed to resolve valid release tag for ${Repo}: $Tag"
 }
 
-$Pkg = "harness2_${Tag}_windows_amd64"
+$RawArch = $null
+try {
+    $RawArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+} catch {
+    $RawArch = $null
+}
+if (-not $RawArch) {
+    $RawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+}
+$Arch = switch ($RawArch.ToLowerInvariant()) {
+    "x64"   { "amd64" }
+    "amd64" { "amd64" }
+    "arm64" { "arm64" }
+    default { throw "Unsupported Windows architecture: $RawArch" }
+}
+
+$Pkg = "harness2_${Tag}_windows_${Arch}"
 $Archive = "$Pkg.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
 $Url = "$BaseUrl/$Archive"

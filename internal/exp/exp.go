@@ -18,9 +18,9 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/context"
-	"harness2/internal/model"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/context"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // Slug is the on-disk directory name for a task id.

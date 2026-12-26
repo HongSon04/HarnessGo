@@ -14,17 +14,17 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"harness2/internal/benchmarks/jobbench"
-	"harness2/internal/benchmarks/lab"
-	"harness2/internal/benchmarks/workbuddy"
-	"harness2/internal/exp"
-	"harness2/internal/judge"
-	"harness2/internal/model"
-	"harness2/internal/plugin"
-	"harness2/internal/preflight"
-	"harness2/internal/report"
-	"harness2/internal/schedule"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/jobbench"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/lab"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/workbuddy"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/judge"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/preflight"
+	"github.com/HongSon04/HarnessGo/v2/internal/report"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // mcpMakeAdapter builds a benchmark adapter from MCP tool arguments.

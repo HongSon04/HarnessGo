@@ -1,6 +1,6 @@
 package schedule
 
-import "harness2/internal/model"
+import "github.com/HongSon04/HarnessGo/v2/internal/model"
 
 // dead is _dead: a RunView for a rollout that never produced a run directory.
 func dead(label, rid, deadDir, errText string) model.RunView {

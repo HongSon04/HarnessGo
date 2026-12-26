@@ -16,9 +16,9 @@ import (
 	"strconv"
 	"strings"
 
-	"harness2/internal/exp"
-	"harness2/internal/plugin"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/exp"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 //go:embed ui/*

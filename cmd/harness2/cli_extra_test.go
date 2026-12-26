@@ -14,10 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"harness2/internal/benchmarks/jobbench"
-	"harness2/internal/config"
-	"harness2/internal/install"
-	"harness2/internal/judge"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/jobbench"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/install"
+	"github.com/HongSon04/HarnessGo/v2/internal/judge"
 )
 
 func writeCLIFile(t *testing.T, path, body string) {

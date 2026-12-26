@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 func TestMain(m *testing.M) {

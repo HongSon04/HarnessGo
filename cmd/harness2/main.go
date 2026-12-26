@@ -15,11 +15,11 @@ import (
 	"runtime"
 	"strings"
 
-	"harness2/internal/config"
-	"harness2/internal/demo"
-	"harness2/internal/model"
-	"harness2/internal/plugin"
-	"harness2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/demo"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
 )
 
 func main() {
@@ -84,7 +84,7 @@ func run(args []string) int {
 	}
 }
 
-const version = "2.2.0"
+const version = "2.3.0"
 
 func usage() {
 	fmt.Fprint(os.Stderr, `harness2 — native Go port of Harness²

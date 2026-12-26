@@ -19,13 +19,13 @@ import (
 	"time"
 	"unicode"
 
-	"harness2/internal/benchmarks/tasks"
-	"harness2/internal/config"
-	"harness2/internal/model"
-	"harness2/internal/runmark"
-	"harness2/internal/substrate/codex"
-	"harness2/internal/substrate/opencode"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/tasks"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/runmark"
+	"github.com/HongSon04/HarnessGo/v2/internal/substrate/codex"
+	"github.com/HongSon04/HarnessGo/v2/internal/substrate/opencode"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // ExtractSrc is _EXTRACT_SRC: the judge's own per-file reader, run in a

@@ -9,8 +9,32 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Vet & Test Gate (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod
+        run: go mod verify
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Test (race)
+        run: go test -race -count=1 ./internal/plugin/... ./internal/exp/... ./internal/schedule/... ./cmd/harness2/...
+
   build:
     name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -33,6 +57,10 @@ jobs:
             archive: tar.gz
           - goos: windows
             goarch: amd64
+            ext: ".exe"
+            archive: zip
+          - goos: windows
+            goarch: arm64
             ext: ".exe"
             archive: zip
     runs-on: ubuntu-latest
@@ -69,8 +97,32 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  package-plugin:
+    name: Package Antigravity Plugin
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Audit & Zip Antigravity Plugin
+        run: |
+          mkdir -p dist
+          go build -trimpath -o dist/harness2 ./cmd/harness2
+          PATH="$PWD/dist:$PATH" ./dist/harness2 audit --strict plugins/antigravity
+          (cd plugins/antigravity && zip -r "../../dist/harness2_antigravity_plugin_${GITHUB_REF_NAME}.zip" .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-antigravity-plugin
+          path: dist/harness2_antigravity_plugin_*.zip
+
   publish:
-    needs: build
+    needs: [build, package-plugin]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -83,7 +135,7 @@ jobs:
       - name: Generate SHA256 checksums
         run: |
           cd artifacts
-          sha256sum *.tar.gz *.zip > checksums.txt
+          LC_ALL=C sha256sum *.tar.gz *.zip > checksums.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

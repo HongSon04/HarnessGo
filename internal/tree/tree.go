@@ -48,7 +48,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // namePat is the component-name pattern shared by skills, sub-agents and plugins.

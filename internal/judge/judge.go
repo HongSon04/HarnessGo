@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // HasGrade reports whether a score has a valid in-range numerator and a

@@ -54,7 +54,7 @@ import (
 	"strings"
 	"unicode"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // Constants mirrored from config.py.

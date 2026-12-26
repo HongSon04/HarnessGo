@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // Profile is a named, self-contained composition of plugins and config.

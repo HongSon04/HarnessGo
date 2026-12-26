@@ -8,7 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"harness2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
 )
 
 // ReadTree returns rel -> content for every file on the editable surface under

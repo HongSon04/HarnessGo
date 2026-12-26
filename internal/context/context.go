@@ -20,8 +20,8 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/model"
-	"harness2/internal/tree"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/tree"
 )
 
 // ContextTree is a built evidence tree, plus what actually landed in it.

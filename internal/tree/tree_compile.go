@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // nan returns a NaN value (Python's float('nan')).

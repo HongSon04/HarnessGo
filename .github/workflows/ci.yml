@@ -4,6 +4,13 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos_arm64:
+        description: "Run optional native macOS arm64 test job (may queue on shared hosted runners)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -18,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -59,4 +66,55 @@ jobs:
           "./dist/harness2${ext}" version
           "./dist/harness2${ext}" plugin list
           "./dist/harness2${ext}" provenance
-          "./dist/harness2${ext}" audit . || true
+          PATH="$PWD/dist:$PATH" "./dist/harness2${ext}" audit --strict plugins/antigravity
+
+      - name: Cross-compile check (6 targets)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          out="/tmp/h2-xbuild"
+          rm -rf "$out"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            ext=""
+            if [[ "$os" == "windows" ]]; then ext=".exe"; fi
+            dest="${out}/${os}_${arch}"
+            mkdir -p "$dest"
+            echo "Building ${target}..."
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "${dest}/harness2${ext}" ./cmd/harness2
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "${dest}/harness2-jb-runner${ext}" ./cmd/harness2-jb-runner
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -o "${dest}/wordcount${ext}" ./examples/plugins/wordcount
+          done
+          rm -rf "$out"
+
+  test-macos-arm64:
+    name: Vet & Test (macos-latest arm64, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_macos_arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify go.mod
+        run: go mod verify
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Test (race)
+        run: go test -race -count=1 ./internal/plugin/... ./internal/exp/... ./internal/schedule/... ./cmd/harness2/...
+
+      - name: Build & Audit Plugin
+        shell: bash
+        run: |
+          mkdir -p dist
+          go build -trimpath -o dist/harness2 ./cmd/harness2
+          PATH="$PWD/dist:$PATH" ./dist/harness2 audit --strict plugins/antigravity

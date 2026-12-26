@@ -10,11 +10,11 @@
 
 <p align="center">
   <strong>递归式 Agent Harness 优化 · 通用 MCP <code>2025-11-25</code> 服务器与 Web 仪表盘 · 原生 Go（零外部依赖）</strong><br>
-  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.2.0</code> 以约 15 MB 纯标准库单二进制（0 外部依赖、<code>go 1.24</code>、<code>CGO_ENABLED=0</code>）集成代码锚定 Cognitive Retrieval v2 记忆库、原生 TLS、后台 <code>daemon</code>、支持完整 CRUD 的内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、实时反思钩子、6 项 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
+  基于 <a href="https://github.com/google-research/harness2">Google Research Harness²</a>（<a href="https://arxiv.org/pdf/2610.14224">arXiv:2610.14224</a>）的原生 Go 移植与扩展，<code>v2.3.0</code> 以约 15 MB 纯标准库单二进制（0 外部依赖、<code>go 1.24</code>、<code>CGO_ENABLED=0</code>、支持通过 <code>/v2</code> 直接 <code>go install</code>）集成代码锚定 Cognitive Retrieval v2 记忆库、原生 TLS、后台 <code>daemon</code>、支持完整 CRUD 的内嵌 <code>/ui/</code> 工作台、实时 SSE 监听器、内嵌 Antigravity 插件包、实时反思钩子、6 项 <code>doctor</code> 诊断、多 IDE SARIF 审计器与受监督 MCP 插件宿主，开箱支持 <strong>9 款主流 IDE 与 AI 客户端</strong>。
 </p>
 
 <p align="center">
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white" alt="CI"></a>
+  <a href="https://github.com/HongSon04/HarnessGo/actions/workflows/ci.yml"><img src="https://github.com/HongSon04/HarnessGo/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B%20stdlib-00ADD8?logo=go&logoColor=white" alt="Go"></a>
   <a href="docs/zh-CN/MCP.md"><img src="https://img.shields.io/badge/MCP-2025--11--25%20%2F%20HTTP%20%2B%20UI-10B981" alt="MCP"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-34A853" alt="License"></a>
@@ -37,7 +37,19 @@
 
 ---
 
-## `v2.2.0` 核心升级
+## `v2.3.0` 核心升级
+
+- **6 大目标架构全齐（新增 `windows/arm64`）：** Release 现提供完整 `CGO_ENABLED=0` 预编译包：**`windows/amd64`、`windows/arm64`、`darwin/arm64`、`darwin/amd64`、`linux/amd64` 与 `linux/arm64`**，`install.ps1` 自动识别 Windows ARM64/AMD64。
+- **内置并随 Release 发布的 Antigravity 插件包：** 新增可移植的 [`plugins/antigravity/`](plugins/antigravity/)（含 `plugin.json`、`skills/harness2`、`skills/harness2-evolve`、`rules/AGENTS.md`、`README.md`、`assets/logo.jpg`）—— 内嵌进二进制供 `harness2 install antigravity` 离线解压安装，并同步发布独立包 `harness2_antigravity_plugin_v2.3.0.zip`（`plugin.json` 位于压缩包根目录，通过 `audit --strict` 与 `agy plugin validate --strict` 校验）。
+- **支持 `go install` 直接从源码安装（`/v2` SIV）：** 将 `go.mod` 模块路径切换为 `github.com/HongSon04/HarnessGo/v2`，Go 1.24+ 可直接执行：
+  ```bash
+  go install github.com/HongSon04/HarnessGo/v2/cmd/harness2@latest
+  ```
+- **带测试门禁的 Release 与全绿 3 平台 CI：** `release.yml` 在构建打包前先执行 `vet` + `test` + `-race` 门禁；`ci.yml` 在 **`ubuntu-latest`（`-race`）**、**`windows-latest`** 与 **`macos-15-intel`（`-race`）** 上运行原生测试（避开拥堵的 GitHub ARM64 macOS 队列），并强制执行 **6 目标 `CGO_ENABLED=0` 交叉编译检查**，另保留按需手动触发的 `workflow_dispatch` 原生 `macos-latest`（ARM64）任务。
+
+---
+
+## `v2.2.0` 能力回顾
 
 ### `/ui/` 完整 CRUD、升级、自动关联与代码漂移检测
 
@@ -197,9 +209,9 @@ HarnessGo 坚持纯标准库（`CGO_ENABLED=0`、0 外部依赖），仅维护�
 
 | 操作系统 | 架构 | 安装脚本 | CI 测试 |
 |---|---|---|---|
-| **Windows** | `amd64` | `install.ps1` / `harness2.exe` | `windows-latest` |
-| **macOS** | `arm64`、`amd64` | `install.sh` | `macos-latest` (`-race`) |
-| **Ubuntu / Linux** | `amd64`、`arm64` | `install.sh` | `ubuntu-latest` (`-race`) |
+| **Windows** | `amd64`、`arm64` | `install.ps1` / `harness2.exe` | `windows-latest` + `arm64` 交叉编译 |
+| **macOS** | `arm64`、`amd64` | `install.sh` | `macos-15-intel` (`-race`) + `arm64` 交叉编译 |
+| **Ubuntu / Linux** | `amd64`、`arm64` | `install.sh` | `ubuntu-latest` (`-race`) + `arm64` 交叉编译 |
 
 ---
 
@@ -224,7 +236,10 @@ irm https://raw.githubusercontent.com/HongSon04/HarnessGo/main/install.ps1 | iex
 需要 **Go 1.24+**（纯标准库，`CGO_ENABLED=0`，零外部依赖）。
 
 ```bash
-# 编译原生二进制（约 1 秒）
+# 直接从 GitHub 安装（Go 1.24+，/v2 模块路径）
+go install github.com/HongSon04/HarnessGo/v2/cmd/harness2@latest
+
+# 或克隆仓库编译全部原生二进制（约 1 秒）
 go build -o harness2 ./cmd/harness2
 go build -o harness2-jb-runner ./cmd/harness2-jb-runner
 go build -o examples/plugins/wordcount/wordcount ./examples/plugins/wordcount

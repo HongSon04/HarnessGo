@@ -3,9 +3,9 @@ package main
 import (
 	"path/filepath"
 
-	"harness2/internal/config"
-	"harness2/internal/model"
-	"harness2/internal/proposer"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/model"
+	"github.com/HongSon04/HarnessGo/v2/internal/proposer"
 )
 
 // newProposerFor builds the proposer for a benchmark adapter's proposer channel.

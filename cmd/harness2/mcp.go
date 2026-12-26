@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"harness2/internal/config"
-	"harness2/internal/demo"
-	"harness2/internal/plugin"
-	"harness2/internal/schedule"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/demo"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/schedule"
 )
 
 var supportedMCPVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}

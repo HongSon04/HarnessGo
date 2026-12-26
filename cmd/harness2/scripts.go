@@ -12,9 +12,9 @@ import (
 	"strconv"
 	"strings"
 
-	"harness2/internal/benchmarks/tasks"
-	"harness2/internal/config"
-	"harness2/internal/selection"
+	"github.com/HongSon04/HarnessGo/v2/internal/benchmarks/tasks"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/selection"
 )
 
 // cmdSplitTasks partitions an installed benchmark, stratified by domain,

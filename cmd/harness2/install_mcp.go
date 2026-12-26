@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
@@ -12,7 +13,8 @@ import (
 	"runtime"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/plugins"
 )
 
 var tokenEnvNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -392,8 +394,13 @@ Flags:
 			if err := mergeMCPJSONWithOptions(sp.path, sp.rootKey, opts); err != nil {
 				failures = append(failures, sp.name+": "+err.Error())
 			} else {
-				if sp.name == "antigravity" && !dryRun {
-					_ = ensureAntigravityPluginManifest(filepath.Dir(sp.path))
+				if sp.name == "antigravity" {
+					pluginDir := filepath.Dir(sp.path)
+					if dryRun {
+						fmt.Printf("[dry-run] would sync Antigravity plugin bundle into %s\n", pluginDir)
+					} else if err := ensureAntigravityPluginBundle(pluginDir); err != nil {
+						failures = append(failures, fmt.Sprintf("antigravity bundle: %v", err))
+					}
 				}
 				if withHooks && (sp.name == "antigravity" || sp.name == "cursor") {
 					hookTargets = append(hookTargets, struct {
@@ -534,22 +541,28 @@ func vscodeGlobalStoragePath(home string, parts ...string) string {
 	return filepath.Join(elems...)
 }
 
-func ensureAntigravityPluginManifest(pluginDir string) error {
-	p := filepath.Join(pluginDir, "plugin.json")
-	if _, err := os.Stat(p); err == nil {
-		return nil
-	}
-	manifest := map[string]any{
-		"name":        "harness2",
-		"displayName": "HarnessGo",
-		"version":     version,
-		"description": "Recursive agent harnessing: cross-session Experience Library, harness auditor, and dynamic MCP micro-plugin host.",
-	}
-	out, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(p, append(out, '\n'), 0o644)
+func ensureAntigravityPluginBundle(pluginDir string) error {
+	return fs.WalkDir(plugins.AntigravityFS, "antigravity", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel := strings.TrimPrefix(p, "antigravity/")
+		if rel == "mcp_config.json" {
+			// Managed separately by mergeMCPJSONWithOptions so the resolved
+			// executable path, HARNESS2_HOME, --http, --token-env, --profile,
+			// and sibling MCP servers are always preserved.
+			return nil
+		}
+		data, err := plugins.AntigravityFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(pluginDir, filepath.FromSlash(rel))
+		return writeFileAtomic(dst, data, 0o644)
+	})
 }
 
 func dirExists(p string) bool {

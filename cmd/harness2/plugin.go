@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"harness2/internal/plugin"
+	"github.com/HongSon04/HarnessGo/v2/internal/plugin"
 )
 
 // extractProfileFlag pulls --profile <name> or --profile=<name> out of args,

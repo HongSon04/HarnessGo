@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"harness2/internal/config"
+	"github.com/HongSon04/HarnessGo/v2/internal/config"
 )
 
 // Patches maps a dependency name to its patch file under third_party/patches.
